@@ -1,6 +1,8 @@
 import type {
 	ApprovalRequest,
 	CommandInfo,
+	CompatFolder,
+	CompatKind,
 	ContextItem,
 	ContextSegment,
 	DetectedServer,
@@ -41,6 +43,7 @@ import type { HookRunEntry } from './extensions';
 import { parsePlanSteps } from './jobs';
 import { recordModelSpeed } from './modelStats';
 import { formatTomlStringArray, parseTomlString, type SettingsSectionId } from './settings';
+import { extractLastCodeBlock, formatTurnSummary } from './stats';
 
 /**
  * One tab's view of one engine (docs/plan/15-desktop-client.md#the-ui): a reducer from
@@ -65,13 +68,25 @@ export type Item =
 			open: boolean;
 			/** Files the call's opening summary named; the end summary may reword it. */
 			subjects: string[];
+			startedAt?: number;
+			durationMs?: number;
 	  }
 	| { kind: 'system'; id: number; tone: 'notice' | 'warning' | 'error'; text: string }
 	| { kind: 'compacted'; id: number }
-	| { kind: 'pruned'; id: number; removedTokens: number; items: string[] };
+	| { kind: 'pruned'; id: number; removedTokens: number; items: string[] }
+	| { kind: 'turn_summary'; id: number; text: string };
+
+export interface AgentStep {
+	kind: 'tool' | 'text';
+	callId?: string;
+	summary: string;
+	ok?: boolean | null;
+	result?: string;
+}
 
 export interface AgentRun {
 	id: string;
+	callId: string;
 	agent: string;
 	description: string;
 	model: string;
@@ -80,6 +95,17 @@ export interface AgentRun {
 	toolCalls: number;
 	ok: boolean | null;
 	summary: string;
+	startedAt: number;
+	durationMs: number | null;
+	steps: AgentStep[];
+}
+
+export type ShowReasoningMode = 'hidden' | 'collapsed' | 'expanded';
+
+export interface CreatedWorktree {
+	path: string;
+	branch: string;
+	sessionId: string;
 }
 
 export interface ContextState {
@@ -364,7 +390,23 @@ export class Session {
 	mcpSaving = $state(false);
 	mcpFeedback = $state<string | null>(null);
 	mcpError = $state<string | null>(null);
+	mcpSigningIn = $state<{ id: string; url: string | null } | null>(null);
 	inputHistory = $state<string[]>([]);
+	/** Timestamp (`Date.now()`) when the active turn started, for live duration timers. */
+	turnStartedAt = $state<number | null>(null);
+	/** Non-null while an engine turn is queued waiting on startup or another subsystem. */
+	turnQueued = $state<string | null>(null);
+	/** How reasoning (`field thoughts`) is displayed in the transcript. */
+	showReasoning = $state<ShowReasoningMode>('collapsed');
+	/** Other-agent skills/commands folders offered for import (`/compat`). */
+	compatFolders = $state<CompatFolder[]>([]);
+	compatImporting = $state<string | null>(null);
+	/** Git worktree branching in flight (`Op::ForkWorktree`). */
+	forkingWorktree = $state(false);
+	/** Newly created worktree awaiting workspace tab open in the shell. */
+	pendingWorktree = $state<CreatedWorktree | null>(null);
+	/** Transient clipboard confirmation toast (`copied 412 chars`). */
+	copyToast = $state<string | null>(null);
 
 	get canSubmit() {
 		return (
@@ -383,11 +425,25 @@ export class Session {
 		);
 	}
 
+	get lastAssistantText(): string | null {
+		for (let i = this.items.length - 1; i >= 0; i--) {
+			const item = this.items[i];
+			if (item.kind === 'assistant' && item.text.trim()) return item.text;
+		}
+		return null;
+	}
+
+	get lastAssistantCode(): string | null {
+		const text = this.lastAssistantText;
+		return text ? extractLastCodeBlock(text) : null;
+	}
+
 	#transport: Transport;
 	#progressSinceWarning = false;
 	#turnWorkMode: WorkMode | null = null;
 	#turnCompacting = false;
 	#turnPlanUpdated = false;
+	#turnToolCount = 0;
 	#planStaleForReview = false;
 	#pendingForkOpenPicker = false;
 	#pendingSettingSaves = 0;
@@ -397,6 +453,8 @@ export class Session {
 	#activeHookSaveRequest: number | null = null;
 	#activeHookCheckRequest: number | null = null;
 	#lastRewindAttempt: { back: number; conversation: boolean; files: boolean } | null = null;
+	#modeBeforeYolo: ApprovalPolicy | null = null;
+	#copyToastTimer: ReturnType<typeof setTimeout> | null = null;
 
 	constructor(transport: Transport, tab: number, info: AppInfo, cwd?: string) {
 		this.#transport = transport;
@@ -408,13 +466,18 @@ export class Session {
 		this.workMode = info.work_mode === 'plan' ? 'plan' : 'edit';
 		this.sandboxOff = info.sandbox.mode === 'off';
 		this.sandboxAvailable = info.sandbox.os_supported;
+		this.showReasoning = info.ui.show_reasoning ?? 'collapsed';
 		this.inputHistory = [...(info.history ?? [])];
 	}
 
 	onInfo(info: AppInfo) {
+		const prevShowReasoning = this.info?.ui.show_reasoning;
 		this.info = info;
 		this.sandboxOff = info.sandbox.mode === 'off';
 		this.sandboxAvailable = info.sandbox.os_supported;
+		if (info.ui.show_reasoning && info.ui.show_reasoning !== prevShowReasoning) {
+			this.showReasoning = info.ui.show_reasoning;
+		}
 		if (info.history) this.inputHistory = [...info.history];
 		if (this.updateState?.source === 'auto' && !info.egress.updates_check) {
 			this.updateState = null;
@@ -500,6 +563,34 @@ export class Session {
 				this.resumed = true;
 				for (const item of ev.items) this.#pushReplay(item);
 				break;
+			case 'session_resume_failed':
+				this.switching = false;
+				this.actionError = ev.reason;
+				this.items.push({
+					kind: 'system',
+					id: nextId(),
+					tone: 'warning',
+					text: `Could not resume session: ${ev.reason}`
+				});
+				break;
+			case 'compat_folders':
+				this.compatFolders = ev.folders;
+				this.compatImporting = null;
+				break;
+			case 'worktree_created':
+				this.forkingWorktree = false;
+				this.pendingWorktree = {
+					path: ev.path,
+					branch: ev.branch,
+					sessionId: ev.session_id
+				};
+				this.items.push({
+					kind: 'system',
+					id: nextId(),
+					tone: 'notice',
+					text: `Created worktree ${ev.branch} at ${ev.path}`
+				});
+				break;
 			case 'session_title':
 				this.title = ev.title ?? '';
 				// Keep the open job's row in the saved list in step without a new listing.
@@ -522,6 +613,7 @@ export class Session {
 				break;
 			case 'tool_call_begin':
 				this.#progressSinceWarning = true;
+				this.#turnToolCount += 1;
 				this.#sealStreams();
 				this.items.push({
 					kind: 'tool',
@@ -533,7 +625,8 @@ export class Session {
 					output: '',
 					detail: null,
 					open: false,
-					subjects: summarySubjects(ev.call.summary)
+					subjects: summarySubjects(ev.call.summary),
+					startedAt: Date.now()
 				});
 				break;
 			case 'tool_call_output_delta': {
@@ -549,6 +642,9 @@ export class Session {
 					tool.ok = ev.result.ok;
 					tool.summary = ev.result.summary || tool.summary;
 					tool.detail = ev.result.detail ?? null;
+					if (tool.startedAt !== undefined) {
+						tool.durationMs = Math.max(0, Date.now() - tool.startedAt);
+					}
 				}
 				break;
 			}
@@ -558,8 +654,14 @@ export class Session {
 			case 'questions':
 				this.questions = { callId: ev.call_id, questions: ev.questions };
 				break;
+			case 'turn_queued':
+				this.turnQueued = ev.waiting_for;
+				break;
 			case 'turn_started':
 				this.turnPending = false;
+				this.turnQueued = null;
+				this.turnStartedAt = Date.now();
+				this.#turnToolCount = 0;
 				this.streaming = true;
 				this.issue = null;
 				this.actionError = null;
@@ -573,7 +675,13 @@ export class Session {
 				if (ev.reason === '/compact') this.#turnCompacting = true;
 				break;
 			case 'turn_complete': {
+				const durationMs =
+					this.turnStartedAt !== null ? Math.max(0, Date.now() - this.turnStartedAt) : null;
+				const toolsCount = this.#turnToolCount;
 				this.turnPending = false;
+				this.turnQueued = null;
+				this.turnStartedAt = null;
+				this.#turnToolCount = 0;
 				this.streaming = false;
 				this.#sealStreams();
 				this.approval = null;
@@ -602,6 +710,16 @@ export class Session {
 					completion: ev.usage.completion_tokens,
 					cached: ev.usage.cached_prompt_tokens ?? null
 				};
+				if (!compactOnly) {
+					const summaryText = formatTurnSummary({
+						tools: toolsCount,
+						durationMs,
+						usage: ev.usage
+					});
+					if (summaryText) {
+						this.items.push({ kind: 'turn_summary', id: nextId(), text: summaryText });
+					}
+				}
 				// Usage and context re-read after every turn.
 				void this.#send({ op: 'get_stats' });
 				void this.refreshContext();
@@ -610,6 +728,7 @@ export class Session {
 			}
 			case 'step_limit_reached':
 				this.turnPending = false;
+				this.turnQueued = null;
 				this.streaming = false;
 				this.#sealStreams();
 				this.approval = null;
@@ -618,6 +737,9 @@ export class Session {
 				break;
 			case 'turn_aborted':
 				this.turnPending = false;
+				this.turnQueued = null;
+				this.turnStartedAt = null;
+				this.#turnToolCount = 0;
 				this.streaming = false;
 				this.#sealStreams();
 				this.approval = null;
@@ -695,12 +817,31 @@ export class Session {
 				}
 				break;
 			case 'sign_in_url':
-				if (this.signingIn?.id === ev.id) {
+				if (ev.id.startsWith('mcp:')) {
+					const mcpId = ev.id.slice(4);
+					if (this.mcpSigningIn?.id === mcpId) {
+						this.mcpSigningIn = { id: mcpId, url: ev.url };
+						void this.#transport.openUrl(ev.url);
+					}
+				} else if (this.signingIn?.id === ev.id) {
 					this.signingIn = { id: ev.id, url: ev.url };
 					void this.#transport.openUrl(ev.url);
 				}
 				break;
 			case 'sign_in_result':
+				if (ev.id.startsWith('mcp:')) {
+					const mcpId = ev.id.slice(4);
+					if (this.mcpSigningIn?.id !== mcpId) break;
+					this.mcpSigningIn = null;
+					if (ev.error) {
+						this.mcpError = `Sign-in failed (${mcpId}): ${ev.error}`;
+					} else {
+						this.mcpError = null;
+						this.mcpFeedback = `Signed in to MCP server ${mcpId}.`;
+						void this.refreshMcp();
+					}
+					break;
+				}
 				if (this.signingIn?.id !== ev.id) break;
 				this.signingIn = null;
 				if (ev.error) {
@@ -750,6 +891,10 @@ export class Session {
 				break;
 			case 'mcp_servers':
 				this.mcpServers = ev.servers;
+				break;
+			case 'mcp_changed':
+				this.mcpFeedback = `${ev.id}: ${ev.message}`;
+				void this.refreshMcp();
 				break;
 			case 'lsp_servers':
 				this.lspServers = ev.servers;
@@ -886,21 +1031,44 @@ export class Session {
 				this.#progressSinceWarning = true;
 				this.agents.push({
 					id: ev.id,
+					callId: ev.call_id,
 					agent: ev.agent,
 					description: ev.description,
 					model: ev.model,
 					text: '',
 					toolCalls: 0,
 					ok: null,
-					summary: ''
+					summary: '',
+					startedAt: Date.now(),
+					durationMs: null,
+					steps: []
 				});
 				break;
 			case 'agent': {
 				this.#progressSinceWarning = true;
 				const run = this.agents.findLast((a) => a.id === ev.id);
 				if (run) {
-					if (ev.inner.event === 'assistant_delta') run.text += ev.inner.text;
-					else if (ev.inner.event === 'tool_call_begin') run.toolCalls += 1;
+					if (ev.inner.event === 'assistant_delta') {
+						run.text += ev.inner.text;
+					} else if (ev.inner.event === 'tool_call_begin') {
+						run.toolCalls += 1;
+						run.steps.push({
+							kind: 'tool',
+							callId: ev.inner.call.call_id,
+							summary: ev.inner.call.summary,
+							ok: null
+						});
+					} else if (ev.inner.event === 'tool_call_end') {
+						const inner = ev.inner;
+						const step = run.steps.findLast(
+							(s) => s.kind === 'tool' && s.callId === inner.call_id
+						);
+						if (step) {
+							step.ok = inner.result.ok;
+							step.summary = inner.result.summary || step.summary;
+							if (inner.result.detail) step.result = inner.result.detail;
+						}
+					}
 				}
 				break;
 			}
@@ -909,6 +1077,7 @@ export class Session {
 				if (run) {
 					run.ok = ev.ok;
 					run.summary = ev.summary;
+					run.durationMs = Math.max(0, Date.now() - run.startedAt);
 				}
 				break;
 			}
@@ -1133,6 +1302,9 @@ export class Session {
 				this.hookSetupPendingRequest = null;
 				this.rewindLoading = false;
 				this.forking = false;
+				this.forkingWorktree = false;
+				this.compatImporting = null;
+				if (!this.streaming) this.turnQueued = null;
 				if (this.memorySaving) {
 					this.memorySaving = false;
 					this.memoryError = ev.message;
@@ -1170,6 +1342,11 @@ export class Session {
 				this.mcpSaving = false;
 				this.rewindLoading = false;
 				this.forking = false;
+				this.forkingWorktree = false;
+				this.compatImporting = null;
+				this.turnQueued = null;
+				this.turnStartedAt = null;
+				this.#turnToolCount = 0;
 				this.memorySaving = false;
 				this.#reloadAfterSettingSaved = false;
 				this.actionError = ev.error.message;
@@ -1210,12 +1387,23 @@ export class Session {
 		this.startupDetail = null;
 		this.updateChecking = false;
 		this.streaming = false;
+		this.turnStartedAt = null;
+		this.turnQueued = null;
+		this.#turnToolCount = 0;
 		this.signingIn = null;
+		this.mcpSigningIn = null;
 		this.stepLimit = null;
 		this.rewindPoints = null;
 		this.rewindLoading = false;
 		this.rewindConflict = null;
 		this.forking = false;
+		this.forkingWorktree = false;
+		this.compatImporting = null;
+		if (this.#copyToastTimer) {
+			clearTimeout(this.#copyToastTimer);
+			this.#copyToastTimer = null;
+		}
+		this.copyToast = null;
 		this.settingSaving = false;
 		this.hookSaving = false;
 		this.mcpSaving = false;
@@ -1250,6 +1438,9 @@ export class Session {
 		this.draft = '';
 		this.plan = '';
 		this.planReviewReady = false;
+		this.turnStartedAt = null;
+		this.turnQueued = null;
+		this.#turnToolCount = 0;
 		this.#turnWorkMode = null;
 		this.#turnCompacting = false;
 		this.#turnPlanUpdated = false;
@@ -1647,6 +1838,80 @@ export class Session {
 		return sent;
 	}
 
+	async forkWorktree(name?: string) {
+		if (
+			this.closed ||
+			this.forkingWorktree ||
+			this.switching ||
+			this.streaming ||
+			this.turnPending ||
+			this.starting
+		) {
+			return false;
+		}
+		this.forkingWorktree = true;
+		const trimmed = name?.trim();
+		const sent = await this.#send({
+			op: 'fork_worktree',
+			...(trimmed ? { name: trimmed } : {})
+		});
+		if (!sent) this.forkingWorktree = false;
+		return sent;
+	}
+
+	consumePendingWorktree(): CreatedWorktree | null {
+		const next = this.pendingWorktree;
+		this.pendingWorktree = null;
+		return next;
+	}
+
+	setShowReasoning(mode: ShowReasoningMode) {
+		this.showReasoning = mode;
+	}
+
+	toggleReasoning(show?: boolean) {
+		if (show === true) {
+			this.showReasoning = 'expanded';
+		} else if (show === false) {
+			this.showReasoning = 'hidden';
+		} else {
+			this.showReasoning = this.showReasoning === 'expanded' ? 'collapsed' : 'expanded';
+		}
+	}
+
+	async toggleYolo(enable?: boolean) {
+		const target = enable ?? (this.approvals !== 'yolo' || !this.sandboxOff);
+		if (target) {
+			if (this.approvals !== 'yolo') this.#modeBeforeYolo = this.approvals;
+			const a = await this.setApprovals('yolo');
+			const b = await this.setSandbox(true);
+			return a && b;
+		}
+		const prev = this.#modeBeforeYolo ?? 'ask';
+		this.#modeBeforeYolo = null;
+		const a = await this.setApprovals(prev);
+		const b = await this.setSandbox(false);
+		return a && b;
+	}
+
+	async importCompat(kind: CompatKind, path: string, save: boolean) {
+		if (this.closed || this.compatImporting) return false;
+		const key = `${kind}:${path}`;
+		this.compatImporting = key;
+		const sent = await this.#send({ op: 'import_compat', kind, path, save });
+		if (!sent) this.compatImporting = null;
+		return sent;
+	}
+
+	notifyCopied(label: string) {
+		this.copyToast = label;
+		if (this.#copyToastTimer) clearTimeout(this.#copyToastTimer);
+		this.#copyToastTimer = setTimeout(() => {
+			this.copyToast = null;
+			this.#copyToastTimer = null;
+		}, 2200);
+	}
+
 	async exportTranscript(format: 'markdown' | 'json' = 'markdown') {
 		const ext = format === 'json' ? 'json' : 'md';
 		const slug = (this.title || 'session').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'session';
@@ -1996,6 +2261,34 @@ export class Session {
 		this.mcpError = null;
 		const sent = await this.#send({ op: 'restart_mcp', id });
 		if (sent) this.mcpFeedback = `Restart requested for ${id}…`;
+		return sent;
+	}
+
+	async mcpLogin(id: string | null) {
+		if (this.closed) return false;
+		const before = this.mcpSigningIn;
+		if (id) {
+			this.mcpError = null;
+			this.mcpFeedback = null;
+			this.mcpSigningIn = { id, url: null };
+		} else {
+			this.mcpSigningIn = null;
+		}
+		const sent = await this.#send({ op: 'mcp_login', id: id ?? undefined });
+		if (!sent) this.mcpSigningIn = before;
+		return sent;
+	}
+
+	async reopenMcpSignIn() {
+		const url = this.mcpSigningIn?.url;
+		if (url) await this.#transport.openUrl(url);
+	}
+
+	async mcpLogout(id: string) {
+		if (this.closed) return false;
+		this.mcpError = null;
+		const sent = await this.#send({ op: 'mcp_logout', id });
+		if (sent) this.mcpFeedback = `Signed out of MCP server ${id}.`;
 		return sent;
 	}
 

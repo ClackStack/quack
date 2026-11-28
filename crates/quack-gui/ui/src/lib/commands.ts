@@ -1,6 +1,11 @@
+import type { ApprovalPolicy, WorkMode } from '#lib/protocol';
+
 export type ModalKind =
 	| 'model'
 	| 'context'
+	| 'stats'
+	| 'tasks'
+	| 'compat'
 	| 'egress'
 	| 'memory'
 	| 'doctor'
@@ -24,6 +29,20 @@ export const BUILTIN_COMMANDS: BuiltinSlashCommand[] = [
 		args: '',
 		description: 'Switch active or planner model and run tool-calling probe',
 		category: 'Config'
+	},
+	{
+		name: 'stats',
+		aliases: ['usage', 'cost'],
+		args: '',
+		description: 'Inspect session tokens, cache hits, cost, timing, and tool usage',
+		category: 'Inspect'
+	},
+	{
+		name: 'tasks',
+		aliases: ['subagents'],
+		args: '',
+		description: 'Inspect sub-agent runs, tool traces, and final reports',
+		category: 'Inspect'
 	},
 	{
 		name: 'context',
@@ -54,6 +73,43 @@ export const BUILTIN_COMMANDS: BuiltinSlashCommand[] = [
 		category: 'Inspect'
 	},
 	{
+		name: 'plan',
+		aliases: [],
+		args: '[task | accept [fresh] | off]',
+		description: 'Enter Plan mode, accept an active plan, or plan a task',
+		category: 'Session',
+		shortcut: '⇧Tab'
+	},
+	{
+		name: 'edit',
+		aliases: [],
+		args: '[task]',
+		description: 'Switch to Edit mode or run a task directly in Edit mode',
+		category: 'Session'
+	},
+	{
+		name: 'permissions',
+		aliases: ['mode', 'approvals'],
+		args: '[ask|allow]',
+		description: 'Toggle Ask/Allow approval policy or set a specific mode',
+		category: 'Security',
+		shortcut: '⌃Y'
+	},
+	{
+		name: 'sandbox',
+		aliases: [],
+		args: '[on|off]',
+		description: 'Toggle or set the OS command sandbox',
+		category: 'Security'
+	},
+	{
+		name: 'yolo',
+		aliases: [],
+		args: '[on|off]',
+		description: 'Allow all edits and commands without the sandbox (or restore)',
+		category: 'Security'
+	},
+	{
 		name: 'egress',
 		aliases: ['shield', 'network'],
 		args: '',
@@ -82,6 +138,13 @@ export const BUILTIN_COMMANDS: BuiltinSlashCommand[] = [
 		category: 'Inspect'
 	},
 	{
+		name: 'compat',
+		aliases: [],
+		args: '',
+		description: 'Import skills and commands discovered in other agent folders',
+		category: 'Config'
+	},
+	{
 		name: 'profiles',
 		aliases: ['profile'],
 		args: '[id]',
@@ -89,10 +152,25 @@ export const BUILTIN_COMMANDS: BuiltinSlashCommand[] = [
 		category: 'Config'
 	},
 	{
+		name: 'thinking',
+		aliases: ['reasoning'],
+		args: '[show|hide]',
+		description: 'Show, hide, or toggle model field thoughts in the transcript',
+		category: 'Config',
+		shortcut: '⌃T'
+	},
+	{
 		name: 'settings',
 		aliases: ['config'],
 		args: '[section]',
 		description: 'Open settings & TOML configuration',
+		category: 'Config'
+	},
+	{
+		name: 'reload',
+		aliases: [],
+		args: '',
+		description: 'Reload configuration, providers, skills, hooks, and MCP servers',
 		category: 'Config'
 	},
 	{
@@ -124,17 +202,32 @@ export const BUILTIN_COMMANDS: BuiltinSlashCommand[] = [
 		category: 'Session'
 	},
 	{
+		name: 'worktree',
+		aliases: ['wt'],
+		args: '[name]',
+		description: 'Branch this session into a new git worktree workspace tab',
+		category: 'Session'
+	},
+	{
 		name: 'rewind',
 		aliases: [],
 		args: '',
 		description: 'Open conversation & file checkpoint rewind picker',
-		category: 'Session'
+		category: 'Session',
+		shortcut: 'Esc Esc'
 	},
 	{
 		name: 'undo',
 		aliases: [],
 		args: '',
 		description: 'Undo the last workspace edit checkpoint',
+		category: 'Session'
+	},
+	{
+		name: 'copy',
+		aliases: [],
+		args: '[code]',
+		description: 'Copy the last assistant reply (or its last fenced code block)',
 		category: 'Session'
 	},
 	{
@@ -190,10 +283,18 @@ export function parseSlashCommand(raw: string): ParsedSlashCommand | null {
 }
 
 export interface CommandSessionHost {
+	workMode?: WorkMode;
+	approvals?: ApprovalPolicy;
+	sandboxOff?: boolean;
+	lastAssistantText?: string | null;
+	lastAssistantCode?: string | null;
 	openModels?(): void;
 	openSetup(): Promise<unknown>;
-	openSettings(tab?: 'paths' | 'setup' | 'context' | 'permissions' | 'extensions' | 'network' | 'interface'): void;
+	openSettings(
+		tab?: 'paths' | 'setup' | 'context' | 'permissions' | 'extensions' | 'network' | 'interface'
+	): void;
 	refreshContext(): Promise<unknown>;
+	refreshStats(): Promise<unknown>;
 	compact(focus?: string): Promise<unknown>;
 	pruneContext(indices?: number[]): Promise<unknown>;
 	probeToolCalling(): Promise<unknown>;
@@ -206,9 +307,19 @@ export interface CommandSessionHost {
 	setProfile(id: string): Promise<unknown>;
 	newSession(): Promise<unknown>;
 	forkSession(openModelPicker?: boolean): Promise<unknown>;
+	forkWorktree(name?: string): Promise<unknown>;
 	listRewindPoints(): Promise<unknown>;
 	undo(): Promise<unknown>;
 	setSessionTitle(title: string): Promise<unknown>;
+	setWorkMode(mode: WorkMode): Promise<unknown>;
+	setApprovals(policy: ApprovalPolicy): Promise<unknown>;
+	setSandbox(off: boolean): Promise<unknown>;
+	toggleYolo(enable?: boolean): Promise<unknown>;
+	acceptPlan(clearContext?: boolean): Promise<unknown>;
+	reloadConfig(): Promise<unknown>;
+	submit(text: string): Promise<unknown>;
+	toggleReasoning(show?: boolean): void;
+	notifyCopied(label: string): void;
 }
 
 export interface CommandUiHost {
@@ -216,6 +327,31 @@ export interface CommandUiHost {
 	openPalette(): void;
 	openRewind(): void;
 	setTheme(mode?: string): void;
+	copyText?(text: string, label: string): Promise<void> | void;
+}
+
+const APPROVAL_POLICIES = new Set<ApprovalPolicy>(['read-only', 'ask', 'auto-edit', 'allow', 'yolo']);
+
+async function writeToClipboard(
+	text: string,
+	label: string,
+	session: CommandSessionHost,
+	ui: CommandUiHost
+): Promise<void> {
+	if (ui.copyText) {
+		await ui.copyText(text, label);
+		return;
+	}
+	if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+		try {
+			await navigator.clipboard.writeText(text);
+			session.notifyCopied(label);
+			return;
+		} catch {
+			// Fall through to status toast if clipboard permission is unavailable.
+		}
+	}
+	session.notifyCopied(label);
 }
 
 export async function executeBuiltinCommand(
@@ -226,6 +362,16 @@ export async function executeBuiltinCommand(
 	switch (parsed.def.name) {
 		case 'models':
 			ui.openModal('model');
+			break;
+		case 'stats':
+			void session.refreshStats();
+			ui.openModal('stats');
+			break;
+		case 'tasks':
+			ui.openModal('tasks');
+			break;
+		case 'compat':
+			ui.openModal('compat');
 			break;
 		case 'context':
 			void session.refreshContext();
@@ -241,6 +387,52 @@ export async function executeBuiltinCommand(
 			ui.openModal('model');
 			await session.probeToolCalling();
 			break;
+		case 'plan': {
+			const low = parsed.args.toLowerCase();
+			if (!low) {
+				await session.setWorkMode('plan');
+			} else if (low === 'off' || low === 'exit' || low === 'done') {
+				await session.setWorkMode('edit');
+			} else if (low === 'accept' || low === 'go' || low === 'execute') {
+				await session.acceptPlan(false);
+			} else if (low === 'accept fresh' || low === 'accept clear') {
+				await session.acceptPlan(true);
+			} else {
+				await session.setWorkMode('plan');
+				await session.submit(parsed.args);
+			}
+			break;
+		}
+		case 'edit':
+			await session.setWorkMode('edit');
+			if (parsed.args) await session.submit(parsed.args);
+			break;
+		case 'permissions': {
+			const low = parsed.args.toLowerCase();
+			if (!low) {
+				const next: ApprovalPolicy = session.approvals === 'allow' ? 'ask' : 'allow';
+				await session.setApprovals(next);
+			} else if (low === 'plan' || low === 'edit') {
+				await session.setWorkMode(low);
+			} else if (APPROVAL_POLICIES.has(low as ApprovalPolicy)) {
+				await session.setApprovals(low as ApprovalPolicy);
+			}
+			break;
+		}
+		case 'sandbox': {
+			const low = parsed.args.toLowerCase();
+			if (low === 'on') await session.setSandbox(false);
+			else if (low === 'off') await session.setSandbox(true);
+			else await session.setSandbox(!session.sandboxOff);
+			break;
+		}
+		case 'yolo': {
+			const low = parsed.args.toLowerCase();
+			if (low === 'on') await session.toggleYolo(true);
+			else if (low === 'off') await session.toggleYolo(false);
+			else await session.toggleYolo();
+			break;
+		}
 		case 'egress':
 			void session.refreshEgress();
 			ui.openModal('egress');
@@ -265,6 +457,13 @@ export async function executeBuiltinCommand(
 			void session.listProfiles();
 			ui.openModal('profiles');
 			break;
+		case 'thinking': {
+			const low = parsed.args.toLowerCase();
+			if (low === 'show' || low === 'on' || low === 'expanded') session.toggleReasoning(true);
+			else if (low === 'hide' || low === 'off' || low === 'hidden') session.toggleReasoning(false);
+			else session.toggleReasoning();
+			break;
+		}
 		case 'settings':
 			if (
 				parsed.args === 'paths' ||
@@ -280,6 +479,9 @@ export async function executeBuiltinCommand(
 				session.openSettings();
 			}
 			break;
+		case 'reload':
+			await session.reloadConfig();
+			break;
 		case 'memory':
 			ui.openModal('memory');
 			break;
@@ -291,6 +493,10 @@ export async function executeBuiltinCommand(
 			break;
 		case 'fork':
 			await session.forkSession(false);
+			if (parsed.args) await session.setSessionTitle(parsed.args);
+			break;
+		case 'worktree':
+			await session.forkWorktree(parsed.args || undefined);
 			break;
 		case 'rewind':
 			void session.listRewindPoints();
@@ -299,6 +505,19 @@ export async function executeBuiltinCommand(
 		case 'undo':
 			await session.undo();
 			break;
+		case 'copy': {
+			const wantsCode = parsed.args.toLowerCase() === 'code';
+			const text = wantsCode ? session.lastAssistantCode : session.lastAssistantText;
+			if (!text) {
+				session.notifyCopied(wantsCode ? 'no code block in last reply' : 'nothing to copy yet');
+				break;
+			}
+			const label = wantsCode
+				? `copied code (${text.length.toLocaleString()} chars)`
+				: `copied ${text.length.toLocaleString()} chars`;
+			await writeToClipboard(text, label, session, ui);
+			break;
+		}
 		case 'title':
 			if (parsed.args) await session.setSessionTitle(parsed.args);
 			break;

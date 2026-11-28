@@ -441,7 +441,10 @@
 				acIndex = (acIndex - 1 + suggestions.length) % suggestions.length;
 				return;
 			}
-			if (event.key === 'Tab' || (event.key === 'Enter' && !event.shiftKey && !event.isComposing)) {
+			if (
+				(event.key === 'Tab' && !event.shiftKey) ||
+				(event.key === 'Enter' && !event.shiftKey && !event.isComposing)
+			) {
 				event.preventDefault();
 				const chosen = suggestions[Math.min(acIndex, suggestions.length - 1)];
 				if (chosen) void applySuggestion(chosen);
@@ -449,6 +452,7 @@
 			}
 			if (event.key === 'Escape' && trigger) {
 				event.preventDefault();
+				event.stopPropagation();
 				dismissedAnchor = trigger.anchor;
 				return;
 			}

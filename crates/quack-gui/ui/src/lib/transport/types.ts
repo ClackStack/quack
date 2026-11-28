@@ -137,6 +137,7 @@ export interface McpRow {
 	auto_approve: string[];
 	env_keys: string[];
 	header_keys: string[];
+	oauth?: boolean;
 }
 
 export interface AppInfo {
@@ -154,7 +155,12 @@ export interface AppInfo {
 	permission_mode: string;
 	/** The work mode label: `plan` or `edit`. */
 	work_mode: string;
-	ui: { theme: string; reduced_motion: boolean; gui_restore_tabs?: boolean };
+	ui: {
+		theme: string;
+		reduced_motion: boolean;
+		show_reasoning?: 'hidden' | 'collapsed' | 'expanded';
+		gui_restore_tabs?: boolean;
+	};
 	egress: EgressSnapshot;
 	sandbox: SandboxSnapshot;
 	settings: {

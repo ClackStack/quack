@@ -7,7 +7,7 @@
 use std::path::Path;
 
 use quack_config::hooks::OnError;
-use quack_config::settings::SandboxMode;
+use quack_config::settings::{SandboxMode, ShowReasoning};
 use quack_config::{HookFile, ItemState, LayerKind, Loaded, McpServerFile, ProjectStatus};
 use serde::Serialize;
 
@@ -90,6 +90,8 @@ pub struct UiSnapshot {
     pub theme: String,
     /// Replace animation with static indicators.
     pub reduced_motion: bool,
+    /// How model reasoning/thinking displays by default (`hidden`, `collapsed`, `expanded`).
+    pub show_reasoning: String,
     /// Restore previously open workspace tabs on desktop startup.
     pub gui_restore_tabs: bool,
 }
@@ -212,6 +214,8 @@ pub struct McpRow {
     pub auto_approve: Vec<String>,
     pub env_keys: Vec<String>,
     pub header_keys: Vec<String>,
+    /// True when the MCP server configures `[oauth]` browser sign-in.
+    pub oauth: bool,
 }
 
 impl AppInfo {
@@ -243,6 +247,7 @@ impl AppInfo {
             ui: UiSnapshot {
                 theme: config.settings.ui.theme.clone(),
                 reduced_motion: config.settings.ui.reduced_motion,
+                show_reasoning: show_reasoning_label(config.settings.ui.show_reasoning).to_owned(),
                 gui_restore_tabs: config.settings.ui.gui_restore_tabs,
             },
             egress: egress_snapshot(config),
@@ -507,6 +512,14 @@ fn hooks_snapshot(config: &Loaded) -> Vec<HookRow> {
         .collect()
 }
 
+fn show_reasoning_label(mode: ShowReasoning) -> &'static str {
+    match mode {
+        ShowReasoning::Hidden => "hidden",
+        ShowReasoning::Collapsed => "collapsed",
+        ShowReasoning::Expanded => "expanded",
+    }
+}
+
 fn on_error_label(mode: OnError) -> &'static str {
     match mode {
         OnError::Deny => "deny",
@@ -554,6 +567,7 @@ fn mcp_snapshot(config: &Loaded) -> Vec<McpRow> {
                 auto_approve,
                 env_keys,
                 header_keys,
+                oauth,
             ) = match parsed {
                 Some(f) => {
                     let transport = f.transport().ok().map(str::to_owned);
@@ -575,6 +589,7 @@ fn mcp_snapshot(config: &Loaded) -> Vec<McpRow> {
                         f.tools.auto_approve,
                         f.env.into_keys().collect(),
                         f.headers.into_keys().collect(),
+                        f.oauth.is_some(),
                     )
                 }
                 None => (
@@ -588,6 +603,7 @@ fn mcp_snapshot(config: &Loaded) -> Vec<McpRow> {
                     Vec::new(),
                     Vec::new(),
                     Vec::new(),
+                    false,
                 ),
             };
             McpRow {
@@ -609,6 +625,7 @@ fn mcp_snapshot(config: &Loaded) -> Vec<McpRow> {
                 auto_approve,
                 env_keys,
                 header_keys,
+                oauth,
             }
         })
         .collect()
@@ -709,6 +726,7 @@ mod tests {
         let info = AppInfo::from_config(&load(&proj, false));
         assert_eq!(info.cwd, proj.display().to_string());
         assert!(info.ui.gui_restore_tabs);
+        assert_eq!(info.ui.show_reasoning, "collapsed");
         assert_eq!(info.egress.secret_guard, "ask");
         assert!(!info.egress.secret_guard_local);
     }

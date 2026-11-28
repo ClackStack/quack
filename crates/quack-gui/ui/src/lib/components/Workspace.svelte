@@ -21,6 +21,9 @@
 	import DiagnosticsModal from './DiagnosticsModal.svelte';
 	import InstructionsModal from './InstructionsModal.svelte';
 	import ProfileModal from './ProfileModal.svelte';
+	import StatsModal from './StatsModal.svelte';
+	import TasksModal from './TasksModal.svelte';
+	import CompatModal from './CompatModal.svelte';
 	import type { CommandUiHost, ModalKind } from '#lib/commands';
 
 	let {
@@ -59,10 +62,23 @@
 	let activeModal = $state<ModalKind | null>(null);
 	let paletteOpen = $state(false);
 	let memoryTarget = $state<{ scope: string; name: string; create?: boolean } | null>(null);
+	let compatBannerDismissed = $state(false);
+	let lastEscAt = 0;
 
 	function openMemory(target?: { scope: string; name: string; create?: boolean }) {
 		memoryTarget = target ?? null;
 		activeModal = 'memory';
+	}
+
+	async function copyText(text: string, label: string) {
+		if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+			try {
+				await navigator.clipboard.writeText(text);
+			} catch {
+				// Still surface status feedback if clipboard permissions fail in headless mode.
+			}
+		}
+		session.notifyCopied(label);
 	}
 
 	const commandUiHost: CommandUiHost = $derived({
@@ -82,7 +98,8 @@
 			if (mode === 'light' || mode === 'dark') theme.set(mode);
 			else if (mode === 'auto' || mode === 'system') theme.set('system');
 			else theme.cycle();
-		}
+		},
+		copyText
 	});
 	const attentionCount = $derived(summarizeJobs(sessions).attention);
 
@@ -128,6 +145,14 @@
 		activeModal = null;
 		paletteOpen = false;
 		memoryTarget = null;
+		compatBannerDismissed = false;
+		lastEscAt = 0;
+	});
+
+	$effect(() => {
+		if (session.compatFolders.length === 0) {
+			compatBannerDismissed = false;
+		}
 	});
 
 	$effect(() => {
@@ -149,11 +174,89 @@
 		};
 	});
 
+	function isNonComposerInput(target: EventTarget | null): boolean {
+		if (!(target instanceof HTMLElement)) return false;
+		return (
+			target.isContentEditable ||
+			target.tagName === 'INPUT' ||
+			target.tagName === 'SELECT'
+		);
+	}
+
 	function onWindowKeydown(event: KeyboardEvent) {
 		if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') {
 			if (session.trust) return;
 			event.preventDefault();
 			paletteOpen = !paletteOpen;
+			return;
+		}
+		if (
+			event.defaultPrevented ||
+			event.isComposing ||
+			session.trust ||
+			session.setupOpen ||
+			session.settingsOpen ||
+			activeModal !== null ||
+			paletteOpen ||
+			awaiting ||
+			isNonComposerInput(event.target)
+		) {
+			return;
+		}
+		// TUI parity shortcuts: Shift-Tab (Plan/Edit), Ctrl-Y (Ask/Allow), Ctrl-T (field thoughts),
+		// Esc (interrupt active turn), Esc Esc (rewind checkpoint within 600ms).
+		if (event.key === 'Tab' && event.shiftKey && !event.ctrlKey && !event.metaKey && !event.altKey) {
+			if (session.closed || session.starting) return;
+			event.preventDefault();
+			void session.setWorkMode(session.workMode === 'plan' ? 'edit' : 'plan');
+			return;
+		}
+		if (
+			event.ctrlKey &&
+			!event.metaKey &&
+			!event.altKey &&
+			!event.shiftKey &&
+			event.key.toLowerCase() === 'y'
+		) {
+			if (session.closed || session.starting) return;
+			event.preventDefault();
+			void session.setApprovals(session.approvals === 'allow' ? 'ask' : 'allow');
+			return;
+		}
+		if (
+			event.ctrlKey &&
+			!event.metaKey &&
+			!event.altKey &&
+			!event.shiftKey &&
+			event.key.toLowerCase() === 't'
+		) {
+			if (session.closed) return;
+			event.preventDefault();
+			session.toggleReasoning();
+			return;
+		}
+		if (
+			event.key === 'Escape' &&
+			!event.ctrlKey &&
+			!event.metaKey &&
+			!event.altKey &&
+			!event.shiftKey
+		) {
+			if (session.streaming || session.turnPending) {
+				lastEscAt = 0;
+				event.preventDefault();
+				void session.interrupt();
+				return;
+			}
+			if (session.closed || session.starting) return;
+			const now = Date.now();
+			if (now - lastEscAt <= 600) {
+				lastEscAt = 0;
+				event.preventDefault();
+				session.requestRewind();
+			} else {
+				lastEscAt = now;
+			}
 		}
 	}
 </script>
@@ -192,6 +295,19 @@
 				void session.refreshLsp();
 				void session.refreshLspDiagnostics();
 				activeModal = 'diagnostics';
+			}}
+			onOpenStats={() => {
+				sidebarOpen = false;
+				void session.refreshStats();
+				activeModal = 'stats';
+			}}
+			onOpenTasks={() => {
+				sidebarOpen = false;
+				activeModal = 'tasks';
+			}}
+			onOpenCompat={() => {
+				sidebarOpen = false;
+				activeModal = 'compat';
 			}}
 		/>
 	</div>
@@ -256,6 +372,31 @@
 					</div>
 				</div>
 			{/if}
+			{#if session.compatFolders.length > 0 && !compatBannerDismissed}
+				<div class="update-banner" role="status">
+					<span class="pill pill-info">Compat</span>
+					<span class="update-banner-text">
+						Found <strong>{session.compatFolders.length}</strong> other-agent
+						{session.compatFolders.length === 1 ? 'folder' : 'folders'} with skills or commands.
+					</span>
+					<div class="update-banner-actions">
+						<button
+							type="button"
+							class="btn"
+							onclick={() => (activeModal = 'compat')}
+						>
+							Review &amp; import
+						</button>
+						<button
+							type="button"
+							class="btn"
+							onclick={() => (compatBannerDismissed = true)}
+						>
+							Dismiss
+						</button>
+					</div>
+				</div>
+			{/if}
 			{#if session.trust}
 				<TrustPanel {session} />
 			{:else if session.settingsOpen}
@@ -263,7 +404,7 @@
 			{:else if session.setupOpen}
 				{#key session.tab}<SetupPanel {session} />{/key}
 			{:else}
-				<Transcript {session} />
+				<Transcript {session} onOpenTasks={() => (activeModal = 'tasks')} />
 				{#if planReady}
 					<div class="plan-bar">
 						<span class="pill pill-live">Plan ready</span>
@@ -374,6 +515,19 @@
 	<InstructionsModal {session} onClose={() => (activeModal = null)} />
 {:else if activeModal === 'profiles'}
 	<ProfileModal {session} onClose={() => (activeModal = null)} />
+{:else if activeModal === 'stats'}
+	<StatsModal {session} onClose={() => (activeModal = null)} />
+{:else if activeModal === 'tasks'}
+	<TasksModal {session} onClose={() => (activeModal = null)} />
+{:else if activeModal === 'compat'}
+	<CompatModal {session} onClose={() => (activeModal = null)} />
+{/if}
+
+{#if session.copyToast}
+	<div class="copy-toast" role="status" aria-live="polite">
+		<span class="toast-dot" aria-hidden="true"></span>
+		<span>{session.copyToast}</span>
+	</div>
 {/if}
 
 {#if paletteOpen}
@@ -582,6 +736,45 @@
 		display: flex;
 		justify-content: flex-end;
 		gap: 8px;
+	}
+
+	.copy-toast {
+		position: fixed;
+		right: 22px;
+		bottom: 22px;
+		z-index: 80;
+		display: inline-flex;
+		align-items: center;
+		gap: 8px;
+		padding: 7px 14px;
+		border-radius: 999px;
+		border: 1px solid var(--plate-line);
+		background: var(--bg-raised);
+		color: var(--ink);
+		font-family: var(--font-mono);
+		font-size: 0.75rem;
+		font-weight: 500;
+		box-shadow: var(--shadow-pop);
+		pointer-events: none;
+		animation: toast-in 170ms cubic-bezier(0.22, 1, 0.36, 1) both;
+	}
+
+	.toast-dot {
+		width: 7px;
+		height: 7px;
+		border-radius: 50%;
+		background: var(--ok);
+	}
+
+	@keyframes toast-in {
+		from {
+			opacity: 0;
+			transform: translateY(8px) scale(0.96);
+		}
+		to {
+			opacity: 1;
+			transform: translateY(0) scale(1);
+		}
 	}
 
 	@media (max-width: 900px) {

@@ -1442,4 +1442,150 @@ describe('update checks', () => {
 		expect(session.loadedSkills).toEqual([]);
 		expect(session.lspServers).toHaveLength(1);
 	});
+
+	it('handles turn_queued, session_resume_failed, compat import, MCP OAuth, worktree branching, reasoning toggle, and agent step traces', async () => {
+		const { session, send, openUrl } = fixture();
+		session.onEvent({ event: 'startup_complete' });
+
+		// Queued turn clears once turn_started arrives; turn_complete emits a quiet turn_summary item.
+		session.onEvent({ event: 'turn_queued', waiting_for: 'MCP startup' });
+		expect(session.turnQueued).toBe('MCP startup');
+		session.onEvent({ event: 'turn_started', turn: 1 });
+		expect(session.turnQueued).toBeNull();
+		expect(session.turnStartedAt).not.toBeNull();
+		session.onEvent({
+			event: 'tool_call_begin',
+			call: { call_id: 't1', name: 'read', summary: 'read src/lib.rs' }
+		});
+		session.onEvent({
+			event: 'tool_call_end',
+			call_id: 't1',
+			result: { ok: true, summary: 'read 40 lines' }
+		});
+		session.onEvent({
+			event: 'assistant_delta',
+			text: 'Done.\n```rust\nfn pond() {}\n```'
+		});
+		session.onEvent({
+			event: 'turn_complete',
+			turn: 1,
+			usage: { prompt_tokens: 2000, completion_tokens: 400, cached_prompt_tokens: 1500 }
+		});
+		expect(session.turnStartedAt).toBeNull();
+		expect(session.lastAssistantCode).toBe('fn pond() {}');
+		const summary = session.items.findLast((i) => i.kind === 'turn_summary');
+		expect(summary?.kind === 'turn_summary' && summary.text).toContain('1 tool');
+		expect(summary?.kind === 'turn_summary' && summary.text).toContain('75% cached');
+
+		// Sub-agent tool traces record callId, begin, end, and duration.
+		session.onEvent({
+			event: 'agent_started',
+			id: 'sub-1',
+			agent: 'explore',
+			description: 'scan callers',
+			call_id: 'task-call-1',
+			model: 'mock/org/model'
+		});
+		session.onEvent({
+			event: 'agent',
+			id: 'sub-1',
+			inner: {
+				event: 'tool_call_begin',
+				call: { call_id: 'sub-c1', name: 'grep', summary: 'grep pond' }
+			}
+		});
+		session.onEvent({
+			event: 'agent',
+			id: 'sub-1',
+			inner: {
+				event: 'tool_call_end',
+				call_id: 'sub-c1',
+				result: { ok: true, summary: '3 matches', detail: 'src/lib.rs:10' }
+			}
+		});
+		session.onEvent({
+			event: 'agent_finished',
+			id: 'sub-1',
+			ok: true,
+			summary: '1 step'
+		});
+		expect(session.agents[0]).toMatchObject({
+			id: 'sub-1',
+			callId: 'task-call-1',
+			ok: true,
+			toolCalls: 1
+		});
+		expect(session.agents[0].steps).toEqual([
+			{ kind: 'tool', callId: 'sub-c1', summary: '3 matches', ok: true, result: 'src/lib.rs:10' }
+		]);
+
+		// Failed session resume clears switching and surfaces a warning.
+		await session.resumeSession('corrupt-id');
+		expect(session.switching).toBe(true);
+		session.onEvent({ event: 'session_resume_failed', reason: 'corrupt event log' });
+		expect(session.switching).toBe(false);
+		expect(session.actionError).toBe('corrupt event log');
+
+		// Compat folder discovery + import.
+		session.onEvent({
+			event: 'compat_folders',
+			folders: [{ kind: 'skills', path: '.claude/skills', scope: 'project', can_save: true }]
+		});
+		expect(session.compatFolders).toHaveLength(1);
+		expect(await session.importCompat('skills', '.claude/skills', true)).toBe(true);
+		expect(send).toHaveBeenCalledWith(3, {
+			op: 'import_compat',
+			kind: 'skills',
+			path: '.claude/skills',
+			save: true
+		});
+
+		// MCP OAuth login (`mcp:<id>` prefix) & logout + mcp_changed.
+		expect(await session.mcpLogin('linear')).toBe(true);
+		expect(send).toHaveBeenCalledWith(3, { op: 'mcp_login', id: 'linear' });
+		session.onEvent({
+			event: 'sign_in_url',
+			id: 'mcp:linear',
+			url: 'https://linear.example/oauth'
+		});
+		expect(session.mcpSigningIn).toEqual({ id: 'linear', url: 'https://linear.example/oauth' });
+		expect(openUrl).toHaveBeenCalledWith('https://linear.example/oauth');
+		session.onEvent({ event: 'sign_in_result', id: 'mcp:linear', error: undefined });
+		expect(session.mcpSigningIn).toBeNull();
+		expect(session.mcpFeedback).toContain('linear');
+		expect(await session.mcpLogout('linear')).toBe(true);
+		expect(send).toHaveBeenCalledWith(3, { op: 'mcp_logout', id: 'linear' });
+		session.onEvent({ event: 'mcp_changed', id: 'linear', message: 'tools updated' });
+		expect(session.mcpFeedback).toBe('linear: tools updated');
+
+		// Worktree branching queues pendingWorktree for tab opening.
+		expect(await session.forkWorktree('feat/river')).toBe(true);
+		expect(send).toHaveBeenCalledWith(3, { op: 'fork_worktree', name: 'feat/river' });
+		session.onEvent({
+			event: 'worktree_created',
+			path: '/workspace-feat-river',
+			branch: 'feat/river',
+			session_id: 'wt-session-1'
+		});
+		expect(session.forkingWorktree).toBe(false);
+		expect(session.consumePendingWorktree()).toEqual({
+			path: '/workspace-feat-river',
+			branch: 'feat/river',
+			sessionId: 'wt-session-1'
+		});
+		expect(session.pendingWorktree).toBeNull();
+
+		// Reasoning display mode and yolo toggle.
+		expect(session.showReasoning).toBe('collapsed');
+		session.toggleReasoning();
+		expect(session.showReasoning).toBe('expanded');
+		session.toggleReasoning(false);
+		expect(session.showReasoning).toBe('hidden');
+		await session.toggleYolo(true);
+		expect(send).toHaveBeenCalledWith(3, { op: 'set_approval_policy', policy: 'yolo' });
+		expect(send).toHaveBeenCalledWith(3, { op: 'set_sandbox', off: true });
+		await session.toggleYolo(false);
+		expect(send).toHaveBeenCalledWith(3, { op: 'set_approval_policy', policy: 'ask' });
+		expect(send).toHaveBeenCalledWith(3, { op: 'set_sandbox', off: false });
+	});
 });

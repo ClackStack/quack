@@ -37,6 +37,7 @@
 		<div class="water-ahead"></div>
 		<div class="river-wake"></div>
 		<span class="river-duck">
+			{#if complete}<span class="finish-burst" aria-hidden="true"></span>{/if}
 			<span class="duck-pose">
 				<span class="duck-body">_(•)</span><span class="duck-beak">&gt;</span>
 			</span>
@@ -149,6 +150,26 @@
 		animation: duck-arrive 360ms cubic-bezier(0.22, 1, 0.36, 1) 1;
 	}
 
+	.finish-burst {
+		position: absolute;
+		inset: -3px 2px;
+		border-radius: 999px;
+		border: 1.5px solid var(--cloth-ok);
+		pointer-events: none;
+		animation: finish-splash 640ms cubic-bezier(0.22, 1, 0.36, 1) 1 forwards;
+	}
+
+	@keyframes finish-splash {
+		0% {
+			transform: scale(0.65);
+			opacity: 0.9;
+		}
+		100% {
+			transform: scale(1.75);
+			opacity: 0;
+		}
+	}
+
 	.duck-body {
 		color: var(--duck);
 		font-weight: 700;
@@ -196,6 +217,9 @@
 		.plan-river.complete .duck-pose {
 			animation: none;
 		}
+		.finish-burst {
+			display: none;
+		}
 		.river-wake,
 		.river-duck {
 			transition: none;
@@ -206,6 +230,10 @@
 	:global(:root[data-reduced-motion='true']) .plan-river.paddling .duck-pose,
 	:global(:root[data-reduced-motion='true']) .plan-river.complete .duck-pose {
 		animation: none;
+	}
+
+	:global(:root[data-reduced-motion='true']) .finish-burst {
+		display: none;
 	}
 
 	:global(:root[data-reduced-motion='true']) .river-wake,

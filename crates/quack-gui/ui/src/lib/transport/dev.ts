@@ -255,7 +255,7 @@ const INFO: AppInfo = {
 	planner_locked: false,
 	permission_mode: 'ask',
 	work_mode: 'edit',
-	ui: { theme: 'auto', reduced_motion: false, gui_restore_tabs: true },
+	ui: { theme: 'auto', reduced_motion: false, gui_restore_tabs: true, show_reasoning: 'collapsed' },
 	egress: {
 		offline: true,
 		offline_locked: false,
@@ -786,7 +786,12 @@ export function devTransport(): Transport {
 			ui: {
 				theme: parseTomlString(devSetting(state, 'ui.theme')) || 'auto',
 				reduced_motion: devSetting(state, 'ui.reduced_motion') === 'true',
-				gui_restore_tabs: devSetting(state, 'ui.gui_restore_tabs') !== 'false'
+				gui_restore_tabs: devSetting(state, 'ui.gui_restore_tabs') !== 'false',
+				show_reasoning:
+					(parseTomlString(devSetting(state, 'ui.show_reasoning')) as
+						| 'hidden'
+						| 'collapsed'
+						| 'expanded') || 'collapsed'
 			},
 			egress: {
 				...INFO.egress,
@@ -1027,6 +1032,43 @@ export function devTransport(): Transport {
 						event: 'notice',
 						message: 'Forked: working in a branched session; original saved.'
 					});
+					break;
+				case 'fork_worktree': {
+					const branch = op.name?.trim() || `quack/wt-${Date.now().toString(36).slice(-4)}`;
+					const base = (state?.cwd ?? INFO.cwd).replace(/[\\/]+$/, '');
+					const wtPath = `${base}-${branch.replace(/[^a-zA-Z0-9_-]+/g, '-')}`;
+					send(tab, {
+						event: 'worktree_created',
+						path: wtPath,
+						branch,
+						session_id: `${SESSION.id}-wt-${Date.now()}`
+					});
+					break;
+				}
+				case 'import_compat':
+					send(tab, { event: 'compat_folders', folders: [] });
+					send(tab, {
+						event: 'notice',
+						message: op.save
+							? `Imported and saved ${op.kind} from ${op.path} (demo).`
+							: `Loaded ${op.kind} from ${op.path} for this session (demo).`
+					});
+					break;
+				case 'mcp_login':
+					if (op.id) {
+						const mcpId = op.id;
+						send(tab, {
+							event: 'sign_in_url',
+							id: `mcp:${mcpId}`,
+							url: `https://mcp-auth.example.dev/authorize?server=${encodeURIComponent(mcpId)}`
+						});
+						setTimeout(() => {
+							send(tab, { event: 'sign_in_result', id: `mcp:${mcpId}`, error: undefined });
+						}, 1500);
+					}
+					break;
+				case 'mcp_logout':
+					send(tab, { event: 'notice', message: `Signed out of MCP server ${op.id} (demo).` });
 					break;
 				case 'export':
 					send(tab, {
@@ -1514,16 +1556,20 @@ export function devTransport(): Transport {
 						compactions: 0,
 						pruned: 1,
 						resumed: false,
+						sampling: [
+							['temperature', 0.2],
+							['top_p', 0.95]
+						],
 						history: [
-							{ prompt: 640, cached: 0, completion: 60 },
-							{ prompt: 3900, cached: 2900, completion: 210 },
-							{ prompt: 4400, cached: 3600, completion: 180 },
-							{ prompt: 4600, cached: 4100, completion: 240 },
-							{ prompt: 5100, cached: 4700, completion: 160 },
-							{ prompt: 5300, cached: 4900, completion: 300 },
-							{ prompt: 5600, cached: 5200, completion: 140 },
-							{ prompt: 5900, cached: 5500, completion: 120 },
-							{ prompt: 6360, cached: 6000, completion: 80 }
+							{ prompt: 640, cached: 0, completion: 60, cost: 0.0012, ttft_ms: 210, tokens_per_sec: 44.1 },
+							{ prompt: 3900, cached: 2900, completion: 210, cost: 0.0031, ttft_ms: 260, tokens_per_sec: 43.2 },
+							{ prompt: 4400, cached: 3600, completion: 180, cost: 0.0029, ttft_ms: 240, tokens_per_sec: 45.0 },
+							{ prompt: 4600, cached: 4100, completion: 240, cost: 0.0034, ttft_ms: 310, tokens_per_sec: 41.8 },
+							{ prompt: 5100, cached: 4700, completion: 160, cost: 0.0027, ttft_ms: 230, tokens_per_sec: 44.6 },
+							{ prompt: 5300, cached: 4900, completion: 300, cost: 0.0041, ttft_ms: 390, tokens_per_sec: 40.5 },
+							{ prompt: 5600, cached: 5200, completion: 140, cost: 0.0025, ttft_ms: 245, tokens_per_sec: 43.9 },
+							{ prompt: 5900, cached: 5500, completion: 120, cost: 0.0023, ttft_ms: 280, tokens_per_sec: 42.4 },
+							{ prompt: 6360, cached: 6000, completion: 80, cost: 0.0019, ttft_ms: 610, tokens_per_sec: 42.7 }
 						]
 					}
 				});

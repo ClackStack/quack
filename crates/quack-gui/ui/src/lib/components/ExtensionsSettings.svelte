@@ -300,7 +300,25 @@
 		</div>
 	</div>
 
-	{#if session.mcpError}
+	{#if session.mcpSigningIn}
+		<div class="inline-banner ok" role="status">
+			<span>
+				Signing in to <code>{session.mcpSigningIn.id}</code> in your browser…
+			</span>
+			{#if session.mcpSigningIn.url}
+				<button
+					type="button"
+					class="btn btn-sm"
+					onclick={() => void session.reopenMcpSignIn()}
+				>
+					Reopen browser
+				</button>
+			{/if}
+			<button type="button" class="btn btn-sm" onclick={() => void session.mcpLogin(null)}>
+				Cancel
+			</button>
+		</div>
+	{:else if session.mcpError}
 		<div class="inline-banner err" role="alert">{session.mcpError}</div>
 	{:else if session.mcpFeedback}
 		<div class="inline-banner ok" role="status">{session.mcpFeedback}</div>
@@ -533,12 +551,37 @@
 							{#if srv.deferred}
 								<span class="tag">deferred</span>
 							{/if}
+							{#if srv.oauth}
+								<span class="tag">oauth</span>
+							{/if}
 							{#if srv.toolTokens > 0}
 								<span class="tag">~{srv.toolTokens} tok</span>
 							{/if}
 						</div>
 
 						<div class="ext-actions">
+							{#if srv.enabled && (srv.oauth || srv.transport === 'http')}
+								<button
+									type="button"
+									class="btn btn-sm"
+									disabled={session.closed || session.mcpSigningIn !== null}
+									title={`Sign in to ${srv.id} via browser OAuth`}
+									onclick={() => void session.mcpLogin(srv.id)}
+								>
+									{session.mcpSigningIn?.id === srv.id ? 'Signing in…' : 'Sign in'}
+								</button>
+								{#if srv.oauth}
+									<button
+										type="button"
+										class="btn btn-sm"
+										disabled={session.closed}
+										title={`Remove saved OAuth token for ${srv.id}`}
+										onclick={() => void session.mcpLogout(srv.id)}
+									>
+										Sign out
+									</button>
+								{/if}
+							{/if}
 							{#if srv.enabled}
 								<button
 									type="button"

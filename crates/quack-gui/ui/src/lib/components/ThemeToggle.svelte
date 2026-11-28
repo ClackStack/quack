@@ -2,9 +2,14 @@
 	import { theme } from '#lib/theme.svelte';
 
 	let { showLabels = false }: { showLabels?: boolean } = $props();
+
+	const activeIndex = $derived(
+		theme.preference === 'light' ? 1 : theme.preference === 'dark' ? 2 : 0
+	);
 </script>
 
 <div class="theme-toggle" role="radiogroup" aria-label="Color theme">
+	<span class="theme-slider" style:--idx={activeIndex} aria-hidden="true"></span>
 	<button
 		type="button"
 		class="toggle-btn"
@@ -88,17 +93,35 @@
 
 <style>
 	.theme-toggle {
-		display: inline-flex;
+		position: relative;
+		display: inline-grid;
+		grid-template-columns: repeat(3, 1fr);
 		align-items: center;
 		padding: 2px;
-		gap: 2px;
 		background: var(--bg-soft);
 		border: 1px solid var(--rule);
 		border-radius: var(--r-lg);
 		user-select: none;
 	}
 
+	.theme-slider {
+		position: absolute;
+		top: 2px;
+		bottom: 2px;
+		left: 2px;
+		width: calc((100% - 4px) / 3);
+		border-radius: var(--r-md);
+		background: var(--bg-panel);
+		border: 1px solid var(--rule-soft);
+		box-shadow: var(--shadow-card);
+		transform: translateX(calc(var(--idx, 0) * 100%));
+		transition: transform 200ms cubic-bezier(0.22, 1, 0.36, 1);
+		pointer-events: none;
+	}
+
 	.toggle-btn {
+		position: relative;
+		z-index: 1;
 		display: inline-flex;
 		align-items: center;
 		justify-content: center;
@@ -112,23 +135,15 @@
 		cursor: pointer;
 		font-size: 0.71875rem;
 		font-weight: 500;
-		transition:
-			color 120ms ease-out,
-			background-color 120ms ease-out,
-			border-color 120ms ease-out,
-			box-shadow 120ms ease-out;
+		transition: color 120ms ease-out;
 	}
 
 	.toggle-btn:hover {
 		color: var(--ink);
-		background: var(--bg-raised);
 	}
 
 	.toggle-btn.active {
 		color: var(--ink);
-		background: var(--bg-panel);
-		border-color: var(--rule-soft);
-		box-shadow: var(--shadow-card);
 		font-weight: 600;
 	}
 
@@ -146,5 +161,15 @@
 		.label {
 			display: none;
 		}
+	}
+
+	@media (prefers-reduced-motion: reduce) {
+		.theme-slider {
+			transition: none;
+		}
+	}
+
+	:global(:root[data-reduced-motion='true']) .theme-slider {
+		transition: none;
 	}
 </style>

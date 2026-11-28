@@ -36,6 +36,7 @@ export interface MergedMcpServer {
 	autoApprove: string[];
 	envKeys: string[];
 	headerKeys: string[];
+	oauth: boolean;
 }
 
 export interface HookRunEntry {
@@ -108,7 +109,8 @@ export function mergeMcpServers(configRows: McpRow[], liveRows: McpServerInfo[])
 			sandbox: config?.sandbox ?? null,
 			autoApprove: config?.auto_approve ?? [],
 			envKeys: config?.env_keys ?? [],
-			headerKeys: config?.header_keys ?? []
+			headerKeys: config?.header_keys ?? [],
+			oauth: config?.oauth ?? false
 		});
 	}
 

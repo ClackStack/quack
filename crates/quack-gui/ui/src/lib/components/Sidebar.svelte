@@ -13,6 +13,7 @@
 	} from '#lib/jobs';
 	import type { Session } from '#lib/session.svelte';
 	import { sortMemoryNotes } from '#lib/memory';
+	import { computeSparkBars, formatDuration, formatUsd } from '#lib/stats';
 	import { samePath, type SidebarProject } from '#lib/workspaces.svelte';
 
 	let {
@@ -31,7 +32,10 @@
 		onCloseJob,
 		onNewTab,
 		onOpenMemory = () => {},
-		onOpenDiagnostics = () => {}
+		onOpenDiagnostics = () => {},
+		onOpenStats = () => {},
+		onOpenTasks = () => {},
+		onOpenCompat = () => {}
 	}: {
 		session: Session;
 		sessions: Session[];
@@ -49,11 +53,15 @@
 		onNewTab: () => void;
 		onOpenMemory?: (target?: { scope: string; name: string; create?: boolean }) => void;
 		onOpenDiagnostics?: () => void;
+		onOpenStats?: () => void;
+		onOpenTasks?: () => void;
+		onOpenCompat?: () => void;
 	} = $props();
 
 	const sortedMemory = $derived(sortMemoryNotes(session.memoryNotes));
 
 	let contextOpen = $state(false);
+	let hoveredSpark = $state<number | null>(null);
 	let projectsTabBtn: HTMLButtonElement | undefined = $state();
 	let jobsTabBtn: HTMLButtonElement | undefined = $state();
 
@@ -96,15 +104,8 @@
 
 	// ---- usage ----
 	const stats = $derived(session.stats);
-	const spark = $derived.by(() => {
-		const history = stats?.history ?? [];
-		if (history.length < 2) return [];
-		const max = Math.max(...history.map((r) => r.prompt + r.completion));
-		return history.map((r) => ({
-			cached: r.cached / max,
-			fresh: (r.prompt - r.cached + r.completion) / max
-		}));
-	});
+	const spark = $derived(computeSparkBars(stats?.history));
+	const activeSparkBar = $derived(hoveredSpark !== null ? (spark[hoveredSpark] ?? null) : null);
 	const cachedShare = $derived.by(() => {
 		if (!stats || stats.prompt_tokens === 0 || stats.cache_reported === 0) return null;
 		return stats.cached_tokens / stats.prompt_tokens;
@@ -146,6 +147,7 @@
 		</div>
 
 		<div class="rail-tabs" role="tablist" aria-label="Sidebar view">
+			<span class="rail-slider" class:jobs={railTab === 'jobs'} aria-hidden="true"></span>
 			<button
 				bind:this={projectsTabBtn}
 				type="button"
@@ -261,6 +263,13 @@
 											disabled={disabled || session.forking || session.items.length === 0}
 											onclick={() => void session.forkSession(false)}
 											title="Branch this conversation into a copy">Branch</button
+										>
+										<button
+											class="mini"
+											disabled={disabled || session.forkingWorktree}
+											onclick={() => void session.forkWorktree()}
+											title="Create a new git worktree and open it in its own workspace tab"
+											>{session.forkingWorktree ? 'Worktree…' : 'Worktree'}</button
 										>
 										<button
 											class="mini"
@@ -433,30 +442,32 @@
 				</div>
 				<div class="g-note">{fmtTokens(gauge.usedTokens)} of {fmtTokens(gauge.base)} tokens</div>
 			</button>
-			{#if contextOpen}
-				<div class="segments">
-					{#if session.contextReport}
-						{#each session.contextReport.segments as segment (segment.name)}
-							<div class="segment">
-								<span class="s-name">{segment.name}</span>
-								<span class="s-tokens">{fmtTokens(segment.tokens)}</span>
-								<span class="s-detail">{segment.detail}</span>
-							</div>
-						{/each}
-						{#if session.contextReport.note}
-							<p class="s-note">{session.contextReport.note}</p>
+			<div class="ctx-drawer" class:open={contextOpen}>
+				<div class="ctx-drawer-inner">
+					<div class="segments">
+						{#if session.contextReport}
+							{#each session.contextReport.segments as segment (segment.name)}
+								<div class="segment">
+									<span class="s-name">{segment.name}</span>
+									<span class="s-tokens">{fmtTokens(segment.tokens)}</span>
+									<span class="s-detail">{segment.detail}</span>
+								</div>
+							{/each}
+							{#if session.contextReport.note}
+								<p class="s-note">{session.contextReport.note}</p>
+							{/if}
+						{:else}
+							<p class="s-note">reading the context…</p>
 						{/if}
-					{:else}
-						<p class="s-note">reading the context…</p>
-					{/if}
-					<button
-						class="mini wide"
-						disabled={disabled}
-						onclick={() => void session.compact()}
-						title="Summarize older history into a shorter carry">Compact now</button
-					>
+						<button
+							class="mini wide"
+							disabled={disabled}
+							onclick={() => void session.compact()}
+							title="Summarize older history into a shorter carry">Compact now</button
+						>
+					</div>
 				</div>
-			{/if}
+			</div>
 		{:else}
 			<p class="s-note">no context yet — start a job</p>
 		{/if}
@@ -477,9 +488,20 @@
 
 	{#if stats}
 		<section>
-			<h2>Usage</h2>
+			<h2>
+				Usage
+				<button
+					type="button"
+					class="mini push-right"
+					disabled={session.closed}
+					onclick={onOpenStats}
+					title="Open full session telemetry charts and tool breakdown"
+				>
+					Details
+				</button>
+			</h2>
 			<dl class="log">
-				<div><dt>cost</dt><dd>{stats.cost !== undefined ? `$${stats.cost.toFixed(2)}` : '—'}</dd></div>
+				<div><dt>cost</dt><dd>{stats.cost !== undefined ? formatUsd(stats.cost) : '—'}</dd></div>
 				<div><dt>turns</dt><dd>{stats.turns}</dd></div>
 				<div><dt>sent</dt><dd>{fmtTokens(stats.prompt_tokens + stats.completion_tokens)}</dd></div>
 				<div>
@@ -500,13 +522,49 @@
 				{/if}
 			</dl>
 			{#if spark.length > 1}
-				<svg class="spark" viewBox="0 0 {spark.length * 8} 26" preserveAspectRatio="none" aria-hidden="true">
-					{#each spark as bar, i (i)}
-						<rect x={i * 8 + 1} y={26 - bar.cached * 24} width="6" height={bar.cached * 24} class="sp-cached" />
-						<rect x={i * 8 + 1} y={26 - (bar.cached + bar.fresh) * 24} width="6" height={bar.fresh * 24} class="sp-fresh" />
+				<svg
+					class="spark"
+					viewBox="0 0 {spark.length * 8} 26"
+					preserveAspectRatio="none"
+					role="img"
+					aria-label={`Per-request token usage across ${spark.length} calls`}
+					onmouseleave={() => (hoveredSpark = null)}
+				>
+					{#each spark as bar, i (bar.index)}
+						{@const cachedH = bar.cachedFrac * 24}
+						{@const freshH = (bar.freshFrac + bar.completionFrac) * 24}
+						<g
+							class="sp-col"
+							class:active={hoveredSpark === i}
+							tabindex="0"
+							role="button"
+							aria-label={`Request ${bar.index}: ${fmtTokens(bar.totalTokens)} tokens`}
+							onmouseenter={() => (hoveredSpark = i)}
+							onfocus={() => (hoveredSpark = i)}
+							onblur={() => {
+								if (hoveredSpark === i) hoveredSpark = null;
+							}}
+							onclick={onOpenStats}
+							onkeydown={(e) => {
+								if (e.key === 'Enter' || e.key === ' ') {
+									e.preventDefault();
+									onOpenStats();
+								}
+							}}
+						>
+							<rect x={i * 8} y="0" width="8" height="26" class="sp-hit" />
+							<rect x={i * 8 + 1} y={26 - cachedH} width="6" height={cachedH} class="sp-cached" />
+							<rect x={i * 8 + 1} y={26 - cachedH - freshH} width="6" height={freshH} class="sp-fresh" />
+						</g>
 					{/each}
 				</svg>
-				<p class="s-note">each bar one call · lighter share reused from cache (faster &amp; cheaper)</p>
+				{#if activeSparkBar}
+					<p class="s-note spark-readout">
+						#{activeSparkBar.index} · {fmtTokens(activeSparkBar.cached)} cached · {fmtTokens(activeSparkBar.freshPrompt)} fresh · {fmtTokens(activeSparkBar.completion)} out{#if activeSparkBar.cacheHitPct !== null} · {activeSparkBar.cacheHitPct}%{/if}
+					</p>
+				{:else}
+					<p class="s-note">hover a bar or open Details · lighter share reused from cache</p>
+				{/if}
 			{:else if cachedShare !== null && cachedShare > 0}
 				<p class="s-note">reused from memory — faster &amp; lower cost</p>
 			{/if}
@@ -577,12 +635,17 @@
 		</section>
 	{/if}
 
-	{#if session.loadedSkills.length > 0 || session.skills.length > 0}
+	{#if session.loadedSkills.length > 0 || session.skills.length > 0 || session.compatFolders.length > 0}
 		<section aria-labelledby="rail-skills-heading">
 			{#if session.loadedSkills.length > 0}
 				<h2 id="rail-skills-heading">
 					Skills
 					<span class="count active-count">{session.loadedSkills.length} loaded</span>
+					{#if session.compatFolders.length > 0}
+						<button type="button" class="mini push-right" onclick={onOpenCompat}>
+							Import ({session.compatFolders.length})
+						</button>
+					{/if}
 				</h2>
 				<ul class="loaded-list">
 					{#each session.loadedSkills as name (name)}
@@ -618,9 +681,13 @@
 						</ul>
 					</details>
 				{/if}
-			{:else}
+			{:else if session.skills.length > 0}
 				<details class="kit">
-					<summary><h2 id="rail-skills-heading">Skills<span class="count">{session.skills.length}</span></h2></summary>
+					<summary>
+						<h2 id="rail-skills-heading">
+							Skills<span class="count">{session.skills.length}</span>
+						</h2>
+					</summary>
 					<ul class="skills">
 						{#each session.skills as skill (skill.name)}
 							<li>
@@ -630,6 +697,19 @@
 						{/each}
 					</ul>
 				</details>
+				{#if session.compatFolders.length > 0}
+					<button type="button" class="mini wide" onclick={onOpenCompat}>
+						Import {session.compatFolders.length} other-agent folder{session.compatFolders.length === 1 ? '' : 's'}…
+					</button>
+				{/if}
+			{:else}
+				<h2 id="rail-skills-heading">
+					Skills
+					<button type="button" class="mini push-right" onclick={onOpenCompat}>
+						Import ({session.compatFolders.length})
+					</button>
+				</h2>
+				<p class="s-note">other-agent folders detected for optional import</p>
 			{/if}
 		</section>
 	{/if}
@@ -758,17 +838,50 @@
 
 	{#if session.agents.length > 0}
 		<section>
-			<h2>Sub-agents</h2>
+			<h2>
+				Sub-agents
+				<span class="count">{session.agents.length}</span>
+				<button
+					type="button"
+					class="mini push-right"
+					onclick={onOpenTasks}
+					title="Open full sub-agent traces and reports"
+				>
+					Inspect
+				</button>
+			</h2>
 			<ul class="agents">
 				{#each session.agents as run (run.id)}
 					<li>
-						<div class="a-head">
-							<span class="dot" class:still={run.ok !== null} aria-hidden="true"></span>
-							<span class="a-name">{run.agent}</span>
-						</div>
-						<p class="a-desc">{run.description}</p>
-						{#if run.text}<p class="a-text">{run.text.slice(-200)}</p>{/if}
-						{#if run.summary}<p class="a-sum">{run.ok === false ? 'returned with findings' : ''} {run.summary}</p>{/if}
+						<details class="agent-card">
+							<summary class="a-head">
+								<span
+									class="dot"
+									class:still={run.ok !== null}
+									class:ok={run.ok === true}
+									class:fail={run.ok === false}
+									aria-hidden="true"
+								></span>
+								<span class="a-name">{run.agent}</span>
+								{#if run.durationMs !== null}
+									<span class="a-dur">{formatDuration(run.durationMs)}</span>
+								{:else if run.toolCalls > 0}
+									<span class="a-dur">{run.toolCalls} tools</span>
+								{/if}
+							</summary>
+							<p class="a-desc">{run.description}</p>
+							{#if run.steps.length > 0}
+								<ul class="a-steps">
+									{#each run.steps.slice(-4) as step, idx (`${step.callId ?? idx}:${idx}`)}
+										<li class:ok={step.ok === true} class:fail={step.ok === false}>
+											{step.summary}
+										</li>
+									{/each}
+								</ul>
+							{/if}
+							{#if run.text}<p class="a-text">{run.text.slice(-200)}</p>{/if}
+							{#if run.summary}<p class="a-sum">{run.ok === false ? 'returned with findings' : ''} {run.summary}</p>{/if}
+						</details>
 					</li>
 				{/each}
 			</ul>
@@ -838,6 +951,7 @@
 	}
 
 	.rail-tabs {
+		position: relative;
 		display: grid;
 		grid-template-columns: 1fr 1fr;
 		gap: 4px;
@@ -847,7 +961,26 @@
 		border: 1px solid rgba(219, 228, 233, 0.16);
 	}
 
+	.rail-slider {
+		position: absolute;
+		top: 3px;
+		bottom: 3px;
+		left: 3px;
+		width: calc((100% - 10px) / 2);
+		border-radius: 7px;
+		background: var(--cloth-card);
+		border: 1px solid rgba(127, 179, 201, 0.45);
+		transition: transform 220ms cubic-bezier(0.22, 1, 0.36, 1);
+		pointer-events: none;
+	}
+
+	.rail-slider.jobs {
+		transform: translateX(calc(100% + 4px));
+	}
+
 	.rail-tab {
+		position: relative;
+		z-index: 1;
 		display: inline-flex;
 		align-items: center;
 		justify-content: center;
@@ -858,10 +991,7 @@
 		font-size: 0.75rem;
 		font-weight: 600;
 		color: var(--cloth-dim);
-		transition:
-			background-color 120ms ease-out,
-			border-color 120ms ease-out,
-			color 120ms ease-out;
+		transition: color 120ms ease-out;
 	}
 
 	.rail-tab:hover {
@@ -869,8 +999,6 @@
 	}
 
 	.rail-tab.active {
-		background: var(--cloth-card);
-		border-color: rgba(127, 179, 201, 0.45);
 		color: var(--cloth-ink);
 	}
 
@@ -979,6 +1107,10 @@
 		width: 100%;
 		text-align: center;
 		padding: 5px 9px;
+	}
+
+	.push-right {
+		margin-left: auto;
 	}
 
 	/* projects and the jobs inside them */
@@ -1288,6 +1420,10 @@
 		animation: pulse 1.1s ease-out infinite alternate;
 	}
 
+	.dot.ok {
+		background: var(--cloth-ok);
+	}
+
 	.dot.fail {
 		background: var(--cloth-fail);
 	}
@@ -1322,15 +1458,36 @@
 		.p-stat-dot.working,
 		.status-dot.busy,
 		.dot,
-		.plan li.doing .mark {
+		.plan li.doing .mark,
+		.plan li.done .mark {
 			animation: none;
 		}
 		.rail-tab,
+		.rail-slider,
+		.ctx-drawer,
 		.g-fill,
 		.plan li,
 		.plan .mark {
 			transition: none;
 		}
+	}
+
+	:global(:root[data-reduced-motion='true']) .tab-dot.working,
+	:global(:root[data-reduced-motion='true']) .p-stat-dot.working,
+	:global(:root[data-reduced-motion='true']) .status-dot.busy,
+	:global(:root[data-reduced-motion='true']) .dot,
+	:global(:root[data-reduced-motion='true']) .plan li.doing .mark,
+	:global(:root[data-reduced-motion='true']) .plan li.done .mark {
+		animation: none;
+	}
+
+	:global(:root[data-reduced-motion='true']) .rail-tab,
+	:global(:root[data-reduced-motion='true']) .rail-slider,
+	:global(:root[data-reduced-motion='true']) .ctx-drawer,
+	:global(:root[data-reduced-motion='true']) .g-fill,
+	:global(:root[data-reduced-motion='true']) .plan li,
+	:global(:root[data-reduced-motion='true']) .plan .mark {
+		transition: none;
 	}
 
 	@keyframes pulse {
@@ -1454,10 +1611,29 @@
 		color: var(--cloth-ink);
 	}
 
+	.ctx-drawer {
+		display: grid;
+		grid-template-rows: 0fr;
+		opacity: 0;
+		transition:
+			grid-template-rows 200ms cubic-bezier(0.22, 1, 0.36, 1),
+			opacity 180ms ease-out;
+	}
+
+	.ctx-drawer.open {
+		grid-template-rows: 1fr;
+		opacity: 1;
+	}
+
+	.ctx-drawer-inner {
+		overflow: hidden;
+		min-height: 0;
+	}
+
 	.segments {
 		display: grid;
 		gap: 6px;
-		padding-top: 2px;
+		padding-top: 4px;
 	}
 
 	.segment {
@@ -1521,12 +1697,38 @@
 		display: block;
 	}
 
+	.sp-col {
+		cursor: pointer;
+		outline: none;
+	}
+
+	.sp-hit {
+		fill: transparent;
+	}
+
 	.sp-cached {
 		fill: rgba(219, 228, 233, 0.4);
+		transition: opacity 120ms ease-out;
 	}
 
 	.sp-fresh {
 		fill: var(--duck);
+		transition: opacity 120ms ease-out;
+	}
+
+	.sp-col.active .sp-cached,
+	.sp-col:focus-visible .sp-cached {
+		fill: rgba(219, 228, 233, 0.78);
+	}
+
+	.sp-col.active .sp-fresh,
+	.sp-col:focus-visible .sp-fresh {
+		filter: brightness(1.18);
+	}
+
+	.spark-readout {
+		font-family: var(--font-mono);
+		color: var(--cloth-ink);
 	}
 
 	/* files */
@@ -1877,6 +2079,19 @@
 		background: var(--cloth-ok);
 		border-color: var(--cloth-ok);
 		color: #10140a;
+		animation: mark-pop 280ms cubic-bezier(0.22, 1, 0.36, 1) 1;
+	}
+
+	@keyframes mark-pop {
+		0% {
+			transform: scale(0.82);
+		}
+		55% {
+			transform: scale(1.16);
+		}
+		100% {
+			transform: scale(1);
+		}
 	}
 
 	.tag {
@@ -1916,18 +2131,63 @@
 	}
 
 	.agents li {
-		display: grid;
-		gap: 3px;
 		border: 1px solid rgba(219, 228, 233, 0.25);
 		border-radius: 8px;
 		background: rgba(240, 248, 252, 0.04);
 		padding: 8px 10px;
 	}
 
+	.agent-card {
+		display: grid;
+		gap: 4px;
+	}
+
 	.a-head {
 		display: flex;
 		align-items: center;
 		gap: 7px;
+		cursor: pointer;
+		list-style: none;
+	}
+
+	.a-head::-webkit-details-marker {
+		display: none;
+	}
+
+	.a-dur {
+		margin-left: auto;
+		font-family: var(--font-mono);
+		font-size: 0.65625rem;
+		color: var(--cloth-mut);
+	}
+
+	.a-steps {
+		list-style: none;
+		margin: 3px 0 0;
+		padding: 0 0 0 12px;
+		border-left: 1px solid rgba(219, 228, 233, 0.22);
+		display: grid;
+		gap: 2px;
+		font-family: var(--font-mono);
+		font-size: 0.65625rem;
+		color: var(--cloth-dim);
+	}
+
+	.a-steps li {
+		border: none;
+		padding: 0;
+		background: none;
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+	}
+
+	.a-steps li.ok {
+		color: var(--cloth-ok);
+	}
+
+	.a-steps li.fail {
+		color: var(--cloth-fail);
 	}
 
 	.a-name {

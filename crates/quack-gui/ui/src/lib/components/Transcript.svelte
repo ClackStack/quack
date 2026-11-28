@@ -1,15 +1,24 @@
 <script lang="ts">
 	import { transcriptActivity } from '#lib/duck';
-	import type { Session } from '#lib/session.svelte';
+	import type { AgentRun, Session } from '#lib/session.svelte';
+	import { formatDuration } from '#lib/stats';
 	import AssistantMessage from './AssistantMessage.svelte';
 	import ToolCard from './ToolCard.svelte';
 	import WelcomeDuck from './WelcomeDuck.svelte';
 
-	let { session }: { session: Session } = $props();
+	let {
+		session,
+		onOpenTasks = () => {}
+	}: {
+		session: Session;
+		onOpenTasks?: () => void;
+	} = $props();
 
 	let scroller: HTMLElement | undefined = $state();
 	let pinned = $state(true);
 	let rewindTargetBack = $state<number | null>(null);
+	let reasoningOverrides = $state<Record<number, boolean>>({});
+	let now = $state(Date.now());
 
 	const idle = $derived(
 		!session.closed &&
@@ -35,6 +44,14 @@
 		return map;
 	});
 
+	const agentByCallId = $derived.by(() => {
+		const map = new Map<string, AgentRun>();
+		for (const run of session.agents) {
+			if (run.callId) map.set(run.callId, run);
+		}
+		return map;
+	});
+
 	let lastRewindNonce = 0;
 
 	$effect(() => {
@@ -47,6 +64,36 @@
 			}
 		}
 	});
+
+	$effect(() => {
+		void session.showReasoning;
+		reasoningOverrides = {};
+	});
+
+	function isReasoningOpen(id: number): boolean {
+		if (id in reasoningOverrides) return reasoningOverrides[id];
+		return session.showReasoning === 'expanded';
+	}
+
+	function toggleReasoningItem(id: number) {
+		reasoningOverrides = { ...reasoningOverrides, [id]: !isReasoningOpen(id) };
+	}
+
+	function wordCount(text: string): number {
+		const trimmed = text.trim();
+		return trimmed ? trimmed.split(/\s+/).length : 0;
+	}
+
+	async function copyAssistant(text: string) {
+		if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+			try {
+				await navigator.clipboard.writeText(text);
+			} catch {
+				// Still surface toast feedback when clipboard permission is unavailable.
+			}
+		}
+		session.notifyCopied(`copied ${text.length.toLocaleString()} chars`);
+	}
 
 	function toggleRewind(back: number) {
 		if (!idle) return;
@@ -66,7 +113,21 @@
 
 	const reducedMotion = $derived(Boolean(session.info?.ui.reduced_motion));
 	const working = $derived(session.streaming || session.turnPending);
-	const activity = $derived(transcriptActivity(session.items));
+	const activity = $derived(
+		session.turnQueued ? `queued · waiting for ${session.turnQueued}` : transcriptActivity(session.items)
+	);
+	const turnElapsedMs = $derived(
+		working && session.turnStartedAt !== null ? Math.max(0, now - session.turnStartedAt) : 0
+	);
+
+	$effect(() => {
+		if (!working) return;
+		now = Date.now();
+		const id = setInterval(() => {
+			now = Date.now();
+		}, 1000);
+		return () => clearInterval(id);
+	});
 
 	function onScroll() {
 		if (!scroller) return;
@@ -215,7 +276,7 @@
 				</div>
 			{:else if item.kind === 'assistant'}
 				<article class="assistant">
-					<div class="who">
+					<div class="who" class:streaming={item.streaming}>
 						<svg viewBox="0 0 24 24" aria-hidden="true"
 							><circle cx="8.7" cy="6" r="2.7" fill="none" stroke="currentColor" stroke-width="1.7"/>
 							<path d="M6.3 4.9 3.4 6l2.9 1.1" fill="none" stroke="currentColor" stroke-width="1.7"
@@ -225,17 +286,59 @@
 							<path d="M12 15.2a3.2 3.2 0 0 0-3.2-3.2" fill="none" stroke="currentColor" stroke-width="1.7"/>
 							<path d="M19.6 18.8h1.9" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg
 						>
-						quack
+						<span>quack</span>
+						{#if !item.streaming && item.text.trim()}
+							<button
+								type="button"
+								class="copy-msg-btn"
+								title="Copy assistant reply"
+								onclick={() => void copyAssistant(item.text)}
+							>
+								Copy
+							</button>
+						{/if}
 					</div>
 					<AssistantMessage text={item.text} streaming={item.streaming} />
 				</article>
 			{:else if item.kind === 'reasoning'}
-				<details class="reasoning">
-					<summary>field thoughts</summary>
-					<p>{item.text}</p>
-				</details>
+				{#if session.showReasoning !== 'hidden'}
+					{@const open = isReasoningOpen(item.id)}
+					{@const words = wordCount(item.text)}
+					<div class="reasoning" class:open class:live={item.streaming}>
+						<button
+							type="button"
+							class="reasoning-head"
+							aria-expanded={open}
+							onclick={() => toggleReasoningItem(item.id)}
+						>
+							<span class="chev" aria-hidden="true">▸</span>
+							<span class="reasoning-title">
+								{#if item.streaming}
+									thinking… {#if words > 0}<span class="reasoning-count">{words} words</span>{/if}
+								{:else}
+									field thoughts {#if words > 0}<span class="reasoning-count">· {words} words</span>{/if}
+								{/if}
+							</span>
+							<span class="reasoning-hint">⌃T</span>
+						</button>
+						<div class="drawer" class:open>
+							<div class="drawer-inner">
+								<p>{item.text}</p>
+							</div>
+						</div>
+					</div>
+				{/if}
 			{:else if item.kind === 'tool'}
-				<ToolCard item={item} />
+				<ToolCard
+					{item}
+					agentRun={agentByCallId.get(item.callId) ?? null}
+					{now}
+					{onOpenTasks}
+				/>
+			{:else if item.kind === 'turn_summary'}
+				<div class="turn-summary" role="separator" aria-label={`Turn summary: ${item.text}`}>
+					<span>{item.text}</span>
+				</div>
 			{:else if item.kind === 'compacted'}
 				<div class="compacted">older notes summarized for the trail ahead</div>
 			{:else if item.kind === 'pruned'}
@@ -266,6 +369,9 @@
 					<span></span>
 				</span>
 				<span class="activity-label">{activity}</span>
+				{#if turnElapsedMs >= 1000}
+					<span class="measure">· {formatDuration(turnElapsedMs)}</span>
+				{/if}
 				{#if session.speed}<span class="measure"> · first token {session.speed.ttftMs} ms{session.speed.tokensPerSec ? ` · ${session.speed.tokensPerSec.toFixed(0)} tok/s` : ''}</span>{/if}
 				<button class="btn stop" onclick={() => session.interrupt()}>Interrupt</button>
 			</div>
@@ -450,6 +556,51 @@
 		width: 16px;
 		height: 16px;
 		flex: none;
+		transform-origin: center 75%;
+	}
+
+	.who.streaming svg {
+		animation: duck-talk 1.3s ease-in-out infinite;
+	}
+
+	@keyframes duck-talk {
+		0%,
+		100% {
+			transform: translateY(0) rotate(0deg);
+		}
+		50% {
+			transform: translateY(-1.5px) rotate(-3deg);
+		}
+	}
+
+	.copy-msg-btn {
+		margin-left: auto;
+		font-family: var(--font-ui);
+		font-size: 0.6875rem;
+		font-weight: 500;
+		letter-spacing: 0;
+		text-transform: none;
+		color: var(--ink-3);
+		padding: 1px 7px;
+		border-radius: var(--r-md);
+		border: 1px solid transparent;
+		opacity: 0;
+		transition:
+			opacity 140ms ease,
+			color 120ms ease,
+			background-color 120ms ease,
+			border-color 120ms ease;
+	}
+
+	.assistant:hover .copy-msg-btn,
+	.assistant:focus-within .copy-msg-btn {
+		opacity: 1;
+	}
+
+	.copy-msg-btn:hover {
+		color: var(--ink);
+		background: var(--bg-panel);
+		border-color: var(--rule);
 	}
 
 	.assistant :global(.prose) {
@@ -459,23 +610,112 @@
 	}
 
 	.reasoning {
+		max-width: 76ch;
 		color: var(--ink-3);
 		font-size: 0.8125rem;
 		border-left: 1px solid var(--rule);
 		padding-left: 12px;
+		transition: border-color 180ms ease-out;
 	}
 
-	.reasoning summary {
-		cursor: pointer;
+	.reasoning.live {
+		border-left-color: var(--duck-line);
+	}
+
+	.reasoning-head {
+		display: inline-flex;
+		align-items: center;
+		gap: 6px;
 		color: var(--ink-2);
-		user-select: none;
 		font-style: italic;
 		font-family: var(--font-serif);
+		user-select: none;
+		padding: 1px 0;
+	}
+
+	.reasoning-head:hover {
+		color: var(--ink);
+	}
+
+	.chev {
+		display: inline-block;
+		font-style: normal;
+		font-size: 0.75rem;
+		transition: transform 180ms cubic-bezier(0.22, 1, 0.36, 1);
+	}
+
+	.reasoning.open .chev {
+		transform: rotate(90deg);
+	}
+
+	.reasoning-count {
+		font-family: var(--font-mono);
+		font-style: normal;
+		font-size: 0.6875rem;
+		color: var(--ink-3);
+	}
+
+	.reasoning-hint {
+		font-family: var(--font-mono);
+		font-style: normal;
+		font-size: 0.625rem;
+		color: var(--ink-3);
+		opacity: 0;
+		margin-left: 4px;
+		transition: opacity 140ms ease;
+	}
+
+	.reasoning-head:hover .reasoning-hint,
+	.reasoning-head:focus-visible .reasoning-hint {
+		opacity: 0.8;
+	}
+
+	.drawer {
+		display: grid;
+		grid-template-rows: 0fr;
+		opacity: 0;
+		transition:
+			grid-template-rows 200ms cubic-bezier(0.22, 1, 0.36, 1),
+			opacity 180ms ease-out;
+	}
+
+	.drawer.open {
+		grid-template-rows: 1fr;
+		opacity: 1;
+	}
+
+	.drawer-inner {
+		overflow: hidden;
+		min-height: 0;
 	}
 
 	.reasoning p {
 		white-space: pre-wrap;
-		margin: 6px 0 0;
+		margin: 6px 0 2px;
+	}
+
+	.turn-summary {
+		display: flex;
+		align-items: center;
+		gap: 10px;
+		max-width: 76ch;
+		margin: 2px 0;
+		color: var(--ink-3);
+		font-family: var(--font-mono);
+		font-size: 0.6875rem;
+		animation: entry-in 180ms ease-out both;
+	}
+
+	.turn-summary::before,
+	.turn-summary::after {
+		content: '';
+		flex: 1;
+		height: 1px;
+		background: var(--rule-soft);
+	}
+
+	.turn-summary span {
+		white-space: nowrap;
 	}
 
 	.compacted {
@@ -539,6 +779,7 @@
 		display: flex;
 		align-items: center;
 		gap: 8px;
+		flex-wrap: wrap;
 		color: var(--ink-3);
 		font-size: 0.78125rem;
 		animation: entry-in 160ms cubic-bezier(0.22, 1, 0.36, 1) both;
@@ -650,23 +891,39 @@
 	}
 
 	@media (prefers-reduced-motion: reduce) {
-		.activity-wave span {
+		.activity-wave span,
+		.who.streaming svg {
 			animation: none;
+		}
+		.activity-wave span {
 			opacity: 0.9;
 		}
 		.activity-wave span:nth-child(2),
 		.activity-wave span:nth-child(3) {
 			opacity: 0.45;
 		}
+		.drawer,
+		.chev {
+			transition: none;
+		}
+	}
+
+	:global(:root[data-reduced-motion='true']) .activity-wave span,
+	:global(:root[data-reduced-motion='true']) .who.streaming svg {
+		animation: none;
 	}
 
 	:global(:root[data-reduced-motion='true']) .activity-wave span {
-		animation: none;
 		opacity: 0.9;
 	}
 
 	:global(:root[data-reduced-motion='true']) .activity-wave span:nth-child(2),
 	:global(:root[data-reduced-motion='true']) .activity-wave span:nth-child(3) {
 		opacity: 0.45;
+	}
+
+	:global(:root[data-reduced-motion='true']) .drawer,
+	:global(:root[data-reduced-motion='true']) .chev {
+		transition: none;
 	}
 </style>

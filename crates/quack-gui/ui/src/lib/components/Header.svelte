@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { tick } from 'svelte';
 	import type { Session } from '#lib/session.svelte';
 	import ThemeToggle from '#lib/components/ThemeToggle.svelte';
 
@@ -102,6 +103,50 @@
 		const parts = cwd.split('/').filter(Boolean);
 		return parts[parts.length - 1] || cwd;
 	}
+
+	let renaming = $state(false);
+	let renameDraft = $state('');
+	let renameInput: HTMLInputElement | undefined = $state();
+
+	$effect(() => {
+		void session.tab;
+		void session.sessionId;
+		renaming = false;
+	});
+
+	async function startRename() {
+		if (session.closed || session.starting) return;
+		renameDraft = session.title;
+		renaming = true;
+		await tick();
+		renameInput?.focus();
+		renameInput?.select();
+	}
+
+	function cancelRename() {
+		renaming = false;
+	}
+
+	async function commitRename() {
+		if (!renaming) return;
+		const next = renameDraft.trim();
+		renaming = false;
+		if (next && next !== session.title) {
+			await session.setSessionTitle(next);
+		}
+	}
+
+	function onRenameKeydown(event: KeyboardEvent) {
+		if (event.key === 'Enter' && !event.isComposing) {
+			event.preventDefault();
+			event.stopPropagation();
+			void commitRename();
+		} else if (event.key === 'Escape') {
+			event.preventDefault();
+			event.stopPropagation();
+			cancelRename();
+		}
+	}
 </script>
 
 <header>
@@ -129,7 +174,37 @@
 	</button>
 
 	<div class="identity">
-		<span class="job-name">{session.title || 'New job'}</span>
+		{#if renaming}
+			<input
+				bind:this={renameInput}
+				bind:value={renameDraft}
+				type="text"
+				class="job-name-input"
+				placeholder="Session title…"
+				aria-label="Rename session"
+				onkeydown={onRenameKeydown}
+				onblur={() => void commitRename()}
+			/>
+		{:else}
+			<button
+				type="button"
+				class="job-name-btn"
+				disabled={session.closed || session.starting}
+				title="Click to rename session"
+				onclick={() => void startRename()}
+			>
+				<span class="job-name">{session.title || 'New job'}</span>
+				<svg class="edit-icon" viewBox="0 0 16 16" aria-hidden="true">
+					<path
+						d="M11.3 2.7a1.5 1.5 0 0 1 2.1 2.1L5.8 12.4 2.5 13.5l1.1-3.3 7.7-7.5Z"
+						fill="none"
+						stroke="currentColor"
+						stroke-width="1.4"
+						stroke-linejoin="round"
+					/>
+				</svg>
+			</button>
+		{/if}
 		{#if session.info?.cwd}
 			<span class="sep" aria-hidden="true">·</span>
 			<span class="folder" title={session.info.cwd}>{projectName(session.info.cwd)}</span>
@@ -284,6 +359,39 @@
 		overflow: hidden;
 	}
 
+	.job-name-btn {
+		display: inline-flex;
+		align-items: center;
+		gap: 5px;
+		min-width: 0;
+		padding: 2px 6px;
+		margin-left: -6px;
+		border-radius: var(--r-md);
+		border: 1px solid transparent;
+		transition:
+			background-color 120ms ease-out,
+			border-color 120ms ease-out;
+	}
+
+	.job-name-btn:hover:not(:disabled) {
+		background: var(--bg-soft);
+		border-color: var(--rule-soft);
+	}
+
+	.job-name-btn:hover .edit-icon,
+	.job-name-btn:focus-visible .edit-icon {
+		opacity: 0.7;
+	}
+
+	.edit-icon {
+		width: 12px;
+		height: 12px;
+		color: var(--ink-3);
+		flex: none;
+		opacity: 0;
+		transition: opacity 120ms ease-out;
+	}
+
 	.job-name {
 		font-family: var(--font-serif);
 		font-size: 0.90625rem;
@@ -292,6 +400,20 @@
 		overflow: hidden;
 		text-overflow: ellipsis;
 		white-space: nowrap;
+	}
+
+	.job-name-input {
+		font-family: var(--font-serif);
+		font-size: 0.90625rem;
+		font-weight: 600;
+		color: var(--ink);
+		background: var(--bg-raised);
+		border: 1px solid var(--sky);
+		border-radius: var(--r-md);
+		padding: 2px 8px;
+		min-width: 140px;
+		max-width: 280px;
+		outline: none;
 	}
 
 	.sep {

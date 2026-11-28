@@ -52,6 +52,10 @@
 		setTheme(mode?: string) {
 			onClose();
 			uiHost.setTheme(mode);
+		},
+		copyText(text: string, label: string) {
+			onClose();
+			return uiHost.copyText?.(text, label);
 		}
 	});
 

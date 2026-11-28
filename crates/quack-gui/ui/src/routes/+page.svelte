@@ -14,6 +14,16 @@
 	$effect(() => {
 		void transport.setWindowTitle?.(windowTitle).catch(() => {});
 	});
+	$effect(() => {
+		for (const s of workspaces.sessions) {
+			const wt = s.pendingWorktree;
+			if (wt) {
+				s.consumePendingWorktree();
+				void workspaces.open(wt.path, { resume: 'id', id: wt.sessionId });
+				break;
+			}
+		}
+	});
 	const initialDemo =
 		typeof window !== 'undefined' && transport.kind === 'dev'
 			? new URLSearchParams(window.location.search).get('demo')
