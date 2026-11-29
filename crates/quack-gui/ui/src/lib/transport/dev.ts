@@ -618,7 +618,7 @@ export function devTransport(): Transport {
 				result: {
 					ok: true,
 					summary: 'edited src/export.rs',
-					detail: '--- src/export.rs\n+++ src/export.rs\n@@ -12,1 +12,4 @@\n-    write_all()\n+    flush_rows()\n+    stream_chunks()\n'
+					detail: '--- src/export.rs\n+++ src/export.rs\n@@ -12 +12,2 @@\n-    write_all()\n+    flush_rows()\n+    stream_chunks()\n'
 				}
 			});
 			send(tab, {
@@ -657,7 +657,7 @@ export function devTransport(): Transport {
 				result: {
 					ok: true,
 					summary: 'edited CHANGELOG.md',
-					detail: '--- CHANGELOG.md\n+++ CHANGELOG.md\n@@ -1,0 +1,3 @@\n+## 0.14\n+- Added multi-job rail\n'
+					detail: '--- CHANGELOG.md\n+++ CHANGELOG.md\n@@ -1,0 +1,2 @@\n+## 0.14\n+- Added multi-job rail\n'
 				}
 			});
 			send(tab, {

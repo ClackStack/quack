@@ -130,7 +130,12 @@ components:
   rail:
     backgroundColor: "{colors.cloth}"
     textColor: "{colors.cloth-ink}"
-    width: "336px"
+    width: "304px"
+    padding: "16px 12px 28px"
+  context-rail:
+    backgroundColor: "{colors.cloth}"
+    textColor: "{colors.cloth-ink}"
+    width: "296px"
     padding: "16px 14px 28px"
   composer-send:
     backgroundColor: "{colors.duck}"
@@ -154,7 +159,7 @@ The project is a pond quack surveys and the user reads the findings. The course 
 
 Three voices carry the whole surface, all self-hosted variable fonts (Tauri webview, CSP `'self'`, no external hosts): Bitter serif speaks prose and names, Archivo speaks chrome, Spline Sans Mono speaks for the machine. Chroma does one job at a time — duck yellow marks the live thing, leaf green what grows into the project, vermilion what is struck out of it, pond blue is the water everything sits on. Dark mode is the night survey: the same pond after dark, paper gone dark, inks kept in rank.
 
-The rail answers "what is known about this project" — projects (each open project a card that contains its jobs), context, usage, files (modified), skills, plan, sub-agents. When quack asks, the log dims, a plate rises, and one decision is obvious.
+The left rail answers "which project and job are we working in" — open folders (each open project a card that contains its jobs) and the active-jobs triage view. The right context rail mirrors the TUI's sidebar and answers "what is the state of this conversation" — context fill and cache hits, plan progress, modified files, usage, sub-agents, active LSP servers, skills, and memory. When quack asks, the log dims, a plate rises, and one decision is obvious.
 
 ### Recorded adaptations (deliberate; do not "correct" them toward the sketches)
 
@@ -223,11 +228,11 @@ The palette is a field guide's: cream paper, deep pond water, and a handful of i
 
 ## Layout
 
-The workspace is a full-height two-column grid: a fixed 336px pond rail (`--sidebar-w`) running the full viewport height, and the paper main column. The main column stacks its own header (52px, `--header-h`, with its 3px waterline immediately below), transcript, decision cards, and composer — with the per-session controls (`mode`, `permissions`, `model`, `thinking`, `context`) anchored cleanly right beneath the composer box so they stay beside the input without crowding the top header. Under 900px the rail collapses behind a "Projects" menu button and overlays from the left (max-width 86vw). The minimum supported viewport is 720×480.
+The workspace is locked strictly to the window viewport (`100% × 100%`, no root window scroll) in a three-pane layout: a full-height 304px pond left rail (`--sidebar-w`) for Projects and Jobs, and the active workspace pane to its right. The workspace pane carries its own header (52px, `--header-h`, with its 3px waterline immediately below) spanning the chat column and the collapsible 296px pond right context rail (`--context-w`, matching the TUI's right-hand sidebar). Inside the chat column sit banners, the independently scrolling transcript, decision cards, and composer — with per-session controls (`mode`, `permissions`, `model`, `thinking`, `context`) anchored beneath the composer box. Under 1080px the right context rail collapses behind the header's Context toggle and overlays from the right; under 900px the left rail collapses behind the "Projects" menu button and overlays from the left (both max-width 86vw). The minimum supported viewport is 720×480.
 
-The main column stacks: header, transcript, decision cards, composer. Transcript entries center-lighten rather than stretch: user rows and assistant prose cap at 76ch. The composer is a paper card at the foot; the plan-ready bar and action-error strip occupy full width when present.
+The main column stacks: header, transcript, decision cards, composer. Transcript entries center-lighten rather than stretch: user rows and assistant prose cap at 76ch and never flex-shrink inside the scroll column. The composer is a paper card at the foot; the plan-ready bar and action-error strip occupy full width when present.
 
-Spacing runs on the 4/8/16/24/32 rhythm (`--sp-xs…xl`). The rail pads 16px/14px and spaces its sections 22px apart; cards pad 10–20px. Line lengths: prose 60–76ch, panel paragraphs 65–70ch.
+Spacing runs on the 4/8/16/24/32 rhythm (`--sp-xs…xl`). The rails pad 16px/12–14px and space their sections 20–22px apart; cards pad 10–20px. Each rail scrolls only vertically inside the fixed viewport: actions wrap, and machine identifiers truncate instead of widening cards. Show the open job once; add a short job ID beside the title only when distinct jobs in the project share it. Line lengths: prose 60–76ch, panel paragraphs 65–70ch.
 
 ## Elevation & Depth
 
@@ -276,9 +281,10 @@ Edges do the framing. The header base and composer head carry a 3px `double` rul
 - **Keyboard hints** (`⏎`, `esc`): mono 11px chips, rule border with a 2px bottom edge, soft ground; inverted (transparent, deep-ink border) when riding a duck button.
 
 ### Navigation
-- **Header (chat pane):** panel ground over a 3px double rule carrying the active job title, project name, and git branch pill at the left, plus Providers and the theme toggle (a segmented paper control) at the right; below it sits the waterline (see Signature).
+- **Header (workspace pane):** panel ground over a 3px double rule carrying the active job title, project name, and git branch pill at the left, plus diagnostics/egress pills, Memory, Commands, Providers, Settings, the theme toggle, and the right Context rail toggle at the right; below it sits the waterline (see Signature).
 - **Composer controls & overlays:** directly underneath the composer's input box sits the per-session control strip (`mode`, `permissions`, `model`, `thinking` when supported, and `context` at the right) matching the TUI's status strip under the input box. Clicking `mode`, `permissions`, or `thinking` opens a compact upward-anchored popup above the pill; clicking `model` or `context` opens a centered modal dialog (`ModelModal`, `ContextModal`) over `--scrim`.
-- **Rail (pond):** the water column, full viewport height, headed by the real duck icon and wordmark, followed by a two-way `[ Projects | Jobs ]` tab switcher. Uppercase Archivo kickers title each section; entries are Bitter names with mono and dim notes. The `Projects` tab opens with an `Open a project…` button at the top, followed by clickable card rows (folder icon + `›` chevron, plus concise attention status when active in the background) for inactive projects and a deep-pond card (`--cloth-card`, sky-pond border, duck active dot) for the open project that **contains its jobs** behind a 1px connector line — a Jobs kicker with New job/Refresh tools, the live job as an even deeper inset panel (`--cloth-job`, pulsing duck dot when working, `--cloth-fail` edge on errors), and saved jobs as quiet rows — plus Context, Usage, Files, Skills, Plan, and Sub-agents below. The `Jobs` tab surfaces a triage-ordered overview of every active workspace job (`input` and `error` ahead of `working` and `ready`), flagging approval/question/trust prompts and failures alongside live tool calls, sub-agents, plan progress, and inline actions (`Stop`, `Dismiss`, `Reopen`, `Close`), with a tab badge counting items that need attention. Pond-safe contrast tokens (`--cloth-ok`, `--cloth-fail`) carry additions, deletions, completed marks, issues, and pruning thresholds.
+- **Left rail (Projects & Jobs):** the full-height pond column (`--sidebar-w`, 304px), headed by the real duck icon and wordmark, followed by a two-way `[ Projects | Jobs ]` tab switcher. Uppercase Archivo kickers title each section; entries are Bitter names with mono and dim notes. The `Projects` tab opens with an `Open a project…` button at the top, followed by clickable card rows (folder icon + `›` chevron, plus concise attention status when active in the background) for inactive projects and a deep-pond card (`--cloth-card`, sky-pond border, duck active dot) for the open project that **contains its jobs** behind a 1px connector line — a Jobs kicker with New job/Branch/Worktree/Refresh tools, the live job as an even deeper inset panel (`--cloth-job`, pulsing duck dot when working, `--cloth-fail` edge on errors), and saved jobs as quiet rows. The `Jobs` tab surfaces a triage-ordered overview of every active workspace job (`input` and `error` ahead of `working` and `ready`), flagging approval/question/trust prompts and failures alongside live tool calls, sub-agents, plan progress, and inline actions (`Stop`, `Dismiss`, `Reopen`, `Close`), with a tab badge counting items that need attention.
+- **Right rail (Chat Context):** the pond inspector column (`--context-w`, 296px) docked beside the chat transcript below the header/waterline — matching the TUI's right-hand sidebar — holding Context (gauge, pruning tick, speed & cache hit %), Plan (`PlanRiver` + numbered steps), Files (modified files with `+`/`−`, diff modal, reveal, and Undo last), Usage (cost, turns, tokens, cache hits, speed, sparkline + Details), Sub-agents (expandable runs + Inspect), LSP (active servers + Diagnostics), Skills (loaded + available), and Memory (notes + Manage). Pond-safe contrast tokens (`--cloth-ok`, `--cloth-fail`) carry additions, deletions, completed marks, issues, and pruning thresholds.
 
 ### Signature components
 - **The specimen plate** (ApprovalCard): the decision surface. Raised paper, 12px corners, dark 1px border, inset pale ring (5px inset), plate lift. Bitter headline ("quack asks to change a file"), serif lead, the diff as a mounted figure with a mono path header reading "SPECIMEN PLATE". Additions and deletions are numbered by **circled field marks drawn as CSS counters** — `counter-increment: mark` on each `.line.add`/`.line.del`, rendered as a 17px `::before` circle (1.5px `currentColor` ring, Archivo numeral) at the line's left — a deliberate adaptation from the sketch's SVG circles, robust to wrapping and theme; do not "fix" it back. An italic serif tally follows ("Field marks · N additions · M deletions"), then the actions: duck primary "Approve change ⏎", optional "Allow for this session", vermilion "Not this esc", and a clock-glyph waiting line. Enter approves from anywhere; Escape denies.
@@ -286,7 +292,8 @@ Edges do the framing. The header base and composer head carry a 3px `double` rul
 - **Context gauge:** the rail's context instrument — a 12px pill track on pond, sky fill (300ms ease-out) with the used-token note and live speed + cache hit readout (`xx tokens/s · yy% cache hit`) beneath, and a 2px dashed vermilion tick at the pruning threshold ("Pruning starts here"). At ≥90% of threshold the fill and percentage turn duck. Expanding it reveals the segment breakdown and "Compact now".
 - **Usage:** cost, turns, tokens sent, cache hit share, speed as a two-column mono `dl`, under it a per-request sparkline — one bar per model call, cached share in muted cloth-ink, fresh tokens in duck.
 - **Loaded Skills & LSP:** once a skill is activated in the session or a language server starts for the workspace, it surfaces directly in the rail (loaded skills pinned above the collapsible available list; active LSP servers with live status dot, diagnostics/state, and a quick button to open LSP diagnostics).
-- **Files:** the job's modified files as pond-mounted entries — mono path, green `+`/vermilion `−` counts, expandable per-file diff in terminal dark, and an "Undo last" danger-outlined action.
+- **Files:** the job's modified files as pond-mounted entries — mono path, green `+`/vermilion `−` counts, quick Reveal, and an "Undo last" action. File review moves to a paper dialog with numbered gutters, wrapped code, visible addition/removal signs, and light washes in both themes. Inline is the default; Side by side aligns before and after rows. The edit picker and hunk jump navigate recorded edits, not the net workspace diff. Approval diffs still use circled marks on the specimen plate.
+- **Plan river:** in both rail variants, dots mark water ahead of the duck and disappear at completion. The wake ends with a gap behind the duck, including when it turns green at the finish.
 - **The waterline:** a 3px bar under the header carrying context fill — sky normally, duck when nearing the pruning threshold (400ms ease-out), echoed by the context pill taking the live wash.
 - **Decision focus:** while a plate or questions card waits, transcript, composer, rail, and header dim to 55% opacity / 0.6 saturation.
 
@@ -308,5 +315,5 @@ Edges do the framing. The header base and composer head carry a 3px `double` rul
 - **Don't** add a third shadow, a glow, or a blur beyond the two named shadow tokens; depth is tonal steps and hairlines.
 - **Don't** put machine text (paths, commands, diffs, token counts) in anything but Spline Sans Mono, or prose in anything but Bitter.
 - **Don't** re-draw the duck: the brand mark is the bundled `icon.png` (`src/lib/assets/`), never an inline approximation.
-- **Don't** let the rail grow past its 336px column (`--sidebar-w`) or the workspace lose its 720×480 floor.
+- **Don't** let the left rail (`--sidebar-w`, 304px) or right context rail (`--context-w`, 296px) expand past their columns, let the outer viewport scroll, or let the workspace lose its 720×480 floor.
 - **Don't** rebuild the circled numerals as absolutely-positioned SVG overlays or per-line DOM nodes — the counter implementation is the recorded decision.

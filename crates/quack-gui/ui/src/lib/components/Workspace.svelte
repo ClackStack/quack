@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { tick } from 'svelte';
 	import { parsePlanSteps, summarizeJobs, type JobActionTarget } from '#lib/jobs';
 	import { isHttpUrl, type Session } from '#lib/session.svelte';
 	import type { SidebarProject } from '#lib/workspaces.svelte';
@@ -7,12 +8,14 @@
 	import SetupPanel from './SetupPanel.svelte';
 	import TrustPanel from './TrustPanel.svelte';
 	import Sidebar from './Sidebar.svelte';
+	import ContextRail from './ContextRail.svelte';
 	import Transcript from './Transcript.svelte';
 	import ApprovalCard from './ApprovalCard.svelte';
 	import QuestionsCard from './QuestionsCard.svelte';
 	import Composer from './Composer.svelte';
 	import ModelModal from './ModelModal.svelte';
 	import ContextModal from './ContextModal.svelte';
+	import DiffModal from './DiffModal.svelte';
 	import EgressModal from './EgressModal.svelte';
 	import MemoryModal from './MemoryModal.svelte';
 	import SettingsPanel from './SettingsPanel.svelte';
@@ -59,11 +62,33 @@
 	} = $props();
 
 	let sidebarOpen = $state(false);
-	let activeModal = $state<ModalKind | null>(null);
+	let contextCollapsed = $state(false);
+	let contextDrawerOpen = $state(false);
+	let windowWidth = $state(typeof window !== 'undefined' ? window.innerWidth : 1200);
+	let activeModal = $state<ModalKind | 'diff' | null>(null);
+	let diffTarget = $state.raw<{ path: string; job: string | null; trigger: HTMLButtonElement } | null>(null);
 	let paletteOpen = $state(false);
 	let memoryTarget = $state<{ scope: string; name: string; create?: boolean } | null>(null);
 	let compatBannerDismissed = $state(false);
 	let lastEscAt = 0;
+
+	const compactContext = $derived(windowWidth <= 1080);
+	const showContextRailSlot = $derived(!session.trust && !session.settingsOpen && !session.setupOpen);
+	const contextRailOpen = $derived(
+		showContextRailSlot && (compactContext ? contextDrawerOpen : !contextCollapsed)
+	);
+	const showContextRailDesktop = $derived(
+		showContextRailSlot && !compactContext && !contextCollapsed
+	);
+
+	function toggleContextRail() {
+		if (compactContext) {
+			contextDrawerOpen = !contextDrawerOpen;
+			if (contextDrawerOpen) sidebarOpen = false;
+		} else {
+			contextCollapsed = !contextCollapsed;
+		}
+	}
 
 	function openMemory(target?: { scope: string; name: string; create?: boolean }) {
 		memoryTarget = target ?? null;
@@ -118,11 +143,29 @@
 	// While a decision is on the table, the rest of the room steps back: the log,
 	// the rail and the composer dim so the specimen plate holds the only full-strength ink.
 	const awaiting = $derived(!!session.approval || !!session.questions || !!session.stepLimit);
+	const diffFile = $derived.by(() => {
+		const target = diffTarget;
+		if (target && target.job === session.sessionId) {
+			return session.editedFiles.find((file) => file.path === target.path);
+		}
+	});
+
+	async function closeDiff() {
+		activeModal = null;
+		const trigger = diffTarget?.trigger;
+		diffTarget = null;
+		// The composer refocuses when a modal closes; return to the file instead.
+		await tick();
+		if (trigger?.isConnected) trigger.focus({ preventScroll: true });
+	}
 
 	$effect(() => {
 		if (awaiting || session.trust || session.setupOpen) {
 			activeModal = null;
 			paletteOpen = false;
+			contextDrawerOpen = false;
+		} else if (session.settingsOpen) {
+			contextDrawerOpen = false;
 		}
 	});
 
@@ -144,9 +187,18 @@
 		void session.tab;
 		activeModal = null;
 		paletteOpen = false;
+		contextDrawerOpen = false;
+		diffTarget = null;
 		memoryTarget = null;
 		compatBannerDismissed = false;
 		lastEscAt = 0;
+	});
+
+	$effect(() => {
+		if (activeModal === 'diff' && !diffFile) {
+			activeModal = null;
+			diffTarget = null;
+		}
 	});
 
 	$effect(() => {
@@ -184,6 +236,7 @@
 	}
 
 	function onWindowKeydown(event: KeyboardEvent) {
+		if (activeModal === 'diff') return;
 		if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') {
 			if (session.trust) return;
 			event.preventDefault();
@@ -242,6 +295,12 @@
 			!event.altKey &&
 			!event.shiftKey
 		) {
+			if (sidebarOpen || contextDrawerOpen) {
+				event.preventDefault();
+				sidebarOpen = false;
+				contextDrawerOpen = false;
+				return;
+			}
 			if (session.streaming || session.turnPending) {
 				lastEscAt = 0;
 				event.preventDefault();
@@ -261,10 +320,18 @@
 	}
 </script>
 
-<svelte:window onkeydown={onWindowKeydown} />
+<svelte:window bind:innerWidth={windowWidth} onkeydown={onWindowKeydown} />
 
-<div class="workspace" class:awaiting>
-	<div id="workspace-sidebar" class="sidebar" class:open={sidebarOpen}>
+<div class={['workspace', { awaiting }]}>
+	{#if sidebarOpen}
+		<button
+			type="button"
+			class="drawer-scrim left-scrim"
+			aria-label="Close projects drawer"
+			onclick={() => (sidebarOpen = false)}
+		></button>
+	{/if}
+	<div id="workspace-sidebar" class={['sidebar', { open: sidebarOpen }]}>
 		<Sidebar
 			{session}
 			{sessions}
@@ -286,37 +353,20 @@
 			{onReopenJob}
 			{onCloseJob}
 			{onNewTab}
-			onOpenMemory={(target) => {
-				sidebarOpen = false;
-				openMemory(target);
-			}}
-			onOpenDiagnostics={() => {
-				sidebarOpen = false;
-				void session.refreshLsp();
-				void session.refreshLspDiagnostics();
-				activeModal = 'diagnostics';
-			}}
-			onOpenStats={() => {
-				sidebarOpen = false;
-				void session.refreshStats();
-				activeModal = 'stats';
-			}}
-			onOpenTasks={() => {
-				sidebarOpen = false;
-				activeModal = 'tasks';
-			}}
-			onOpenCompat={() => {
-				sidebarOpen = false;
-				activeModal = 'compat';
-			}}
 		/>
 	</div>
 	<div class="pane">
 		<Header
 			{session}
 			{sidebarOpen}
+			{contextRailOpen}
+			showContextToggle={showContextRailSlot}
 			{attentionCount}
-			onToggleSidebar={() => (sidebarOpen = !sidebarOpen)}
+			onToggleSidebar={() => {
+				sidebarOpen = !sidebarOpen;
+				if (sidebarOpen) contextDrawerOpen = false;
+			}}
+			onToggleContextRail={toggleContextRail}
 			onOpenEgress={() => (activeModal = 'egress')}
 			onOpenMemory={() => openMemory()}
 			onOpenDiagnostics={() => {
@@ -326,7 +376,8 @@
 			}}
 			onOpenPalette={() => (paletteOpen = true)}
 		/>
-		<main>
+		<div class={['workspace-body', { 'with-context': showContextRailDesktop }]}>
+			<main>
 			{#if session.actionError || openError}
 				<div class="action-error" role="alert">
 					<span>{session.actionError ?? openError}</span><button
@@ -477,13 +528,76 @@
 				/>
 			{/if}
 			</main>
+			{#if showContextRailSlot}
+				{#if compactContext && contextDrawerOpen}
+					<button
+						type="button"
+						class="drawer-scrim right-scrim"
+						aria-label="Close chat context drawer"
+						onclick={() => (contextDrawerOpen = false)}
+					></button>
+				{/if}
+				<div
+					id="workspace-context"
+					class={[
+						'context-sidebar',
+						{
+							collapsed: !compactContext && contextCollapsed,
+							open: compactContext && contextDrawerOpen
+						}
+					]}
+				>
+					<ContextRail
+						{session}
+						onOpenDiff={(path, trigger) => {
+							if (awaiting || session.trust || session.setupOpen) return;
+							contextDrawerOpen = false;
+							diffTarget = { path, job: session.sessionId, trigger };
+							activeModal = 'diff';
+						}}
+						onOpenMemory={(target) => {
+							contextDrawerOpen = false;
+							openMemory(target);
+						}}
+						onOpenDiagnostics={() => {
+							contextDrawerOpen = false;
+							void session.refreshLsp();
+							void session.refreshLspDiagnostics();
+							activeModal = 'diagnostics';
+						}}
+						onOpenStats={() => {
+							contextDrawerOpen = false;
+							void session.refreshStats();
+							activeModal = 'stats';
+						}}
+						onOpenTasks={() => {
+							contextDrawerOpen = false;
+							activeModal = 'tasks';
+						}}
+						onOpenCompat={() => {
+							contextDrawerOpen = false;
+							activeModal = 'compat';
+						}}
+					/>
+				</div>
+			{/if}
 		</div>
 	</div>
+</div>
 
 {#if activeModal === 'model'}
 	<ModelModal {session} onClose={() => (activeModal = null)} />
 {:else if activeModal === 'context'}
 	<ContextModal {session} onClose={() => (activeModal = null)} />
+{:else if activeModal === 'diff' && diffFile}
+	<DiffModal
+		file={diffFile}
+		closed={session.closed}
+		onFileAction={async (openFile) => {
+			return (await session.revealFile(diffFile.path, openFile)) ?? null;
+		}}
+		onClose={() => void closeDiff()}
+	/>
 {:else if activeModal === 'egress'}
 	<EgressModal
 		{session}
@@ -542,15 +656,20 @@
 
 <style>
 	.workspace {
-		height: 100vh;
+		position: fixed;
+		inset: 0;
+		width: 100%;
+		height: 100%;
 		display: grid;
-		/* The rail runs the full height of the window; the header and the
-		   waterline belong to the chat pane alone. */
+		/* The left rail runs the full height of the window; the header and the
+		   waterline span the active workspace pane (chat + right context rail). */
 		grid-template-columns: var(--sidebar-w) minmax(0, 1fr);
+		grid-template-rows: minmax(0, 1fr);
 		overflow: hidden;
 	}
 
 	.action-error {
+		flex: none;
 		display: flex;
 		align-items: center;
 		gap: 16px;
@@ -563,6 +682,7 @@
 		flex: 1;
 	}
 	.update-banner {
+		flex: none;
 		display: flex;
 		align-items: center;
 		gap: 10px;
@@ -596,15 +716,37 @@
 	}
 
 	.sidebar {
+		min-width: 0;
 		min-height: 0;
+		height: 100%;
 		display: grid;
+		grid-template-rows: minmax(0, 1fr);
+		overflow: hidden;
 	}
 
 	.pane {
 		min-width: 0;
 		min-height: 0;
+		height: 100%;
 		display: grid;
+		grid-template-columns: minmax(0, 1fr);
 		grid-template-rows: auto auto minmax(0, 1fr);
+		overflow: hidden;
+	}
+
+	.workspace-body {
+		position: relative;
+		min-width: 0;
+		min-height: 0;
+		height: 100%;
+		display: grid;
+		grid-template-columns: minmax(0, 1fr);
+		grid-template-rows: minmax(0, 1fr);
+		overflow: hidden;
+	}
+
+	.workspace-body.with-context {
+		grid-template-columns: minmax(0, 1fr) var(--context-w);
 	}
 
 	main {
@@ -612,11 +754,30 @@
 		flex-direction: column;
 		min-height: 0;
 		min-width: 0;
+		overflow: hidden;
+	}
+
+	.context-sidebar {
+		min-width: 0;
+		min-height: 0;
+		height: 100%;
+		display: grid;
+		grid-template-rows: minmax(0, 1fr);
+		overflow: hidden;
+	}
+
+	.context-sidebar.collapsed {
+		display: none;
+	}
+
+	.drawer-scrim {
+		display: none;
 	}
 
 	.decision-slot {
 		flex: 0 1 auto;
 		min-height: 0;
+		max-height: 55%;
 		padding-top: 4px;
 		overflow-y: auto;
 		overscroll-behavior: contain;
@@ -626,6 +787,7 @@
 	.awaiting :global(.transcript),
 	.awaiting :global(.composer),
 	.awaiting :global(.rail),
+	.awaiting :global(.context-rail),
 	.awaiting :global(header),
 	.plan-bar {
 		transition:
@@ -636,12 +798,14 @@
 	.awaiting :global(.transcript),
 	.awaiting :global(.composer),
 	.awaiting :global(.rail),
+	.awaiting :global(.context-rail),
 	.awaiting :global(header) {
 		opacity: 0.55;
 		filter: saturate(0.6);
 	}
 
 	.plan-bar {
+		flex: none;
 		display: flex;
 		align-items: center;
 		gap: var(--sp-md);
@@ -777,9 +941,33 @@
 		}
 	}
 
+	@media (max-width: 1080px) {
+		.workspace-body.with-context {
+			grid-template-columns: minmax(0, 1fr);
+		}
+		.context-sidebar {
+			display: none;
+		}
+		.context-sidebar.open {
+			display: grid;
+			position: absolute;
+			inset: 0 0 0 auto;
+			width: var(--context-w);
+			max-width: 86vw;
+			z-index: 20;
+			box-shadow: var(--shadow-pop);
+		}
+		.right-scrim {
+			display: block;
+			position: absolute;
+			inset: 0;
+			background: var(--scrim);
+			z-index: 15;
+		}
+	}
+
 	@media (max-width: 900px) {
 		.workspace {
-			position: relative;
 			grid-template-columns: minmax(0, 1fr);
 		}
 		.sidebar {
@@ -791,7 +979,15 @@
 			inset: 0 auto 0 0;
 			width: var(--sidebar-w);
 			max-width: 86vw;
-			z-index: 20;
+			z-index: 25;
+			box-shadow: var(--shadow-pop);
+		}
+		.left-scrim {
+			display: block;
+			position: absolute;
+			inset: 0;
+			background: var(--scrim);
+			z-index: 22;
 		}
 	}
 </style>

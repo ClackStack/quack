@@ -241,11 +241,48 @@ describe('action recovery', () => {
 		session.onEvent({
 			event: 'session_resumed',
 			session: { ...sessionInfo, id: 'saved' },
-			items: [{ kind: 'assistant', text: 'Saved response' }]
+			items: [
+				{ kind: 'user', text: 'Saved prompt' },
+				{ kind: 'assistant', text: '   \n' },
+				{ kind: 'tool', summary: 'read notes', ok: true, result: 'Saved output' },
+				{ kind: 'assistant', text: 'Saved response' }
+			]
 		});
 		session.onEvent({ event: 'session_configured', session: { ...sessionInfo, id: 'saved' } });
-		expect(session.items).toHaveLength(1);
-		expect(session.items[0]).toMatchObject({ text: 'Saved response' });
+		expect(session.items).toMatchObject([
+			{ kind: 'user', text: 'Saved prompt' },
+			{ kind: 'tool', output: 'Saved output' },
+			{ kind: 'assistant', text: 'Saved response', streaming: false }
+		]);
+	});
+
+	it('does not leave summary dividers after empty turns or duplicate completions', () => {
+		const { session } = fixture();
+		const done = { event: 'turn_complete', turn: 1, usage: { prompt_tokens: 20, completion_tokens: 1 } } as const;
+		session.onEvent({ event: 'turn_started', turn: 1 });
+		session.onEvent({ event: 'assistant_delta', text: '\n ' });
+		session.onEvent(done);
+		expect(session.items).toEqual([]);
+		session.onEvent({ event: 'turn_started', turn: 2 });
+		session.onEvent({ event: 'assistant_delta', text: 'A real reply' });
+		session.onEvent({ ...done, turn: 2 });
+		session.onEvent({ ...done, turn: 2 });
+		expect(session.items.map(({ kind }) => kind)).toEqual(['assistant', 'turn_summary']);
+	});
+
+	it('materializes assistant_rewrite even when no prior assistant_delta arrived', () => {
+		const { session } = fixture();
+		session.onEvent({ event: 'turn_started', turn: 1 });
+		session.onEvent({ event: 'assistant_rewrite', text: 'Rewritten reply from gate' });
+		expect(session.items).toMatchObject([
+			{ kind: 'assistant', text: 'Rewritten reply from gate', streaming: true }
+		]);
+		session.onEvent({ event: 'turn_complete', turn: 1, usage: { prompt_tokens: 10, completion_tokens: 5 } });
+		expect(session.items[0]).toMatchObject({
+			kind: 'assistant',
+			text: 'Rewritten reply from gate',
+			streaming: false
+		});
 	});
 });
 
@@ -474,7 +511,7 @@ describe('field notes: skills, stats and specimens', () => {
 			result: {
 				ok: true,
 				summary: 'edited 1 place',
-				detail: '--- a/src/one.ts\n+++ b/src/one.ts\n@@\n-old\n+new\n+newer'
+				detail: '--- a/src/one.ts\n+++ b/src/one.ts\n@@ -1 +1,2 @@\n-old\n+new\n+newer'
 			}
 		});
 		session.onEvent({
@@ -487,14 +524,39 @@ describe('field notes: skills, stats and specimens', () => {
 			result: {
 				ok: true,
 				summary: 'edit 2 files',
-				detail: '--- a/src/two.ts\n+++ b/src/two.ts\n@@\n+a\n--- a/src/three.rs\n+++ b/src/three.rs\n@@\n-b'
+				detail: '--- a/src/two.ts\n+++ b/src/two.ts\n@@ -0,0 +1 @@\n+a\n--- a/src/three.rs\n+++ b/src/three.rs\n@@ -1 +0,0 @@\n-b'
 			}
 		});
 		const files = session.editedFiles;
 		expect(files.map((f) => f.path)).toEqual(['src/one.ts', 'src/two.ts', 'src/three.rs']);
-		expect(files[0]).toMatchObject({ adds: 2, dels: 1, ops: 1 });
+		expect(files[0]).toMatchObject({ adds: 2, dels: 1 });
+		expect(files[0].edits).toHaveLength(1);
 		expect(files[1]).toMatchObject({ adds: 1, dels: 0 });
 		expect(files[2]).toMatchObject({ adds: 0, dels: 1 });
+		expect(files[1].edits[0].sections.map(({ path }) => path)).toEqual(['src/two.ts']);
+	});
+
+	it('keeps separate edits of one file in history, including one without a diff', () => {
+		const { session } = fixture();
+		session.onEvent({ event: 'session_resumed', session: sessionInfo, items: [
+			{ kind: 'tool', summary: 'edit notes.txt', result: 'Updated', ok: true,
+				detail: '--- a/notes.txt\n+++ b/notes.txt\n@@ -1 +1 @@\n-old\n+new' },
+			{ kind: 'tool', summary: 'edit notes.txt', result: 'No textual changes', ok: true },
+			{ kind: 'tool', summary: 'edit bad.txt', result: 'Access denied', ok: false }
+		] });
+		expect(session.editedFiles).toHaveLength(1);
+		const [file] = session.editedFiles;
+		expect(file).toMatchObject({ path: 'notes.txt', adds: 1, dels: 1 });
+		expect(file.edits.map(({ sections }) => sections.length)).toEqual([1, 0]);
+	});
+
+	it('does not treat a patch quoted in saved non-edit tool output as an edit', () => {
+		const { session } = fixture();
+		session.onEvent({ event: 'session_resumed', session: sessionInfo, items: [{
+			kind: 'tool', summary: 'explore exports', result: 'Suggested patch', ok: true,
+			detail: '--- a/notes.txt\n+++ b/notes.txt\n@@ -1 +1 @@\n-old\n+new'
+		}] });
+		expect(session.editedFiles).toEqual([]);
 	});
 
 	it('re-reads the usage and context after a turn completes', () => {

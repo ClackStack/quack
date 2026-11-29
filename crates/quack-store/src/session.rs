@@ -20,6 +20,8 @@ use crate::time;
 pub const FORMAT_VERSION: u64 = 1;
 
 static SESSION_SEQ: AtomicU64 = AtomicU64::new(0);
+// In-process appends must not land between retention's index read and replacement.
+static INDEX_LOCK: Mutex<()> = Mutex::new(());
 
 /// Generate a 12-character lowercase hex session id (48 bits) from OS-seeded randomness.
 pub fn new_session_id() -> String {
@@ -80,21 +82,30 @@ impl ProjectSessions {
 
     /// Sessions, most recently updated first.
     pub fn list(&self) -> Vec<IndexEntry> {
-        let Ok(f) = File::open(self.index_path()) else {
-            return Vec::new();
+        self.read_index().unwrap_or_else(|e| {
+            tracing::warn!(error = %e, path = %self.index_path().display(), "cannot read session index");
+            Vec::new()
+        })
+    }
+
+    fn read_index(&self) -> std::io::Result<Vec<IndexEntry>> {
+        let f = match File::open(self.index_path()) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(e),
         };
         // Keep the last write per id, remembering its line, to break ties within a second
         // (later line = later write, first among equal `updated`).
         let mut by_id: HashMap<String, (usize, IndexEntry)> = HashMap::new();
-        for (line_no, line) in BufReader::new(f).lines().map_while(Result::ok).enumerate() {
-            let Ok(e) = serde_json::from_str::<IndexEntry>(&line) else {
+        for (line_no, line) in BufReader::new(f).split(b'\n').enumerate() {
+            let Ok(e) = serde_json::from_slice::<IndexEntry>(&line?) else {
                 continue;
             };
             by_id.insert(e.id.clone(), (line_no, e));
         }
         let mut entries: Vec<(usize, IndexEntry)> = by_id.into_values().collect();
         entries.sort_by(|a, b| b.1.updated.cmp(&a.1.updated).then(b.0.cmp(&a.0)));
-        entries.into_iter().map(|(_, e)| e).collect()
+        Ok(entries.into_iter().map(|(_, e)| e).collect())
     }
 
     /// Find by exact id or unique prefix.
@@ -122,6 +133,7 @@ impl ProjectSessions {
     }
 
     fn append_index(&self, e: &IndexEntry) -> std::io::Result<()> {
+        let _guard = INDEX_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
         let mut f = OpenOptions::new()
             .create(true)
             .append(true)
@@ -177,65 +189,86 @@ impl ProjectSessions {
     /// Remove saved sessions whose last update is strictly older than `cutoff_unix`
     /// (never removing `keep_id`), deleting their session folders and compacting
     /// `index.jsonl`. When `dry_run` is true, nothing is deleted or rewritten.
+    /// A deletion error stops the prune and leaves that session indexed, even when
+    /// earlier deletions succeeded.
     pub fn prune_older_than(
         &self,
         cutoff_unix: u64,
         dry_run: bool,
         keep_id: Option<&str>,
     ) -> std::io::Result<PruneReport> {
-        let all = self.list();
-        if all.is_empty() {
-            return Ok(PruneReport::default());
-        }
-        let mut removed = Vec::new();
-        let mut kept = Vec::new();
-        for entry in all {
-            let protected = keep_id.is_some_and(|k| k == entry.id);
-            if !protected && entry.updated < cutoff_unix {
-                removed.push(entry);
-            } else {
-                kept.push(entry);
-            }
-        }
-        if removed.is_empty() {
-            return Ok(PruneReport {
-                removed: Vec::new(),
-                kept: kept.len(),
-                bytes_freed: 0,
-            });
-        }
-        let mut bytes_freed = 0u64;
-        for entry in &removed {
-            let path = self.dir.join(&entry.dir);
-            bytes_freed = bytes_freed.saturating_add(dir_size(&path));
-            if !dry_run && path.exists() {
-                let _ = std::fs::remove_dir_all(&path);
-            }
-        }
-        if !dry_run {
-            // Write oldest-first so the append-only order matches normal operation.
-            kept.reverse();
-            let mut buf = String::new();
-            for entry in &kept {
-                let line = serde_json::to_string(entry)
-                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-                buf.push_str(&line);
-                buf.push('\n');
-            }
-            let index = self.index_path();
-            let seq = HISTORY_SEQ.fetch_add(1, Ordering::Relaxed);
-            let tmp = index.with_extension(format!("jsonl.{}.{seq}.tmp", std::process::id()));
-            std::fs::write(&tmp, buf)
-                .and_then(|()| rename_replacing(&tmp, &index))
-                .inspect_err(|_| {
-                    let _ = std::fs::remove_file(&tmp);
-                })?;
-        }
-        Ok(PruneReport {
-            removed,
-            kept: kept.len(),
-            bytes_freed,
+        self.prune_with(cutoff_unix, dry_run, keep_id, |path| {
+            std::fs::remove_dir_all(path)
         })
+    }
+
+    fn prune_with(
+        &self,
+        cutoff_unix: u64,
+        dry_run: bool,
+        keep_id: Option<&str>,
+        mut remove_dir: impl FnMut(&Path) -> std::io::Result<()>,
+    ) -> std::io::Result<PruneReport> {
+        let _guard = INDEX_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut entries = self.read_index()?.into_iter();
+        let mut report = PruneReport::default();
+        let mut kept = Vec::new();
+        let mut failure = None;
+        while let Some(entry) = entries.next() {
+            if keep_id == Some(entry.id.as_str()) || entry.updated >= cutoff_unix {
+                kept.push(entry);
+                continue;
+            }
+            let path = self.dir.join(&entry.dir);
+            let mut size = dir_size(&path);
+            if !dry_run {
+                match remove_dir(&path) {
+                    Ok(()) => {}
+                    Err(e)
+                        if e.kind() == std::io::ErrorKind::NotFound
+                            && std::fs::symlink_metadata(&path)
+                                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+                    {
+                        size = 0;
+                    }
+                    Err(e) => {
+                        failure = Some(std::io::Error::new(
+                            e.kind(),
+                            format!("cannot remove {}: {e}", path.display()),
+                        ));
+                        kept.push(entry);
+                        kept.extend(entries);
+                        break;
+                    }
+                }
+            }
+            report.bytes_freed = report.bytes_freed.saturating_add(size);
+            report.removed.push(entry);
+        }
+        if !dry_run && !report.removed.is_empty() {
+            self.replace_index(&kept)?;
+        }
+        report.kept = kept.len();
+        failure.map_or(Ok(report), Err)
+    }
+
+    fn replace_index(&self, kept: &[IndexEntry]) -> std::io::Result<()> {
+        let mut buf = String::new();
+        // Write oldest-first so the append-only order matches normal operation.
+        for entry in kept.iter().rev() {
+            let line = serde_json::to_string(entry)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+            buf.push_str(&line);
+            buf.push('\n');
+        }
+        let index = self.index_path();
+        let seq = HISTORY_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = index.with_extension(format!("jsonl.{}.{seq}.tmp", std::process::id()));
+        std::fs::write(&tmp, buf)
+            .and_then(|()| rename_replacing(&tmp, &index))
+            .inspect_err(|_| {
+                let _ = std::fs::remove_file(&tmp);
+            })
     }
 }
 
@@ -275,23 +308,22 @@ pub fn prune_all_projects(
 /// Parse a retention duration like `30d`, `2w`, `12h`, `45m`, or `60s` into seconds.
 pub fn parse_duration_secs(spec: &str) -> Result<u64, String> {
     let trimmed = spec.trim();
-    if trimmed.is_empty() {
+    let Some((suffix, unit)) = trimmed.char_indices().next_back() else {
         return Err("duration cannot be empty; expected e.g. `30d`, `2w`, `12h`".into());
-    }
-    let (num, unit) = trimmed.split_at(trimmed.len().saturating_sub(1));
+    };
     let multiplier: u64 = match unit {
-        "s" | "S" => 1,
-        "m" | "M" => 60,
-        "h" | "H" => 3_600,
-        "d" | "D" => 86_400,
-        "w" | "W" => 7 * 86_400,
+        's' | 'S' => 1,
+        'm' | 'M' => 60,
+        'h' | 'H' => 3_600,
+        'd' | 'D' => 86_400,
+        'w' | 'W' => 7 * 86_400,
         _ => {
             return Err(format!(
                 "invalid duration `{trimmed}`: end with `s`, `m`, `h`, `d`, or `w` (e.g. `30d`)"
             ));
         }
     };
-    let count: u64 = num.parse().map_err(|_| {
+    let count: u64 = trimmed[..suffix].parse().map_err(|_| {
         format!("invalid duration `{trimmed}`: expected a positive number before `{unit}`")
     })?;
     if count == 0 {
@@ -725,6 +757,107 @@ mod tests {
         assert_eq!(ps.list()[0].id, "keep00000002");
     }
 
+    fn entry(id: &str, updated: u64) -> IndexEntry {
+        IndexEntry {
+            id: id.into(),
+            dir: id.into(),
+            started: updated,
+            updated,
+            title: String::new(),
+            model: String::new(),
+            turns: 0,
+        }
+    }
+
+    #[test]
+    fn prune_keeps_failed_deletion_and_stops_before_other_candidates() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let ps = ProjectSessions {
+            dir: tmp.path().to_owned(),
+        };
+        let removed = entry("removed", 3);
+        let failed = entry("failed", 2);
+        let untouched = entry("untouched", 1);
+        for item in [&removed, &failed, &untouched] {
+            ps.append_index(item).expect("append entry");
+            std::fs::create_dir(ps.dir.join(&item.dir)).expect("create session directory");
+        }
+
+        let error = ps
+            .prune_with(4, false, None, |path| {
+                if path.ends_with(&failed.dir) {
+                    Err(std::io::Error::other("injected deletion failure"))
+                } else {
+                    std::fs::remove_dir_all(path)
+                }
+            })
+            .expect_err("failed deletion must not be reported as success");
+
+        assert!(
+            error
+                .to_string()
+                .contains("failed: injected deletion failure"),
+            "{error}"
+        );
+        assert!(!ps.dir.join(&removed.dir).exists());
+        assert!(ps.dir.join(&failed.dir).is_dir());
+        assert!(ps.dir.join(&untouched.dir).is_dir());
+        assert_eq!(ps.list(), [failed, untouched]);
+    }
+
+    #[test]
+    fn prune_clears_missing_directory_without_counting_freed_bytes() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let ps = ProjectSessions {
+            dir: tmp.path().to_owned(),
+        };
+        let missing = entry("missing", 1);
+        ps.append_index(&missing).expect("append missing entry");
+        let report = ps.prune_older_than(2, false, None).expect("prune");
+        assert_eq!(report.removed, [missing]);
+        assert_eq!(report.bytes_freed, 0);
+        assert!(ps.list().is_empty());
+    }
+
+    #[test]
+    fn prune_and_concurrent_append_keep_the_new_index_entry() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let ps = ProjectSessions {
+            dir: tmp.path().to_owned(),
+        };
+        let old = entry("old", 1);
+        let new = entry("new", 3);
+        let old_dir = ps.dir.join(&old.dir);
+        std::fs::create_dir(&old_dir).expect("create session directory");
+        ps.append_index(&old).expect("append old entry");
+
+        std::thread::scope(|scope| {
+            let (start, start_rx) = std::sync::mpsc::sync_channel(0);
+            let (appending, appending_rx) = std::sync::mpsc::sync_channel(0);
+            let (project, new_entry) = (&ps, &new);
+            scope.spawn(move || {
+                start_rx.recv().expect("prune reached deletion");
+                appending.send(()).expect("notify of concurrent append");
+                project.append_index(new_entry).expect("append new entry");
+            });
+
+            let report = ps
+                .prune_with(2, false, None, move |path| {
+                    assert!(matches!(
+                        INDEX_LOCK.try_lock(),
+                        Err(std::sync::TryLockError::WouldBlock)
+                    ));
+                    start.send(()).expect("start append after index read");
+                    appending_rx.recv().expect("append is starting");
+                    std::fs::remove_dir_all(path)
+                })
+                .expect("prune");
+            assert_eq!(report.removed, [old]);
+        });
+
+        assert_eq!(ps.list(), [new]);
+    }
+
     #[test]
     fn parse_duration_handles_units_and_rejects_bad_values() {
         assert_eq!(parse_duration_secs("30d"), Ok(30 * 86_400));
@@ -735,5 +868,9 @@ mod tests {
         assert!(parse_duration_secs("0d").is_err());
         assert!(parse_duration_secs("30").is_err());
         assert!(parse_duration_secs("").is_err());
+        assert_eq!(parse_duration_secs(" 2H "), Ok(2 * 3_600));
+        assert!(parse_duration_secs("1é").is_err());
+        assert!(parse_duration_secs("２d").is_err());
+        assert!(parse_duration_secs("18446744073709551615d").is_err());
     }
 }

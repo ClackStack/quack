@@ -18,7 +18,13 @@
 //! ignoring indentation. Every file is checked before any is written. [`Change`] and its
 //! helpers are shared with `edit_blocks`.
 
-use std::path::PathBuf;
+use std::fs::{self, File, Permissions};
+use std::io::{self, Write};
+#[cfg(unix)]
+use std::os::unix::fs::symlink as symlink_file;
+#[cfg(windows)]
+use std::os::windows::fs::symlink_file;
+use std::path::{Path, PathBuf};
 
 use futures::future::BoxFuture;
 use quack_config::settings::EditFormat;
@@ -52,7 +58,7 @@ impl Change {
 
 /// Load an existing file for a model-authored change, refusing one the model never
 /// read, or that changed since it did.
-pub(crate) fn load(ctx: &ToolCtx, path: &std::path::Path, shown: &str) -> Result<TextFile, String> {
+pub(crate) fn load(ctx: &ToolCtx, path: &Path, shown: &str) -> Result<TextFile, String> {
     if !path.exists() {
         return Err(format!("{shown} does not exist"));
     }
@@ -82,47 +88,16 @@ pub(crate) fn preview(changes: &[Change]) -> ApprovalRequest {
     }
 }
 
-/// Write every change atomically; reports what was done or rolls back if any file fails.
+/// Apply the planned changes, attempting to restore affected files on error.
 pub(crate) fn write(changes: &[Change], ctx: &ToolCtx) -> Result<ToolOutput, String> {
+    apply_changes(changes, overwrite)?;
+
     let mut lines = Vec::new();
     let mut details = Vec::new();
     let (mut add, mut del) = (0, 0);
-    let mut written: Vec<(&Change, Option<Vec<u8>>)> = Vec::new();
     for c in changes {
-        // Rollback bytes: the file as it was loaded, so no re-read is needed; only a
-        // file this call creates without having loaded it (a `Move to:` onto itself)
-        // is read from disk.
-        let old_bytes = match &c.before {
-            Some(f) => Some(f.encode(&f.text).into_bytes()),
-            None if c.path.exists() => match std::fs::read(&c.path) {
-                Ok(b) => Some(b),
-                Err(e) => {
-                    rollback(&written);
-                    return Err(io_msg(&c.path, &e));
-                }
-            },
-            None => None,
-        };
         match c.after.as_deref() {
             Some(text) => {
-                if let Some(dir) = c.path.parent()
-                    && let Err(e) = std::fs::create_dir_all(dir)
-                {
-                    rollback(&written);
-                    return Err(io_msg(dir, &e));
-                }
-                let bytes = match &c.before {
-                    Some(f) => f.encode(text),
-                    None => text.to_owned(),
-                };
-                if let Err(e) = std::fs::write(&c.path, bytes) {
-                    rollback(&written);
-                    return Err(format!(
-                        "Transaction failed: could not write {}: {e}. All changes in this call were rolled back.",
-                        c.shown
-                    ));
-                }
-                written.push((c, old_bytes));
                 let commit = crate::text::commit(
                     ctx,
                     &c.path,
@@ -144,11 +119,6 @@ pub(crate) fn write(changes: &[Change], ctx: &ToolCtx) -> Result<ToolOutput, Str
                 del += commit.del;
             }
             None => {
-                if let Err(e) = std::fs::remove_file(&c.path) {
-                    rollback(&written);
-                    return Err(io_msg(&c.path, &e));
-                }
-                written.push((c, old_bytes));
                 lines.push(format!("Deleted {}", c.shown));
                 let (a, d) = diff_stats(c.before_text(), "");
                 add += a;
@@ -163,15 +133,112 @@ pub(crate) fn write(changes: &[Change], ctx: &ToolCtx) -> Result<ToolOutput, Str
     )
 }
 
-fn rollback(written: &[(&Change, Option<Vec<u8>>)]) {
-    for (c, old_bytes) in written.iter().rev() {
-        match old_bytes {
-            Some(b) => {
-                let _ = std::fs::write(&c.path, b);
+enum Undo {
+    RemoveCreated,
+    RestoreWritten(Vec<u8>),
+    RecreateDeleted(Vec<u8>, Permissions),
+    RecreateLink(PathBuf),
+}
+
+fn overwrite(file: &mut File, bytes: &[u8]) -> io::Result<()> {
+    file.set_len(0)?;
+    file.write_all(bytes)
+}
+
+fn apply_changes(
+    changes: &[Change],
+    mut write: impl FnMut(&mut File, &[u8]) -> io::Result<()>,
+) -> Result<(), String> {
+    let mut journal = Vec::new();
+    for c in changes {
+        if let Err(cause) = apply_change(c, &mut journal, &mut write) {
+            let failures: Vec<_> = journal
+                .into_iter()
+                .rev()
+                .filter_map(|(path, undo)| {
+                    undo.restore(path, &mut write)
+                        .err()
+                        .map(|e| format!("{path}: {e}", path = path.display()))
+                })
+                .collect();
+            return if failures.is_empty() {
+                Err(format!(
+                    "Edit failed; all file changes were rolled back: {cause}"
+                ))
+            } else {
+                Err(format!(
+                    "Edit failed and rollback was incomplete: {cause}\nCheck these paths before continuing:\n{}",
+                    failures.join("\n")
+                ))
+            };
+        }
+    }
+    Ok(())
+}
+
+fn apply_change<'a>(
+    change: &'a Change,
+    journal: &mut Vec<(&'a Path, Undo)>,
+    write: &mut impl FnMut(&mut File, &[u8]) -> io::Result<()>,
+) -> Result<(), String> {
+    let path = change.path.as_path();
+    let err = |e| io_msg(path, &e);
+    if let Some(text) = &change.after {
+        if let Some(dir) = path.parent() {
+            fs::create_dir_all(dir).map_err(|e| io_msg(dir, &e))?;
+        }
+        let (mut file, undo) = match fs::read(path) {
+            Ok(bytes) => (
+                File::options().write(true).open(path).map_err(err)?,
+                Undo::RestoreWritten(bytes),
+            ),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                (File::create_new(path).map_err(err)?, Undo::RemoveCreated)
             }
-            None => {
-                let _ = std::fs::remove_file(&c.path);
+            Err(e) => return Err(err(e)),
+        };
+        // Opening an existing file doesn't truncate it; the journal must be in place
+        // before the first operation that can leave the contents partially written.
+        journal.push((path, undo));
+        match &change.before {
+            Some(before) => write(&mut file, before.encode(text).as_bytes()),
+            None => write(&mut file, text.as_bytes()),
+        }
+        .map_err(err)?;
+    } else {
+        let meta = fs::symlink_metadata(path).map_err(err)?;
+        let undo = if meta.is_symlink() {
+            Undo::RecreateLink(fs::read_link(path).map_err(err)?)
+        } else {
+            Undo::RecreateDeleted(fs::read(path).map_err(err)?, meta.permissions())
+        };
+        fs::remove_file(path).map_err(err)?;
+        journal.push((path, undo));
+    }
+    Ok(())
+}
+
+impl Undo {
+    fn restore(
+        self,
+        path: &Path,
+        write: &mut impl FnMut(&mut File, &[u8]) -> io::Result<()>,
+    ) -> io::Result<()> {
+        match self {
+            Self::RemoveCreated => match fs::remove_file(path) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+                result => result,
+            },
+            Self::RestoreWritten(bytes) => {
+                let mut file = File::options().write(true).open(path)?;
+                write(&mut file, &bytes)
             }
+            Self::RecreateDeleted(bytes, permissions) => {
+                let mut file = File::create_new(path)?;
+                write(&mut file, &bytes)?;
+                file.set_permissions(permissions)
+            }
+            Self::RecreateLink(target) => symlink_file(target, path),
         }
     }
 }
@@ -620,6 +687,129 @@ impl Tool for ApplyPatch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn change(path: &Path, after: Option<&str>) -> Change {
+        Change {
+            path: path.to_owned(),
+            shown: path.display().to_string(),
+            before: path
+                .exists()
+                .then(|| TextFile::load(path).expect("load file")),
+            after: after.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn partial_write_rolls_back_both_files_byte_for_byte() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let first = root.path().join("first.txt");
+        let second = root.path().join("second.txt");
+        let mixed = b"\xef\xbb\xbfone\r\ntwo\n";
+        fs::write(&first, mixed).expect("write first");
+        fs::write(&second, "original").expect("write second");
+
+        let edits = [change(&first, Some("new\n")), change(&second, Some("fail"))];
+        let error = apply_changes(&edits, |file, bytes| {
+            if bytes == b"fail" {
+                overwrite(file, b"f")?;
+                return Err(io::Error::other("injected partial write"));
+            }
+            overwrite(file, bytes)
+        })
+        .expect_err("partial write fails the edit");
+
+        assert!(
+            error.contains("all file changes were rolled back"),
+            "{error}"
+        );
+        assert_eq!(fs::read(first).expect("restored first"), mixed);
+        assert_eq!(fs::read(second).expect("restored second"), b"original");
+    }
+
+    #[test]
+    fn rollback_reports_failed_restorations_and_continues() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let deleted = root.path().join("deleted.txt");
+        let changed = root.path().join("changed.txt");
+        let created = root.path().join("created.txt");
+        fs::write(&deleted, "deleted content").expect("write deleted");
+        fs::write(&changed, "original").expect("write changed");
+
+        let edits = [
+            change(&deleted, None),
+            change(&changed, Some("updated")),
+            change(&created, Some("fail")),
+        ];
+        let error = apply_changes(&edits, |file, bytes| match bytes {
+            b"fail" => {
+                overwrite(file, b"f")?;
+                Err(io::Error::other("injected partial write"))
+            }
+            b"original" => Err(io::Error::other("injected restore failure")),
+            _ => overwrite(file, bytes),
+        })
+        .expect_err("write and restoration fail");
+
+        assert!(error.contains("rollback was incomplete"), "{error}");
+        assert!(error.contains("injected partial write"), "{error}");
+        assert!(
+            error.contains("changed.txt: injected restore failure"),
+            "{error}"
+        );
+        assert!(
+            !created.exists(),
+            "partially created file should be removed"
+        );
+        assert_eq!(
+            fs::read(deleted).expect("restored deletion"),
+            b"deleted content"
+        );
+    }
+
+    #[test]
+    fn failed_move_to_same_path_restores_deleted_file() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let path = root.path().join("moved.txt");
+        fs::write(&path, "original").expect("write original");
+        let edits = [
+            change(&path, None),
+            Change {
+                path: path.clone(),
+                shown: "moved.txt".into(),
+                before: None,
+                after: Some("fail".into()),
+            },
+        ];
+        apply_changes(&edits, |file, bytes| {
+            if bytes == b"fail" {
+                overwrite(file, b"f")?;
+                return Err(io::Error::other("injected partial write"));
+            }
+            overwrite(file, bytes)
+        })
+        .expect_err("same-path replacement failed");
+        assert_eq!(fs::read(path).expect("restored original"), b"original");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rollback_restores_deleted_symlink() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let target = Path::new("target.txt");
+        fs::write(root.path().join(target), "original").expect("target");
+        let link = root.path().join("link.txt");
+        symlink_file(target, &link).expect("link");
+
+        let edits = [
+            change(&link, None),
+            change(&root.path().join("new.txt"), Some("fail")),
+        ];
+        apply_changes(&edits, |_, _| {
+            Err(io::Error::other("injected write failure"))
+        })
+        .expect_err("write fails after deletion");
+        assert_eq!(fs::read_link(link).expect("restored link"), target);
+    }
 
     fn hunks(patch: &str) -> Vec<Hunk> {
         match parse(patch).expect("parses").remove(0) {

@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import {
 	describeJob,
 	parsePlanSteps,
+	projectJobs,
 	sortJobsForOverview,
 	summarizeJobs,
 	summarizePlan
@@ -66,6 +67,32 @@ function makeSession(
 	session.onEvent({ event: 'startup_complete' });
 	return session;
 }
+
+describe('projectJobs', () => {
+	const job = (id: string, title: string, current = false) => ({
+		id, title, current, model: 'mock/model', turns: 1, started: '2026-11-28', age: '1d'
+	});
+
+	it('lists each id once and keeps both distinct same-title jobs usable after switching', () => {
+		const live = job('abcd111', 'Review exports', true);
+		const other = job('abcd222', 'Review exports');
+		const rows = [live, other, other, job('dcba333', 'Unrelated')];
+		const jobs = projectJobs(rows, live.id, live.title);
+		expect(jobs.openReference).toBe('abcd1');
+		expect(jobs.saved.map(({ id, reference }) => [id, reference])).toEqual([
+			[other.id, 'abcd2'], ['dcba333', null]
+		]);
+		const switched = projectJobs(rows, other.id, other.title); // the saved flags haven't caught up
+		expect(switched.openReference).toBe('abcd2');
+		expect(switched.saved.map(({ id }) => id)).toEqual([live.id, 'dcba333']);
+	});
+
+	it('uses the saved current marker only before the live id is known', () => {
+		const live = job('abcd', 'Open', true);
+		expect(projectJobs([live], null, live.title).saved).toEqual([]);
+		expect(projectJobs([live], 'new', '').saved.map(({ id }) => id)).toEqual([live.id]);
+	});
+});
 
 describe('parsePlanSteps and summarizePlan', () => {
 	it('parses done, current, and pending plan lines and skips blank lines', () => {
@@ -256,7 +283,7 @@ describe('describeJob', () => {
 			result: {
 				ok: true,
 				summary: 'edited',
-				detail: '--- a/src/lib.rs\n+++ b/src/lib.rs\n@@\n+one\n+two\n-old'
+				detail: '--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1,2 @@\n-old\n+one\n+two'
 			}
 		});
 		done.onEvent({ event: 'turn_complete', turn: 1, usage: { prompt_tokens: 100, completion_tokens: 20 } });

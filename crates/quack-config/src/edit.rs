@@ -400,7 +400,7 @@ pub fn write_atomic(file: &Path, text: &str) -> Result<(), String> {
         std::fs::create_dir_all(dir)
             .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     }
-    crate::atomic::write_via_tmp(file, text, "toml.tmp", true)
+    crate::atomic::write_via_tmp(file, text)
 }
 
 /// Set one dotted key in a `config.toml`, creating the file and tables as needed.

@@ -4,7 +4,15 @@
 
 	let { text, streaming = false }: { text: string; streaming?: boolean } = $props();
 
-	const blocks = $derived(renderMarkdown(text));
+	const blocks = $derived.by(() => {
+		const list = renderMarkdown(text);
+		const first = list.findIndex((block) => block.type !== 'hr');
+		const last = list.findLastIndex((block) => block.type !== 'hr');
+		if (first === -1) return [];
+		return list.slice(first, last + 1).filter((block, i, visible) =>
+			block.type !== 'hr' || visible[i - 1]?.type !== 'hr'
+		);
+	});
 	const spanCache = new Map<string, HighlightSpan[] | null>();
 	let highlighted = $state<Record<string, HighlightSpan[] | null>>({});
 	let copiedIndex = $state<number | null>(null);
@@ -72,11 +80,34 @@
 				<pre class="code" lang={block.lang}><code>{#if spans}{#each spans as span, j (j)}{#if span.kind}<span class={`tok-${span.kind.replace(/\./g, '-')}`}>{span.text}</span>{:else}{span.text}{/if}{/each}{:else}{block.text}{/if}</code></pre>
 			</div>
 		{:else if block.type === 'ul'}
-			<ul>{#each block.items as item (item)}<li>{@html item}</li>{/each}</ul>
+			<ul>{#each block.items as item}<li>{@html item}</li>{/each}</ul>
 		{:else if block.type === 'ol'}
-			<ol>{#each block.items as item (item)}<li>{@html item}</li>{/each}</ol>
+			<ol>{#each block.items as item}<li>{@html item}</li>{/each}</ol>
 		{:else if block.type === 'quote'}
 			<blockquote>{@html block.spans}</blockquote>
+		{:else if block.type === 'table'}
+			<div class="table-wrap">
+				<table>
+					<thead>
+						<tr>
+							{#each block.headers as header, col (col)}
+								<th style:text-align={block.alignments[col] ?? undefined}>{@html header}</th>
+							{/each}
+						</tr>
+					</thead>
+					{#if block.rows.length > 0}
+						<tbody>
+							{#each block.rows as row, r (r)}
+								<tr>
+									{#each row as cell, col (col)}
+										<td style:text-align={block.alignments[col] ?? undefined}>{@html cell}</td>
+									{/each}
+								</tr>
+							{/each}
+						</tbody>
+					{/if}
+				</table>
+			</div>
 		{:else if block.type === 'hr'}
 			<hr />
 		{:else}
@@ -87,6 +118,10 @@
 </div>
 
 <style>
+	.prose {
+		min-width: 0;
+	}
+
 	.prose > :first-child {
 		margin-top: 0;
 	}
@@ -190,15 +225,53 @@
 		padding: 0;
 	}
 
-	:not(pre) > code {
+	.prose :global(:not(pre) > code) {
 		background: var(--bg-soft);
 		border: 1px solid var(--rule-soft);
 		border-radius: var(--r-sm);
 		padding: 1px 5px;
+		overflow-wrap: anywhere;
 	}
 
-	a {
+	.prose :global(a) {
 		color: var(--sky-ink);
+		text-underline-offset: 2px;
+	}
+
+	.table-wrap {
+		margin: 0 0 0.8em;
+		overflow-x: auto;
+		border: 1px solid var(--rule);
+		border-radius: var(--r-md);
+		background: var(--bg-panel);
+	}
+
+	table {
+		width: 100%;
+		border-collapse: collapse;
+		font-family: var(--font-ui);
+		font-size: 0.8125rem;
+		line-height: 1.45;
+	}
+
+	th,
+	td {
+		padding: 6px 10px;
+		text-align: left;
+		border-bottom: 1px solid var(--rule-soft);
+		vertical-align: top;
+	}
+
+	th {
+		font-weight: 600;
+		color: var(--ink);
+		background: var(--bg-soft);
+		border-bottom-color: var(--rule);
+		white-space: nowrap;
+	}
+
+	tbody tr:last-child td {
+		border-bottom: none;
 	}
 
 	hr {

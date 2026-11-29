@@ -21,6 +21,11 @@ describe('inlineSpans', () => {
 
 	it('protects code spans from other transforms', () => {
 		expect(inlineSpans('`a *b* c`')).toBe('<code>a *b* c</code>');
+		expect(inlineSpans('``use `ticks` inside``')).toBe('<code>use `ticks` inside</code>');
+	});
+
+	it('does not italicize spaces around multiplication asterisks', () => {
+		expect(inlineSpans('2 * 3 * 4')).toBe('2 * 3 * 4');
 	});
 });
 
@@ -28,6 +33,24 @@ describe('renderMarkdown', () => {
 	it('splits fenced code with its language', () => {
 		const blocks = renderMarkdown('```ts\nconst a = 1;\n```');
 		expect(blocks).toEqual([{ type: 'code', lang: 'ts', text: 'const a = 1;' }]);
+	});
+
+	it('resumes parsing after punctuation-bearing, indented and longer fences', () => {
+		const blocks = renderMarkdown('Before\r\n  ````c++ linenos\r\n```\r\nint n;\r\n  ````\r\nAfter');
+		expect(blocks).toEqual([
+			{ type: 'p', spans: 'Before' },
+			{ type: 'code', lang: 'c++', text: '```\nint n;' },
+			{ type: 'p', spans: 'After' }
+		]);
+	});
+
+	it('renders a rule between paragraphs but leaves rule-like text inside an open fence', () => {
+		expect(renderMarkdown('Before\n---\nAfter\n~~~shell-session\n---')).toEqual([
+			{ type: 'p', spans: 'Before' },
+			{ type: 'hr' },
+			{ type: 'p', spans: 'After' },
+			{ type: 'code', lang: 'shell-session', text: '---' }
+		]);
 	});
 
 	it('groups list items and keeps inline spans', () => {
@@ -48,5 +71,23 @@ describe('renderMarkdown', () => {
 			level: 2,
 			spans: 'Step <strong>1</strong>: check &lt;config&gt; &amp; <code>path</code>'
 		});
+	});
+
+	it('parses GFM tables with alignments and inline formatting', () => {
+		const blocks = renderMarkdown(
+			'Summary:\n| File | Status | Count |\n| :--- | :---: | ---: |\n| `a.rs` | **ok** | 3 |\n| b\\|c | done | 1 |'
+		);
+		expect(blocks).toEqual([
+			{ type: 'p', spans: 'Summary:' },
+			{
+				type: 'table',
+				headers: ['File', 'Status', 'Count'],
+				alignments: ['left', 'center', 'right'],
+				rows: [
+					['<code>a.rs</code>', '<strong>ok</strong>', '3'],
+					['b|c', 'done', '1']
+				]
+			}
+		]);
 	});
 });

@@ -34,7 +34,7 @@
 	aria-valuetext={`${done} of ${total} steps complete (${percent}%)`}
 >
 	<div class="channel" aria-hidden="true">
-		<div class="water-ahead"></div>
+		{#if !complete}<div class="water-ahead"></div>{/if}
 		<div class="river-wake"></div>
 		<span class="river-duck">
 			{#if complete}<span class="finish-burst" aria-hidden="true"></span>{/if}
@@ -48,6 +48,8 @@
 <style>
 	.plan-river {
 		--duck-w: 3.1em;
+		--duck-gap: 3px;
+		--swim: 420ms cubic-bezier(0.22, 1, 0.36, 1);
 		position: relative;
 		height: 22px;
 		padding: 0 6px;
@@ -73,6 +75,7 @@
 	}
 
 	.channel {
+		--duck-left: calc(var(--pos, 0) * (100% - var(--duck-w)));
 		position: relative;
 		width: 100%;
 		height: 100%;
@@ -81,11 +84,12 @@
 	/* Calm dotted pond water ahead of the duck, echoing the TUI's river. */
 	.water-ahead {
 		position: absolute;
-		inset: 0;
+		inset: 0 0 0 calc(var(--duck-left) + var(--duck-w) + var(--duck-gap));
 		background-image: radial-gradient(circle, rgba(127, 179, 201, 0.42) 1px, transparent 1.25px);
 		background-size: 7px 100%;
 		background-position: left center;
 		background-repeat: repeat-x;
+		transition: left var(--swim);
 	}
 
 	.plan-river.compact .water-ahead {
@@ -95,17 +99,18 @@
 	/* Rippling blue wake behind the duck; turns leaf green at 100% completion. */
 	.river-wake {
 		position: absolute;
-		left: -6px;
+		left: 0;
 		top: 0;
 		bottom: 0;
-		width: calc(6px + var(--pos, 0) * (100% - var(--duck-w)) + var(--duck-w) * 0.2);
+		width: max(0px, calc(var(--duck-left) - var(--duck-gap)));
+		border-radius: 999px;
 		background-color: rgba(94, 139, 163, 0.24);
 		background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='14' height='8' viewBox='0 0 14 8' fill='none'%3E%3Cpath d='M0 4.5 Q3.5 1.5 7 4.5 T14 4.5' stroke='%237fb3c9' stroke-opacity='0.82' stroke-width='1.35' stroke-linecap='round'/%3E%3C/svg%3E");
 		background-size: 14px 8px;
 		background-repeat: repeat-x;
 		background-position: 0 64%;
 		transition:
-			width 420ms cubic-bezier(0.22, 1, 0.36, 1),
+			width var(--swim),
 			background-color 300ms ease-out;
 	}
 
@@ -126,14 +131,14 @@
 	.river-duck {
 		position: absolute;
 		top: 50%;
-		left: calc(var(--pos, 0) * (100% - var(--duck-w)));
+		left: var(--duck-left);
 		width: var(--duck-w);
 		transform: translateY(-50%);
 		display: inline-flex;
 		align-items: center;
 		justify-content: center;
 		white-space: nowrap;
-		transition: left 420ms cubic-bezier(0.22, 1, 0.36, 1);
+		transition: left var(--swim);
 	}
 
 	.duck-pose {
@@ -221,6 +226,7 @@
 			display: none;
 		}
 		.river-wake,
+		.water-ahead,
 		.river-duck {
 			transition: none;
 		}
@@ -237,6 +243,7 @@
 	}
 
 	:global(:root[data-reduced-motion='true']) .river-wake,
+	:global(:root[data-reduced-motion='true']) .water-ahead,
 	:global(:root[data-reduced-motion='true']) .river-duck {
 		transition: none;
 	}

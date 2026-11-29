@@ -66,8 +66,7 @@ describe('transcriptActivity', () => {
 			ok: null,
 			output: '',
 			detail: null,
-			open: false,
-			subjects: []
+			open: false
 		};
 		expect(transcriptActivity([toolItem])).toBe('running grep');
 		expect(transcriptActivity([{ ...toolItem, ok: true }])).toBe('working');

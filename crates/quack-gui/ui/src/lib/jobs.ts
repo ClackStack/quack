@@ -1,4 +1,4 @@
-import type { ApprovalRequest } from '#lib/protocol';
+import type { ApprovalRequest, SessionSummary } from '#lib/protocol';
 import type { AgentRun, Session } from '#lib/session.svelte';
 
 export type JobCategory = 'input' | 'error' | 'working' | 'ready';
@@ -80,6 +80,41 @@ export function projectName(cwd: string | undefined): string {
 
 export function shortenPath(path: string): string {
 	return path.replace(/^\/(?:home|Users)\/[^/]+/, '~');
+}
+
+export function projectJobs(sessions: SessionSummary[], currentId: string | null, currentTitle: string) {
+	const openId = currentId ?? sessions.find((job) => job.current)?.id;
+	const saved = [...new Map(sessions.map((job) => [job.id, job])).values()].filter(
+		(job) => job.id !== openId
+	);
+	const titles = new Map<string, string[]>();
+	const openTitle = currentTitle.trim() || 'New job';
+	for (const { id, title } of [...saved, ...(openId ? [{ id: openId, title: openTitle }] : [])]) {
+		const key = (title.trim() || 'Untitled').toLowerCase();
+		const ids = titles.get(key);
+		if (ids) ids.push(id);
+		else titles.set(key, [id]);
+	}
+	function reference(title: string, id: string) {
+		const ids = titles.get(title.toLowerCase());
+		if (!ids || ids.length < 2) return null;
+		let length = 4;
+		while (
+			length < id.length &&
+			ids.some((other) => other !== id && other.startsWith(id.slice(0, length)))
+		) {
+			length++;
+		}
+		return id.slice(0, length);
+	}
+	return {
+		openTitle,
+		openReference: openId ? reference(openTitle, openId) : null,
+		saved: saved.map((job) => {
+			const title = job.title.trim() || 'Untitled';
+			return { ...job, title, reference: reference(title, job.id) };
+		})
+	};
 }
 
 export function compactCount(n: number): string {

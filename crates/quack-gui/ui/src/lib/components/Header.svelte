@@ -6,8 +6,11 @@
 	let {
 		session,
 		sidebarOpen = false,
+		contextRailOpen = true,
+		showContextToggle = true,
 		attentionCount = 0,
 		onToggleSidebar = () => {},
+		onToggleContextRail = () => {},
 		onOpenEgress = () => {},
 		onOpenMemory = () => {},
 		onOpenDiagnostics = () => {},
@@ -15,8 +18,11 @@
 	}: {
 		session: Session;
 		sidebarOpen?: boolean;
+		contextRailOpen?: boolean;
+		showContextToggle?: boolean;
 		attentionCount?: number;
 		onToggleSidebar?: () => void;
+		onToggleContextRail?: () => void;
 		onOpenEgress?: () => void;
 		onOpenMemory?: () => void;
 		onOpenDiagnostics?: () => void;
@@ -296,6 +302,32 @@
 		Settings
 	</button>
 	<ThemeToggle />
+	{#if showContextToggle}
+		<button
+			type="button"
+			class={['btn', 'context-toggle-btn', { active: contextRailOpen }]}
+			aria-expanded={contextRailOpen}
+			aria-controls="workspace-context"
+			aria-label={contextRailOpen ? 'Hide chat context' : 'Show chat context'}
+			title={contextRailOpen ? 'Hide chat context panel' : 'Show chat context panel'}
+			onclick={onToggleContextRail}
+		>
+			<svg viewBox="0 0 20 20" aria-hidden="true">
+				<rect
+					x="2.5"
+					y="3.5"
+					width="15"
+					height="13"
+					rx="2"
+					fill="none"
+					stroke="currentColor"
+					stroke-width="1.5"
+				/>
+				<path d="M12.5 3.5v13" fill="none" stroke="currentColor" stroke-width="1.5" />
+			</svg>
+			<span class="context-toggle-label">Context</span>
+		</button>
+	{/if}
 </header>
 
 <!-- The signature move: the website's water line, carrying data. It fills toward the
@@ -307,6 +339,8 @@
 <style>
 	header {
 		min-height: var(--header-h);
+		min-width: 0;
+		overflow: hidden;
 		display: flex;
 		align-items: center;
 		gap: var(--sp-sm);
@@ -441,9 +475,14 @@
 		flex: none;
 	}
 
-	@media (max-width: 600px) {
+	@media (max-width: 1280px) {
 		.sep,
-		.folder,
+		.folder {
+			display: none;
+		}
+	}
+
+	@media (max-width: 780px) {
 		.branch {
 			display: none;
 		}
@@ -514,26 +553,73 @@
 		color: var(--ink-3);
 	}
 
-	@media (max-width: 680px) {
+	.providers-btn,
+	.settings-btn,
+	.memory-btn,
+	.palette-btn {
+		padding: 4px 10px;
+		font-size: 0.78125rem;
+		display: inline-flex;
+		align-items: center;
+		gap: 6px;
+		flex: none;
+	}
+
+	@media (max-width: 1020px) {
 		.sandbox-state,
 		.shield-state {
 			display: none;
 		}
 	}
 
-	.providers-btn,
-	.settings-btn,
-	.memory-btn,
-	.palette-btn {
-		padding: 4px 11px;
+	@media (max-width: 860px) {
+		.memory-btn,
+		.palette-btn .kbd {
+			display: none;
+		}
+	}
+
+	.context-toggle-btn {
+		padding: 4px 8px;
+		min-height: 1.875rem;
 		font-size: 0.78125rem;
 		display: inline-flex;
 		align-items: center;
 		gap: 6px;
+		flex: none;
+		color: var(--ink-2);
+	}
+
+	.context-toggle-btn svg {
+		width: 15px;
+		height: 15px;
+		flex: none;
+	}
+
+	.context-toggle-btn.active {
+		border-color: var(--sky);
+		background: var(--sky-soft);
+		color: var(--sky-ink);
+	}
+
+	.context-toggle-label {
+		display: none;
+	}
+
+	@media (max-width: 1080px) {
+		.context-toggle-label {
+			display: inline;
+		}
+	}
+
+	@media (max-width: 760px) {
+		.context-toggle-label {
+			display: none;
+		}
 	}
 
 	.settings-btn.active {
-		border-color: var(--beak-line);
+		border-color: var(--beak);
 		background: var(--beak-soft);
 		color: var(--beak-ink);
 	}

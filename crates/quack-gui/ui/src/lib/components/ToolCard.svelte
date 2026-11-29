@@ -165,6 +165,8 @@
 
 <style>
 	.card {
+		flex: none;
+		min-width: 0;
 		border: 1px solid var(--rule);
 		border-radius: var(--r-lg);
 		background: var(--bg-panel);

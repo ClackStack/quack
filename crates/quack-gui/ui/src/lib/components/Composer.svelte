@@ -1189,7 +1189,7 @@
 		display: flex;
 		align-items: center;
 		flex-wrap: wrap;
-		gap: 6px;
+		gap: 5px;
 	}
 
 	.ctrl-anchor {
@@ -1201,12 +1201,12 @@
 		align-items: center;
 		gap: 5px;
 		min-height: 1.625rem;
-		padding: 0 10px;
+		padding: 0 9px;
 		border-radius: 999px;
 		border: 1px solid var(--rule);
 		background: var(--bg-raised);
 		color: var(--ink-2);
-		font-size: 0.75rem;
+		font-size: 0.71875rem;
 		font-weight: 500;
 		white-space: nowrap;
 		transition:
@@ -1262,7 +1262,7 @@
 	}
 
 	.model-ctrl {
-		max-width: min(44vw, 320px);
+		max-width: min(36vw, 240px);
 		min-width: 0;
 	}
 

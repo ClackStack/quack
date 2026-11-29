@@ -135,7 +135,7 @@ pub(crate) fn record(
     records.push(t);
     std::fs::create_dir_all(user_data)
         .map_err(|e| format!("cannot create {}: {e}", user_data.display()))?;
-    crate::atomic::write_via_tmp(&file, &doc.to_string(), "toml.tmp", true)?;
+    crate::atomic::write_via_tmp(&file, &doc.to_string())?;
     Ok(file)
 }
 

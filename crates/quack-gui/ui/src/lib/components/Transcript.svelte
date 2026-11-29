@@ -19,6 +19,7 @@
 	let rewindTargetBack = $state<number | null>(null);
 	let reasoningOverrides = $state<Record<number, boolean>>({});
 	let now = $state(Date.now());
+	let scrollJob: string | undefined;
 
 	const idle = $derived(
 		!session.closed &&
@@ -150,8 +151,20 @@
 	});
 
 	$effect(() => {
-		void session.items.length;
+		const job = `${session.tab}:${session.sessionId ?? ''}`;
+		const count = session.items.length;
+		const last = count > 0 ? session.items[count - 1] : null;
+		// Track streaming payload growth on the tail entry so pinned scrolling follows deltas.
+		void (last && 'text' in last
+			? last.text.length
+			: last?.kind === 'tool'
+				? last.output.length + (last.detail?.length ?? 0)
+				: 0);
 		void session.streaming;
+		if (job !== scrollJob) {
+			scrollJob = job;
+			pinned = true;
+		}
 		if (pinned && scroller) scroller.scrollTop = scroller.scrollHeight;
 	});
 </script>
@@ -389,13 +402,22 @@
 
 <style>
 	.transcript {
-		flex: 1;
+		flex: 1 1 0;
+		min-height: 0;
+		min-width: 0;
 		overflow-y: auto;
+		overflow-x: hidden;
+		overscroll-behavior: contain;
 		padding: var(--sp-lg) var(--sp-lg) var(--sp-md);
 		display: flex;
 		flex-direction: column;
 		gap: var(--sp-md);
-		scroll-behavior: smooth;
+	}
+
+	/* Keep every transcript row at its intrinsic height when the scroll column overflows. */
+	.transcript > :global(*) {
+		flex-shrink: 0;
+		min-width: 0;
 	}
 
 	.starting,
@@ -413,7 +435,7 @@
 		border-left: 1px solid var(--ver);
 		border-radius: var(--r-lg);
 		padding: 10px 14px;
-		max-width: 76ch;
+		max-width: min(76ch, 100%);
 		animation: entry-in 160ms cubic-bezier(0.22, 1, 0.36, 1) both;
 	}
 
@@ -536,7 +558,8 @@
 
 	/* quack's notes: the blue-ink entries, serif like the guide's prose. */
 	.assistant {
-		max-width: 76ch;
+		width: 100%;
+		max-width: min(76ch, 100%);
 		animation: entry-in 160ms cubic-bezier(0.22, 1, 0.36, 1) both;
 	}
 
@@ -610,7 +633,8 @@
 	}
 
 	.reasoning {
-		max-width: 76ch;
+		width: 100%;
+		max-width: min(76ch, 100%);
 		color: var(--ink-3);
 		font-size: 0.8125rem;
 		border-left: 1px solid var(--rule);
@@ -698,7 +722,8 @@
 		display: flex;
 		align-items: center;
 		gap: 10px;
-		max-width: 76ch;
+		width: 100%;
+		max-width: min(76ch, 100%);
 		margin: 2px 0;
 		color: var(--ink-3);
 		font-family: var(--font-mono);

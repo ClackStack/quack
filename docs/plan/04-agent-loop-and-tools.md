@@ -172,6 +172,10 @@ These are the main source of failures with open models, so they get the most har
 
 `write`'s description names whichever edit tool is offered. A call that changes several files is planned completely before anything is written, so a hunk that does not match leaves every file as it was. It is one permission subject (`Subject::Edits`): the strictest answer for any of its files, and "allow for the session" covers each file. Each file gets its own undo point under the call, so `/undo` restores all of them. Line endings and BOMs are kept. `core/tests/edit_formats.rs` covers the edit formats through the engine.
 
+If applying a multi-file edit fails, Quack attempts to restore the original file contents,
+including the file whose write failed. It reports any paths it could not restore. This is
+in-process rollback, not a crash-atomic transaction; newly created parent folders may remain.
+
 ### Batched exact replacements (2026-11-18)
 
 For several independent changes to one file, use `edit` with one `path` and an `edits`

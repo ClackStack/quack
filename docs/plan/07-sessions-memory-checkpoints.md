@@ -66,6 +66,9 @@ As implemented (2026-10-25):
 - `/export [md|json] [path]` (`Op::Export`) rebuilds the transcript from the log as resume does, so rewound turns are left out, and writes it in the session's folder. The default name is made from the title (`quack-<title-slug>-<id8>.md`). Markdown has `## You` / `## quack` sections, each tool call as a `<details>` block with its result fenced, and a line where history was compacted. JSON holds the id, title, model, start date and the `ReplayItem`s.
 - `/fork --worktree [name]` (`Op::ForkWorktree`, `Event::WorktreeCreated`) and `quack --worktree <name>` (2026-11-19): creates or opens a git worktree at `<repo>/.quack/worktrees/<name>` on branch `quack/<name>`, adds `.quack/worktrees/` to `<git-common-dir>/info/exclude`, copies the forked session log and checkpoints, and continues in the isolated worktree.
 - Session pruning & retention (2026-11-26): `quack sessions prune [--older-than <dur>] [--all] [--dry-run]` removes sessions older than `<dur>` (defaulting to `[sessions] retention_days` or `30d`), and setting `[sessions] retention_days > 0` runs background retention cleanup automatically at startup.
+  A deletion failure stops pruning and keeps that session indexed. Sessions already removed
+  before the failure are still removed from the index. Pruning coordinates index writes within
+  one process; avoid running manual pruning against sessions open in another Quack process.
 
 ### Parallel sessions in worktrees
 

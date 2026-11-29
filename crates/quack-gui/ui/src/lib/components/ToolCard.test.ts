@@ -16,7 +16,6 @@ describe('ToolCard', () => {
 					output: '',
 					detail: '[x] inspect parser\n[~] add tests\n[ ] update docs',
 					open: false,
-					subjects: [],
 					durationMs: 2400
 				}
 			}
@@ -42,8 +41,7 @@ describe('ToolCard', () => {
 					ok: true,
 					output: '',
 					detail: 'Q: Target branch?\nA: main',
-					open: false,
-					subjects: []
+					open: false
 				}
 			}
 		}).body;
@@ -66,7 +64,6 @@ describe('ToolCard', () => {
 					output: '',
 					detail: null,
 					open: false,
-					subjects: [],
 					startedAt: 1000
 				},
 				now: 5200,

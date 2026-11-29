@@ -15,6 +15,7 @@ describe('PlanRiver', () => {
 		expect(html).toContain('--pos: 0.25');
 		expect(html).toContain('paddling');
 		expect(html).toContain('_(•)');
+		expect(html).toContain('water-ahead');
 	});
 
 	it('reserves the far bank until completion and stops paddling at 100%', () => {
@@ -24,11 +25,15 @@ describe('PlanRiver', () => {
 		expect(nearly).toContain('--pos: 0.94');
 		expect(nearly).toContain('paddling');
 
-		const finished = render(PlanRiver, {
-			props: { done: 4, total: 4, percent: 100, active: true, complete: true }
-		}).body;
-		expect(finished).toContain('--pos: 1');
-		expect(finished).toContain('complete');
-		expect(finished).not.toContain('paddling');
+		for (const compact of [false, true]) {
+			const finished = render(PlanRiver, {
+				props: { done: 4, total: 4, percent: 100, active: true, complete: true, compact }
+			}).body;
+			expect(finished).toContain('--pos: 1');
+			expect(finished).toContain('complete');
+			expect(finished).toContain('river-wake');
+			expect(finished).not.toContain('water-ahead');
+			expect(finished).not.toContain('paddling');
+		}
 	});
 });

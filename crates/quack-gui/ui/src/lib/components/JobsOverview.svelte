@@ -156,7 +156,7 @@
 										<span class="j-viewing">viewing</span>
 									{/if}
 								</span>
-								<span class="j-title">{summary.title}</span>
+								<span class="j-title" title={summary.title}>{summary.title}</span>
 								<span class="j-where">
 									<span class="j-proj">{summary.project}</span>
 									{#if summary.branch}
@@ -313,9 +313,19 @@
 </section>
 
 <style>
+	.jobs-view,
+	.cards,
+	.j-card,
+	.j-head,
+	.j-agents,
+	.j-plan {
+		grid-template-columns: minmax(0, 1fr);
+	}
+
 	.jobs-view {
 		display: grid;
 		gap: 10px;
+		overflow-wrap: anywhere;
 	}
 
 	h2 {
@@ -326,6 +336,7 @@
 		text-transform: uppercase;
 		color: var(--cloth-dim);
 		display: flex;
+		flex-wrap: wrap;
 		align-items: center;
 		gap: 8px;
 		min-height: 1.375rem;
@@ -489,6 +500,7 @@
 
 	.j-status-row {
 		display: flex;
+		flex-wrap: wrap;
 		align-items: center;
 		gap: 6px;
 		min-width: 0;
@@ -575,7 +587,7 @@
 	}
 
 	.j-branch {
-		flex: none;
+		min-width: 0;
 		max-width: 132px;
 		overflow: hidden;
 		text-overflow: ellipsis;
@@ -733,7 +745,7 @@
 	}
 
 	.j-model {
-		max-width: 175px;
+		max-width: min(175px, 100%);
 		overflow: hidden;
 		text-overflow: ellipsis;
 		white-space: nowrap;

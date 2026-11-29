@@ -104,9 +104,14 @@
 <style>
 	.welcome {
 		position: relative;
-		min-height: 100vh;
+		width: 100%;
+		height: 100%;
+		overflow-y: auto;
+		overflow-x: hidden;
+		overscroll-behavior: contain;
 		display: grid;
 		place-content: center;
+		place-content: safe center;
 		gap: var(--sp-xl);
 		background:
 			radial-gradient(1200px 420px at 50% -120px, var(--bg-soft), transparent),

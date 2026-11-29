@@ -39,6 +39,7 @@ import type {
 	Transport,
 	WorkspaceSymbol
 } from '#lib/transport/types';
+import { parseDiff, type FileDiff } from './diff';
 import type { HookRunEntry } from './extensions';
 import { parsePlanSteps } from './jobs';
 import { recordModelSpeed } from './modelStats';
@@ -66,8 +67,8 @@ export type Item =
 			output: string;
 			detail: string | null;
 			open: boolean;
-			/** Files the call's opening summary named; the end summary may reword it. */
-			subjects: string[];
+			/** File or file count from the engine's opening edit summary. */
+			editTarget?: string;
 			startedAt?: number;
 			durationMs?: number;
 	  }
@@ -125,10 +126,8 @@ export interface EditedFile {
 	path: string;
 	adds: number;
 	dels: number;
-	/** Write and edit calls that touched it. */
-	ops: number;
-	/** The latest diff, for the expanded view. */
-	diff: string | null;
+	/** Recorded edits, in chronological order; a call can contain multiple sections. */
+	edits: { id: number; sections: FileDiff[] }[];
 }
 
 export type WorkMode = 'plan' | 'edit';
@@ -179,54 +178,9 @@ export const APPROVALS: {
 let itemSeq = 0;
 const nextId = () => ++itemSeq;
 
-/** File paths named by a unified diff's `+++`/`---` headers. */
-/** A unified diff split into per-file sections, each with its own change counts.
- * Header pairs are read together so `--- a/x` + `+++ /dev/null` and the reverse
- * still name the file that changed. */
-function diffSections(
-	detail: string
-): { path: string; adds: number; dels: number }[] {
-	const sections: { path: string; adds: number; dels: number }[] = [];
-	let current: { path: string; adds: number; dels: number } | null = null;
-	const lines = detail.split('\n');
-	for (let i = 0; i < lines.length; i++) {
-		const line = lines[i];
-		const plus = /^\+\+\+ (?:b\/)?(.+)$/.exec(line);
-		if (plus) {
-			if (plus[1] !== '/dev/null') {
-				current = { path: plus[1], adds: 0, dels: 0 };
-				sections.push(current);
-			} else current = null;
-			continue;
-		}
-		const minus = /^--- (?:a\/)?(.+)$/.exec(line);
-		if (minus) {
-			const next = /^\+\+\+ (?:b\/)?(.+)$/.exec(lines[i + 1] ?? '');
-			const path =
-				next && next[1] !== '/dev/null'
-					? next[1]
-					: minus[1] !== '/dev/null'
-						? minus[1]
-						: null;
-			if (path) {
-				current = { path, adds: 0, dels: 0 };
-				sections.push(current);
-			} else current = null;
-			if (next) i++;
-			continue;
-		}
-		if (current) {
-			if (line.startsWith('+')) current.adds += 1;
-			else if (line.startsWith('-')) current.dels += 1;
-		}
-	}
-	return sections;
-}
-
-/** The files an `edit src/x.rs` / `write docs.md` opening summary names. */
-function summarySubjects(summary: string): string[] {
-	const named = /^(?:edit|write|patch) (.+)$/.exec(summary.trim());
-	return named && !named[1].endsWith(' files') ? [named[1]] : [];
+/** Replay carries the opening summary rather than the tool name, which can be a profile alias. */
+function editTarget(summary: string): string | undefined {
+	return /^(?:edit|write|patch) (.+)$/.exec(summary.trim())?.[1];
 }
 
 export interface UpdateNoticeState {
@@ -268,6 +222,8 @@ export class Session {
 	questions = $state<{ callId: string; questions: Question[] } | null>(null);
 	providers = $state<ProviderModels[]>([]);
 	currentModel = $state<string | null>(null);
+	/** Active profile id announced by the engine (`session_configured` / `profiles`). */
+	currentProfile = $state<string | null>(null);
 	/** Thinking level in effect for the current model, when it declares any. */
 	reasoningEffort = $state<string | null>(null);
 	/** Selectable thinking levels of the current model, in picker order. */
@@ -444,6 +400,7 @@ export class Session {
 	#turnCompacting = false;
 	#turnPlanUpdated = false;
 	#turnToolCount = 0;
+	#turnStartIndex = 0;
 	#planStaleForReview = false;
 	#pendingForkOpenPicker = false;
 	#pendingSettingSaves = 0;
@@ -500,6 +457,7 @@ export class Session {
 				this.sessionId = ev.session.id;
 				this.switching = false;
 				this.currentModel = ev.session.model ?? null;
+				this.currentProfile = ev.session.profile ?? null;
 				this.reasoningEffort = ev.session.reasoning_effort ?? null;
 				this.reasoningEfforts = ev.session.reasoning_efforts ?? [];
 				if (this.currentModel) {
@@ -605,7 +563,12 @@ export class Session {
 				break;
 			case 'assistant_rewrite': {
 				const open = this.#openStreaming('assistant');
-				if (open && open.kind === 'assistant') open.text = ev.text;
+				if (open && open.kind === 'assistant') {
+					open.text = ev.text;
+				} else if (ev.text.trim()) {
+					this.#sealStreams();
+					this.items.push({ kind: 'assistant', id: nextId(), text: ev.text, streaming: true });
+				}
 				break;
 			}
 			case 'reasoning_delta':
@@ -625,7 +588,7 @@ export class Session {
 					output: '',
 					detail: null,
 					open: false,
-					subjects: summarySubjects(ev.call.summary),
+					editTarget: editTarget(ev.call.summary),
 					startedAt: Date.now()
 				});
 				break;
@@ -662,6 +625,7 @@ export class Session {
 				this.turnQueued = null;
 				this.turnStartedAt = Date.now();
 				this.#turnToolCount = 0;
+				this.#turnStartIndex = this.items.length;
 				this.streaming = true;
 				this.issue = null;
 				this.actionError = null;
@@ -710,7 +674,13 @@ export class Session {
 					completion: ev.usage.completion_tokens,
 					cached: ev.usage.cached_prompt_tokens ?? null
 				};
-				if (!compactOnly) {
+				if (
+					!compactOnly &&
+					durationMs !== null &&
+					this.items.slice(this.#turnStartIndex).some(
+						(item) => item.kind === 'tool' || (item.kind === 'assistant' && item.text.trim())
+					)
+				) {
 					const summaryText = formatTurnSummary({
 						tools: toolsCount,
 						durationMs,
@@ -994,6 +964,7 @@ export class Session {
 				break;
 			}
 			case 'profiles':
+				this.currentProfile = ev.active;
 				this.profiles = {
 					active: ev.active,
 					forced: ev.forced,
@@ -1477,9 +1448,9 @@ export class Session {
 		if (item.kind === 'user') {
 			this.items.push({ kind: 'user', id: nextId(), text: item.text, files: [], images: [] });
 		} else if (item.kind === 'assistant') {
-			this.items.push({ kind: 'assistant', id: nextId(), text: item.text, streaming: false });
+			if (item.text.trim()) this.items.push({ kind: 'assistant', id: nextId(), text: item.text, streaming: false });
 		} else if (item.kind === 'reasoning') {
-			this.items.push({ kind: 'reasoning', id: nextId(), text: item.text, streaming: false });
+			if (item.text.trim()) this.items.push({ kind: 'reasoning', id: nextId(), text: item.text, streaming: false });
 		} else if (item.kind === 'tool') {
 			this.items.push({
 				kind: 'tool',
@@ -1491,7 +1462,7 @@ export class Session {
 				output: item.result,
 				detail: item.detail ?? null,
 				open: false,
-				subjects: summarySubjects(item.summary)
+				editTarget: editTarget(item.summary)
 			});
 		} else {
 			this.items.push({ kind: 'compacted', id: nextId() });
@@ -1517,7 +1488,8 @@ export class Session {
 	#sealStreams() {
 		const last = this.items[this.items.length - 1];
 		if (last && (last.kind === 'assistant' || last.kind === 'reasoning') && last.streaming) {
-			last.streaming = false;
+			if (last.text.trim()) last.streaming = false;
+			else this.items.pop();
 		}
 	}
 
@@ -2069,46 +2041,39 @@ export class Session {
 		try {
 			await this.#transport.revealPath(this.tab, path, openFile);
 		} catch (error) {
-			this.actionError = error instanceof Error ? error.message : String(error);
+			const message = error instanceof Error ? error.message : String(error);
+			this.actionError = message;
+			return message;
 		}
 	}
 
 	/** Files this session has written into, newest evidence last. Derived from the
 	 * transcript's edit and write calls, so it needs no engine round trip. */
-	get editedFiles(): EditedFile[] {
+	editedFiles = $derived.by((): EditedFile[] => {
 		const map = new Map<string, EditedFile>();
 		for (const item of this.items) {
-			if (item.kind !== 'tool') continue;
-			const detail = item.detail ?? '';
-			// A real diff attributes each hunk to its own file; anything else falls
-			// back to the file the opening summary named, with no counts claimed.
-			const byPath = new Map<string, { path: string; adds: number; dels: number }>();
-			for (const section of diffSections(detail)) {
-				const seen = byPath.get(section.path);
-				if (seen) {
-					seen.adds += section.adds;
-					seen.dels += section.dels;
-				} else byPath.set(section.path, section);
+			if (item.kind !== 'tool' || item.ok !== true || !item.editTarget) continue;
+			const byPath = new Map<string, FileDiff[]>();
+			for (const section of item.detail ? parseDiff(item.detail) : []) {
+				const sections = byPath.get(section.path);
+				if (sections) sections.push(section);
+				else byPath.set(section.path, [section]);
 			}
-			const hits =
-				byPath.size > 0
-					? [...byPath.values()]
-					: [...item.subjects, ...summarySubjects(item.summary)].map((path) => ({
-							path,
-							adds: 0,
-							dels: 0
-						}));
-			for (const hit of hits) {
-				const entry = map.get(hit.path) ?? { path: hit.path, adds: 0, dels: 0, ops: 0, diff: null };
-				entry.adds += hit.adds;
-				entry.dels += hit.dels;
-				entry.ops += 1;
-				if (detail) entry.diff = detail;
-				map.set(hit.path, entry);
+			if (byPath.size === 0 && !/^\d+ files$/.test(item.editTarget)) {
+				byPath.set(item.editTarget, []);
+			}
+			for (const [path, sections] of byPath) {
+				const entry = map.get(path) ?? { path, adds: 0, dels: 0, edits: [] };
+				for (const section of sections) {
+					entry.adds += section.adds;
+					entry.dels += section.dels;
+				}
+				entry.edits.push({ id: item.id, sections });
+				map.set(path, entry);
 			}
 		}
 		return [...map.values()];
-	}
+	});
 
 	async trustProject(decision: 'trusted' | 'settings-only' | 'ignored') {
 		if (this.trustSaving) return false;

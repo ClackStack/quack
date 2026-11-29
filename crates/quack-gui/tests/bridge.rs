@@ -9,7 +9,7 @@ use std::path::Path;
 
 use quack_core::Resume;
 use quack_gui::{OpenError, Payload, Registry};
-use quack_protocol::{ApprovalRequest, Event};
+use quack_protocol::{ApprovalRequest, Event, ReplayItem};
 use wiremock::matchers::{body_string_contains, method, path};
 use wiremock::{Mock, MockServer};
 
@@ -141,13 +141,14 @@ async fn a_turn_streams_through_the_bridge_with_merged_deltas() {
 }
 
 #[tokio::test]
-async fn approval_round_trip_over_send_op() {
+async fn approval_round_trip_over_send_op_and_replay() {
     let server = MockServer::start().await;
+    let reply = "Done.\n\n```c++\nint ducks = 5;\n```\n\nVerified.";
     // Step 2: the request carries the tool result; the model answers.
     Mock::given(method("POST"))
         .and(path("/v1/chat/completions"))
         .and(body_string_contains("\"role\":\"tool\""))
-        .respond_with(sse_text("Done."))
+        .respond_with(sse_text(reply))
         .mount(&server)
         .await;
     // Step 1: the model asks to write a file.
@@ -209,10 +210,28 @@ async fn approval_round_trip_over_send_op() {
             text.push_str(chunk);
         }
     }
-    assert_eq!(text, "Done.");
+    assert_eq!(text, reply);
     assert_eq!(
         std::fs::read_to_string(ws_of(tmp.path()).join("notes.txt")).expect("written"),
         "hi\n"
+    );
+    registry.close(tab).await;
+    let (sink, mut rx) = collecting_sink();
+    let resumed_tab = registry
+        .open(ws_of(tmp.path()), Resume::Latest, sink)
+        .await
+        .expect("reopen workspace");
+    let first = next(&mut rx).await;
+    assert_eq!(first.tab, resumed_tab);
+    assert!(matches!(first.payload, Payload::Info { .. }));
+    let (_, replay) = collect_until(&mut rx, |e| matches!(e, Event::SessionResumed { .. })).await;
+    let Event::SessionResumed { items, .. } = replay else {
+        unreachable!("collect_until matched SessionResumed");
+    };
+    assert!(
+        matches!(items.as_ref(), [ReplayItem::User { text }, ReplayItem::Tool { ok: true, summary, result, detail: Some(diff) }, ReplayItem::Assistant { text: assistant }]
+            if text == "write notes" && summary == "write notes.txt" && result == "+1 -0" && diff.contains("+hi") && assistant == reply),
+        "wrong replay: {items:?}"
     );
     registry.close_all().await;
 }
