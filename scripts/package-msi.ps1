@@ -2,7 +2,8 @@
 #
 #   pwsh -File scripts/package-msi.ps1 -Target x86_64-pc-windows-msvc -Version v0.2.0
 #
-# Requires the WiX v5 CLI (`dotnet tool install --global wix`).
+# Requires the WiX 7 CLI (`dotnet tool install --global wix --version 7.0.1`).
+# This build accepts the WiX 7 EULA (https://docs.firegiant.com/wix/osmf/).
 # Produces `dist/quack-<target>.msi` containing `quack.exe`, LICENSE, NOTICE,
 # PATH registration, and the editable `defaults\` bundle.
 #
@@ -36,7 +37,7 @@ if (-not (Test-Path -LiteralPath $Binary -PathType Leaf)) {
     throw "package-msi.ps1: no binary at $Binary"
 }
 if (-not (Get-Command wix -ErrorAction SilentlyContinue)) {
-    throw "package-msi.ps1: `wix` CLI not found on PATH (install with: dotnet tool install --global wix)"
+    throw "package-msi.ps1: WiX CLI not found on PATH (install with: dotnet tool install --global wix --version 7.0.1)"
 }
 
 # MSI ProductVersion requires 3-4 numeric components (major.minor.patch[.build]).
@@ -89,6 +90,7 @@ try {
     $wxs = Join-Path $repoRoot 'packaging\windows\quack.wxs'
     $wixArgs = @(
         'build', $wxs,
+        '-acceptEula', 'wix7',
         '-arch', $arch,
         '-d', "Version=$msiVersion",
         '-bindpath', "Bin=$binStage",

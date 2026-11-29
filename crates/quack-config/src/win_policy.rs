@@ -71,19 +71,10 @@ fn decode_reg_multi_sz(wide: &[u16]) -> Option<String> {
 }
 
 /// Validate a `SystemDir` value: must be non-empty and absolute so `cwd` cannot hijack it.
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg(any(windows, test))]
 fn sanitize_system_dir(raw: Option<String>) -> Option<PathBuf> {
-    let text = raw?;
-    let path = PathBuf::from(text);
-    // Reject relative paths so a user cannot redirect SystemDir via cwd.
-    // On non-Windows tests, also recognize Windows drive roots like `C:\...`.
-    let looks_absolute = path.is_absolute()
-        || path.to_str().is_some_and(|s| {
-            s.len() >= 3
-                && s.as_bytes()[1] == b':'
-                && (s.as_bytes()[2] == b'\\' || s.as_bytes()[2] == b'/')
-        });
-    looks_absolute.then_some(path)
+    let path = PathBuf::from(raw?);
+    path.is_absolute().then_some(path)
 }
 
 #[cfg(windows)]
@@ -199,10 +190,31 @@ mod tests {
     #[test]
     fn rejects_relative_system_dir() {
         assert_eq!(sanitize_system_dir(Some("relative\\quack".into())), None);
-        assert_eq!(
-            sanitize_system_dir(Some(r"C:\ProgramData\quack".into())),
-            Some(PathBuf::from(r"C:\ProgramData\quack"))
-        );
+        assert_eq!(sanitize_system_dir(Some(String::new())), None);
+        assert_eq!(sanitize_system_dir(None), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_system_dir_requires_a_fully_qualified_path() {
+        for path in [
+            r"C:\ProgramData\quack",
+            "C:/ProgramData/quack",
+            r"\\server\share\quack",
+        ] {
+            assert_eq!(
+                sanitize_system_dir(Some(path.into())),
+                Some(PathBuf::from(path))
+            );
+        }
+        for path in [r"\quack", "/etc/quack", "C:quack", r"1:\quack"] {
+            assert_eq!(sanitize_system_dir(Some(path.into())), None, "{path}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn accepts_absolute_unix_system_dir() {
         assert_eq!(
             sanitize_system_dir(Some("/etc/quack".into())),
             Some(PathBuf::from("/etc/quack"))

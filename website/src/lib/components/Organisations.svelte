@@ -9,7 +9,7 @@
 		['Audit log & session retention', 'Lockable `[audit]` appends mode-`0600` JSONL records (`ts`, `session_id`, `tool`, `subject`, `decision`, `decided_by`, `ok`, `duration_ms`) with arguments omitted by default; `[sessions] retention_days` and `quack sessions prune` manage transcript retention, verified by `quack doctor`.'],
 		['Hooks users can’t remove', 'Hooks in the system config directory are enforced across seven events (including guided `forge-review` and `jira` hooks with masked credentials and live draft checks) in any language.'],
 		['Plucked installs (--plucked)', 'Pass `--plucked` (`-Plucked`) to install the full agent without any preinstalled hosted-service providers or `defaults/config.toml`, ready for teams running internal model servers. Updates preserve plucked installs automatically.'],
-		['Windows MSI & verified releases', 'Tagged releases publish GPO/MDM-ready WiX v5 `.msi` packages (`ALLUSERS=2`, MST-ready `DefaultsFeature`), `.deb`/`.rpm` packages, CycloneDX 1.5 SBOMs, `SHA256SUMS`, and keyless GitHub SLSA build provenance attestations (`gh attestation verify`).'],
+		['Windows MSI & verified releases', 'Tagged releases publish Windows `.msi` packages (machine-wide by default, per-user with `MSIINSTALLPERUSER=1`, MST-ready `DefaultsFeature`), `.deb`/`.rpm` packages, CycloneDX 1.5 SBOMs, `SHA256SUMS`, and keyless GitHub SLSA build provenance attestations (`gh attestation verify`).'],
 		['Apache-2.0 with minimal dependencies', 'Every dependency is audited per OS before being added. TLS uses `ring`, and Linux keyring support calls `secret-tool` directly instead of pulling in a D-Bus stack.']
 	];
 	const parts = (t: string) => t.split(/(`[^`]+`)/).filter(Boolean);
