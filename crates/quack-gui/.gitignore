@@ -1,2 +1,5 @@
-# Build artifacts
+# Legacy desktop artifacts from older checkouts
 /gen/schemas
+/ui/.svelte-kit/
+/ui/build/
+/ui/node_modules/

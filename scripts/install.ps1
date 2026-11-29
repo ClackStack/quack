@@ -9,7 +9,7 @@
 # which are separate apps that share your config, sessions, memory notes and prompt
 # history. Pass -Tui or -Gui to install only one. -Plucked installs the bundle without
 # hosted-service provider files (OpenRouter, Claude, OpenAI, ...), for setups with their
-# own provider. -BinaryOnly updates the TUI binary and leaves installed defaults alone.
+# own provider. -BinaryOnly updates the selected binaries and leaves installed defaults alone.
 #
 # A full install replaces the defaults folder, so files you deleted from it come back.
 # To turn a default off for good, override it in your own config instead (for example
@@ -26,13 +26,13 @@ param(
     # Restore hosted-service provider files and config.toml when updating a plucked install.
     [Alias('NoPlucked')]
     [switch]$Full,
-    # Install or update only the TUI binary; existing defaults are left as they are.
+    # Install or update only the selected binaries; existing defaults are left as they are.
     [switch]$BinaryOnly,
     # Install folder; quack.exe and defaults\ go directly in it.
     [string]$Prefix = $(if ($env:QUACK_INSTALL_PREFIX) { $env:QUACK_INSTALL_PREFIX } else { Join-Path $env:LOCALAPPDATA 'Programs\quack' }),
     # A release tag such as v0.2.0; the latest release by default.
     [string]$Version = 'latest',
-    # Install from a downloaded quack-*.zip (TUI) or quack-gui-*-setup.exe (GUI).
+    # Install from a downloaded quack-*.zip (TUI) or quack-gui-*-setup.exe (GUI, no defaults).
     [string]$Archive,
     # Build with cargo from this checkout and install that.
     [string]$FromSource,
@@ -61,7 +61,13 @@ if (-not $wantTui -and -not $wantGui) {
 $exe = Join-Path $Prefix 'quack.exe'
 $srcGuiExe = Join-Path $Prefix 'quack-gui.exe'
 $defaults = Join-Path $Prefix 'defaults'
-$nsisDir = Join-Path $env:LOCALAPPDATA 'quack'
+function Get-GuiInstallDir {
+    $entry = Get-ItemProperty -LiteralPath 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\quack' `
+        -Name InstallLocation -ErrorAction SilentlyContinue
+    if ($entry.InstallLocation) { return $entry.InstallLocation.Trim('"') }
+    return (Join-Path $env:LOCALAPPDATA 'quack')
+}
+$nsisDir = Get-GuiInstallDir
 $nsisGuiExe = Join-Path $nsisDir 'quack-gui.exe'
 $nsisUninst = Join-Path $nsisDir 'uninstall.exe'
 
@@ -84,7 +90,9 @@ if ($Uninstall) {
             $p = Start-Process -FilePath $nsisUninst -ArgumentList '/S' -Wait -PassThru
             if ($p.ExitCode -ne 0) { Say "note: GUI uninstaller exited with code $($p.ExitCode)" }
         }
-        Set-UserPath $nsisDir $false
+        if (-not (Test-Path $exe) -or ($nsisDir.TrimEnd('\') -ne $Prefix.TrimEnd('\'))) {
+            Set-UserPath $nsisDir $false
+        }
         Say "removed desktop GUI"
     }
     if (-not (Test-Path $exe) -and -not (Test-Path $srcGuiExe) -and -not (Test-Path $nsisGuiExe)) {
@@ -154,20 +162,12 @@ try {
 
     if ($FromSource) {
         if (-not (Test-Path (Join-Path $FromSource 'Cargo.toml'))) { throw "$FromSource is not a quack checkout" }
+        $FromSource = (Resolve-Path -LiteralPath $FromSource).Path
         $cargoTarget = if ($env:CARGO_TARGET_DIR) {
             if ([IO.Path]::IsPathRooted($env:CARGO_TARGET_DIR)) { $env:CARGO_TARGET_DIR } else { Join-Path $FromSource $env:CARGO_TARGET_DIR }
         } else {
             Join-Path $FromSource 'target'
         }
-        $uiTool = if (Get-Command pnpm -ErrorAction SilentlyContinue) { 'pnpm' }
-                  elseif (Get-Command npm -ErrorAction SilentlyContinue) { 'npm' }
-                  else { $null }
-        if ($wantGui -and -not $uiTool) {
-            if ($explicitGui) { throw 'building the desktop GUI from source requires pnpm or npm' }
-            Say 'note: skipping desktop GUI --from-source (requires pnpm or npm); installing TUI'
-            $wantGui = $false
-        }
-
         Say "building from $FromSource"
         Push-Location $FromSource
         try {
@@ -177,18 +177,7 @@ try {
                 $newTuiBin = Join-Path $cargoTarget 'release\quack.exe'
             }
             if ($wantGui) {
-                $uiDir = Join-Path $FromSource 'crates\quack-gui\ui'
-                Push-Location $uiDir
-                try {
-                    if ($uiTool -eq 'pnpm') {
-                        pnpm install --frozen-lockfile; if ($LASTEXITCODE) { throw 'GUI frontend install failed' }
-                        pnpm run build; if ($LASTEXITCODE) { throw 'GUI frontend build failed' }
-                    } else {
-                        npm ci; if ($LASTEXITCODE) { throw 'GUI frontend install failed' }
-                        npm run build; if ($LASTEXITCODE) { throw 'GUI frontend build failed' }
-                    }
-                } finally { Pop-Location }
-                cargo build --release --locked -p quack-gui --features desktop
+                cargo build --release --locked -p quack-gui
                 if ($LASTEXITCODE) { throw 'GUI build failed' }
                 $newGuiBin = Join-Path $cargoTarget 'release\quack-gui.exe'
             }
@@ -314,7 +303,8 @@ try {
             Say "installing desktop GUI ($guiSetup)"
             $proc = Start-Process -FilePath $guiSetup -ArgumentList '/S' -Wait -PassThru
             if ($proc.ExitCode -ne 0) { throw "GUI installer exited with code $($proc.ExitCode)" }
-            if (Test-Path $nsisGuiExe) {
+            $nsisDir = Get-GuiInstallDir
+            if (Test-Path (Join-Path $nsisDir 'quack-gui.exe')) {
                 $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
                 if (-not (($userPath -split ';') | Where-Object { $_.TrimEnd('\') -eq $nsisDir.TrimEnd('\') })) {
                     Set-UserPath $nsisDir $true

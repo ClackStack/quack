@@ -1,7 +1,7 @@
-"""Generate the quack app icons in icons/ (Tauri's standard set).
+"""Generate the quack desktop and packaging icons in icons/.
 
 Loads the transparent icon PNG (source-icon.png or ../../Quack Terminal Duck Icon.png)
-and generates the standard Tauri icon set. Run from crates/quack-gui:
+and generates the PNG, ICO, and ICNS variants. Run from crates/quack-gui:
 
 	python3 icons/make_icons.py
 """

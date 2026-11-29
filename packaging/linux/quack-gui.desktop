@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Quack
+Comment=Desktop coding agent for open-weight models
+Exec=quack-gui
+Icon=quack-gui
+Terminal=false
+Categories=Development;IDE;
+StartupWMClass=quack-gui

@@ -17,14 +17,12 @@ cargo build -p quack-cli --locked --no-default-features --features proto-openai-
 cargo run -q -p quack-cli -- config schema --dir defaults/schemas   # after changing any config struct
 ```
 
-Desktop GUI (`quack-gui`) commands (Tauri is gated behind `--features desktop`, which enables `tauri/custom-protocol` and embeds `crates/quack-gui/ui/build`; `task gui-dev` uses `--features desktop-dev` for Vite HMR; Linux requires `libwebkit2gtk-4.1-dev` and `libgtk-3-dev`):
+Desktop GUI (`quack-gui`) commands (the native Iced app builds directly with Cargo):
 
 ```sh
-(cd crates/quack-gui/ui && pnpm install --frozen-lockfile && pnpm run build)
-cargo build -p quack-gui --features desktop --locked
-RUSTFLAGS="-D warnings" cargo clippy -p quack-gui --features desktop --all-targets --locked
-QUACK_DEFAULTS_DIR=none cargo test -p quack-gui --features desktop --locked
-cargo test -p quack-protocol --features ts --locked export   # regenerate ui/src/lib/protocol.ts
+cargo build -p quack-gui --locked
+RUSTFLAGS="-D warnings" cargo clippy -p quack-gui --all-targets --locked
+QUACK_DEFAULTS_DIR=none cargo test -p quack-gui --locked
 ```
 
 `Taskfile.yml`, `crates/quack-gui/Taskfile.yml`, and `website/Taskfile.yml` wrap these for `task` (`go-task`):
@@ -32,7 +30,7 @@ cargo test -p quack-protocol --features ts --locked export   # regenerate ui/src
 ```sh
 task build-tui | build-gui | build            # debug builds (or *-release)
 task run-tui | run-gui                        # run from checkout with defaults/
-task gui-dev | gui-ui-dev | website-dev       # Tauri+Vite HMR desktop dev, UI-only Vite, website Vite
+task gui:package | website-dev               # native GUI packages or website Vite
 task install | install-tui | install-gui      # scripts/install.sh --from-source
 task check | test | clippy | fmt | gui:check  # verification tasks
 ```
@@ -57,10 +55,10 @@ task check | test | clippy | fmt | gui:check  # verification tasks
 
 ## Architecture
 
-There is one engine and three in-process clients, connected by an Op/Event protocol:
+There is one engine and four in-process clients, connected by an Op/Event protocol:
 
 - `quack-protocol` holds the serde-typed `Op` (client → engine) and `Event` (engine → clients). It has no async-runtime dependency.
-- `quack-core` is the engine: a tokio task that owns a session. Clients hold an `EngineHandle { ops: mpsc::Sender<Op>, events: broadcast::Receiver<Event> }`. All three clients (the TUI in `quack-tui`, headless `quack-exec`, and ACP `quack-acp`) drive the same engine through the same handle and never call subsystems directly.
+- `quack-core` is the engine: a tokio task that owns a session. The TUI (`quack-tui`), headless CLI (`quack-exec`), ACP (`quack-acp`) and native desktop app (`quack-gui`) drive it through the same `EngineHandle { ops: mpsc::Sender<Op>, events: broadcast::Receiver<Event> }`.
 - Crate layering:
   - `quack-cli` → clients → `quack-core` → subsystems (`quack-providers`, `quack-profiles`, `quack-context`, `quack-tools`, `quack-mcp`, `quack-lsp`, `quack-store`, `quack-instructions`, `quack-config`).
   - `quack-tools` → `quack-shell` / `quack-sandbox`.

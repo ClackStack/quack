@@ -1,5 +1,5 @@
 //! The `AppInfo` snapshot (docs/plan/15-desktop-client.md#the-bridge): the static facts
-//! a webview needs about its engine's config, sent at tab start and after
+//! the desktop app needs about its engine's config, sent at tab start and after
 //! `StartupComplete` (which also follows `Op::ReloadConfig`). Mirrors the TUI's
 //! `AppInfo::from_config` without the terminal-only parts (grammar dirs);
 //! the rest of the same data reaches the GUI through `Op`s and `Event`s.
@@ -37,7 +37,7 @@ pub struct AppInfo {
     pub permission_mode: String,
     /// The work mode label: `plan` or `edit`.
     pub work_mode: String,
-    /// `theme` and motion settings the webview honors (dark/light and reduced motion).
+    /// The desktop app's theme and motion settings (dark/light and reduced motion).
     pub ui: UiSnapshot,
     /// Outbound destination & background check summary.
     pub egress: EgressSnapshot,
@@ -661,9 +661,12 @@ mod tests {
     fn finds_the_branch_of_a_normal_checkout() {
         let dir = tempfile::tempdir().expect("tempdir");
         std::fs::create_dir_all(dir.path().join(".git")).expect("write .git");
-        std::fs::write(dir.path().join(".git/HEAD"), "ref: refs/heads/tauri-gui\n")
-            .expect("write HEAD");
-        assert_eq!(git_branch(dir.path()).as_deref(), Some("tauri-gui"));
+        std::fs::write(
+            dir.path().join(".git/HEAD"),
+            "ref: refs/heads/feature/gui\n",
+        )
+        .expect("write HEAD");
+        assert_eq!(git_branch(dir.path()).as_deref(), Some("feature/gui"));
     }
 
     #[test]

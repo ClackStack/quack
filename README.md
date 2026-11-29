@@ -37,7 +37,7 @@ curl -fsSL https://quack.clackstack.dev/install.sh | sh
 irm https://quack.clackstack.dev/install.ps1 | iex
 ```
 
-*Prebuilt `.deb`, `.rpm`, `.msi`, `.AppImage`, `.dmg`, `-setup.exe`, Homebrew `quack.rb` formula, keyless GitHub build provenance attestations, and platform archives are available on the [releases page](https://github.com/ClackStack/quack/releases).*
+*Prebuilt `.deb`, `.rpm`, `.msi`, `.dmg`, `-setup.exe`, Homebrew `quack.rb` formula, keyless GitHub build provenance attestations, and platform archives are available on the [releases page](https://github.com/ClackStack/quack/releases).*
 
 ### 2. Run
 
@@ -127,7 +127,7 @@ Keys can also be kept out of the keyring entirely: `api_key = { env = "VAR" }` i
 - **Plan with fewer prompts**: Plan + Allow reads and searches automatically. Questions get normal answers; review appears only when the model submits a plan with proposed changes and test commands. Accepting starts implementation with the same approval policy. A separate planner model is optional.
 - **Extensible with MCP & LSP**: Native Model Context Protocol (stdio & HTTP) support, background language servers for 10+ languages, sub-agents, generic standard Agent Skills (`SKILL.md`), and custom slash commands.
 - **Editor integration (ACP)**: Connect quack directly into your editor panel via the Agent Client Protocol.
-- **Desktop app**: `quack-gui` opens the same engine in a native window (`quack gui [PATH...]` or `/gui` from the TUI) with persistent multi-tab session restore (`[ui] gui_restore_tabs`) — first-run provider setup (API keys or browser subscription sign-in), project trust, a clickable **Network & Sandbox Boundary** header passport with strict-offline toggle, **Pre-Egress Secret Shield** controls (`redact-secret`), and live **Session Egress Ledger**, a `Cmd/Ctrl-K` **Command Palette**, full TUI keyboard shortcuts (`Shift-Tab`, `Ctrl-Y`, `Ctrl-T`, `Esc`, `Esc Esc`), and built-in slash command dispatch (`/stats`, `/tasks`, `/compat`, `/worktree`, `/plan`, `/edit`, `/permissions`, `/sandbox`, `/yolo`, `/reload`, `/copy [code]`, `/thinking`), inline click-to-rename session titles, streamed transcript with tree-sitter fenced code highlighting, hover Copy actions with toast feedback, live turn/tool timers, quiet turn summary dividers, structured `todo`/`ask_user`/`task` tool cards, turn rewind (`Files + conversation`, `Conversation only`, `Files only`, external-conflict overwrite), *Try another model* session branching, and git worktree branching into new tabs (`Worktree`), collaborative approvals (`Redact & send` on credential findings, `DenyWithFeedback`, scoped `AlwaysAllow`, plain-English shell risk summaries), step-limit pause recovery, unfocused OS attention notifications, clickable header LSP diagnostics (`DiagnosticsModal`), `StatsModal` (animated SVG token/time/tool charts), `TasksModal` (sub-agent traces & reports), `CompatModal` (other-agent folder import), `DoctorModal`, `InstructionsModal`, `ProfileModal`, `ModelModal` synthetic tool-calling probe (`/probe`), `@file` / `@file#symbol` / `@file:Lstart-Lend` precision context slices, KV-cache prefix vs uncached tail `ContextModal` with manual selective prune (`Op::PruneContext`), `/` slash autocomplete, image paste/drop/picker, sidebar file reveal and Markdown/JSON field-note export, separate plan/edit and planner-model controls, thinking-level picker, session sidebar with live duck-on-a-river plan progress and steps, paddling launch ducks, sliding rail/theme pills, smooth disclosure drawers, and weighted decision-plate transitions honoring `ui.reduced_motion`, a project & global memory viewer/editor (`MemoryModal`), a unified **Settings** page (resolved paths like `memory.path` and `sessions.path`, `quack setup` options, profiles, bundles, rules, Hooks & MCP server setup/toggles + OAuth sign-in/out, and raw `config.toml` key editing), and workspace prompt input history (`history.jsonl`) shared with the TUI. Failed sends preserve drafts and pending answers; session changes wait for engine confirmation. Slow tab startup or shutdown leaves other tabs responsive, and reloading the UI shuts down its previous engines before reconnecting. Both the TUI and desktop GUI read the shared on-disk `defaults/` folder; login-shell PATH recovery has bounded time and output. See [desktop progress and remaining work](docs/plan/15-desktop-client.md#tui-parity-telemetry--animation-polish-2026-11-28).
+- **Desktop app**: `quack-gui` runs the same engine in a native Iced window, with no browser runtime. Launch it directly, with `quack gui [PATH...]`, or with `/gui` from the TUI. It restores workspace tabs, streams Markdown and highlighted code, and offers inline approvals, rewind, a `Cmd/Ctrl-K` command palette, and inspectors for context, usage, sub-agents, and network activity. Config, defaults, sessions, memory, and prompt history are shared with the TUI. See the [desktop client plan](docs/plan/15-desktop-client.md) for implementation and remaining work.
 
   In the desktop sidebar, **Projects** and **Jobs** scroll vertically only. The open job appears once, and separate saved conversations with the same title get short IDs. Select a file under **Files** to review its latest recorded edit or pick an earlier one. The diff opens in **Inline** or **Side by side** view with line numbers and hunk navigation; it shows what that edit changed, not the net change for the job.
 
@@ -271,7 +271,7 @@ Prebuilt archives for all supported targets are published on the [Releases](http
 - **Linux**: Static binaries (musl) for x64 and ARM64, `.deb` and `.rpm` packages.
 - **macOS**: Universal archives (x64 and Apple Silicon) and Homebrew tap formulas.
 - **Windows**: x64 and ARM64 WiX v5 `.msi` installers (per-machine `ALLUSERS=2` for GPO/MDM/Intune or per-user `MSIINSTALLPERUSER=1`, MST-ready `DefaultsFeature`), zip archives, and PowerShell installer.
-- **Desktop GUI (`quack-gui`)**: Unsigned desktop installers and packages sharing the same on-disk `defaults/` directory as `quack`: `.dmg` for macOS (x64 and Apple Silicon), `-setup.exe` NSIS installers for Windows (x64 and ARM64), and `.deb`, `.rpm`, and `.AppImage` for glibc Linux (x64 and ARM64; static musl targets ship the CLI only). Installing the GUI alone does not install `quack` (and vice versa), though they share one `defaults/`, config, sessions, memory, and history; `install.sh` asks what to install (both by default, or whatever is already installed when updating) unless `--tui`/`-Tui` or `--gui`/`-Gui` is passed. On Linux it prefers the `.deb`/`.rpm` packages — which register the desktop entry and the shared `defaults/` system-wide — when the machine can install one (root or sudo), falling back to the self-contained `~/.local` archive; `--pkg deb|rpm|archive` forces a format.
+- **Desktop GUI (`quack-gui`)**: `.dmg` for macOS (x64 and Apple Silicon), NSIS `-setup.exe` for Windows (x64 and ARM64), and `.deb`, `.rpm`, and `.tar.gz` for glibc Linux (x64 and ARM64; musl is CLI-only). The Linux tarball replaces the AppImage for new releases; the installer still accepts older AppImages. The GUI and TUI can be installed separately and share the same on-disk `defaults/` directory. On Linux, `install.sh` prefers system packages when available and falls back to a `~/.local` installation from the archive; `--pkg deb|rpm|archive` forces a format.
 - **Supply chain & verification**: Every release publishes `SHA256SUMS`, CycloneDX 1.5 SBOMs (`quack.cdx.json`, `quack-gui.cdx.json`), and keyless GitHub SLSA build provenance attestations (`gh attestation verify <file> --repo ClackStack/quack`).
 
 ### Minimal / Air-Gapped Installs (`--plucked`)
@@ -754,14 +754,12 @@ task
 
 # Build TUI (`quack`), desktop GUI (`quack-gui`), or both
 task build-tui
-task build-gui         # builds crates/quack-gui/ui + quack-gui (--features desktop)
+task build-gui         # builds the native Iced app
 task build             # builds both (add -release suffix for release builds)
 
 # Run from checkout (automatically points QUACK_DEFAULTS_DIR at defaults/)
 task run-tui
 task run-gui
-task gui-dev           # Vite HMR dev server + live-reloading Tauri desktop window
-task gui-ui-dev        # GUI frontend Vite dev server only (browser scripted mode)
 task website-dev       # marketing website Vite dev server
 
 # Build from source & install into ~/.local (wraps scripts/install.sh --from-source)
@@ -770,11 +768,11 @@ task install-tui       # TUI only
 task install-gui       # GUI only
 
 # Checks & tests
-task check             # fmt, clippy, workspace tests, and GUI checks
-task gui:protocol-ts   # regenerate ui/src/lib/protocol.ts from quack-protocol
+task check             # fmt, clippy, and workspace tests (including the GUI)
+task gui:check         # check only the GUI crate
 ```
 
-On glibc Linux, building or running the desktop GUI requires `libwebkit2gtk-4.1-dev` and `libgtk-3-dev` (plus Node.js and `pnpm` or `npm`).
+The desktop app builds directly with Cargo. Node.js and pnpm are only needed for the separate marketing website. On glibc Linux the app runs in a Wayland or X11 session; native file dialogs use the desktop's XDG portal.
 
 Direct Cargo commands (without `task`):
 
@@ -782,15 +780,14 @@ Direct Cargo commands (without `task`):
 # Build CLI/TUI binary (default-members is quack-cli)
 cargo build
 
-# Build desktop GUI (requires built SPA in crates/quack-gui/ui/build)
-(cd crates/quack-gui/ui && pnpm install --frozen-lockfile && pnpm run build)
-cargo build -p quack-gui --features desktop
+# Build desktop GUI
+cargo build --locked -p quack-gui
 
 # Run interactive TUI with bundled defaults from checkout
 QUACK_DEFAULTS_DIR=defaults cargo run
 
 # Run desktop GUI with bundled defaults from checkout
-QUACK_DEFAULTS_DIR=defaults target/debug/quack-gui
+QUACK_DEFAULTS_DIR=defaults cargo run --locked -p quack-gui
 
 # Run headless turn
 cargo run -- exec "explain src/main.rs"

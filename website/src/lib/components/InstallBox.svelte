@@ -57,7 +57,7 @@
 	};
 
 	const guiPlatforms: Record<Os, { name: string; triple: string; suffix: string; extLabel: string; arch: Record<Arch, string> }> = {
-		linux: { name: 'Linux', triple: 'unknown-linux-gnu', suffix: '.AppImage', extLabel: 'AppImage', arch: { x86_64: 'x64', aarch64: 'ARM64' } },
+		linux: { name: 'Linux', triple: 'unknown-linux-gnu', suffix: '.tar.gz', extLabel: 'tar.gz', arch: { x86_64: 'x64', aarch64: 'ARM64' } },
 		mac: { name: 'macOS', triple: 'apple-darwin', suffix: '.dmg', extLabel: 'dmg', arch: { x86_64: 'Intel', aarch64: 'Apple silicon' } },
 		windows: { name: 'Windows', triple: 'pc-windows-msvc', suffix: '-setup.exe', extLabel: 'setup.exe', arch: { x86_64: 'x64', aarch64: 'ARM64' } }
 	};
@@ -303,7 +303,7 @@
 	{:else if way !== 'src'}
 		<p class="mt-2.5 text-sm text-ink-2">
 			Or download packages (<code class="text-ink">.deb</code>, <code class="text-ink">.rpm</code>,
-			<code class="text-ink">.msi</code>, <code class="text-ink">.AppImage</code>,
+			<code class="text-ink">.msi</code>,
 			<code class="text-ink">.dmg</code>, <code class="text-ink">.exe</code>,
 			<code class="text-ink">.tar.gz</code>) on
 			<a href={repo} class="font-semibold text-sky-ink hover:underline underline-offset-2" rel="noreferrer">GitHub Releases</a>.

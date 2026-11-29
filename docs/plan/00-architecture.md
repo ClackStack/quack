@@ -2,7 +2,7 @@
 
 ## Goals
 
-- The engine runs without any UI: the TUI, headless mode and ACP all drive the same engine.
+- The engine runs without any UI: the TUI, native GUI, headless mode and ACP all drive the same engine.
 - Startup work is async and observable: every subsystem reports its own progress.
 - Optional capabilities (wire protocols, grammars, sandbox backends, ACP) are cargo features, so they can be compiled out.
 - The same code paths run on Linux, macOS and Windows. Platform differences are isolated behind small traits.
@@ -29,7 +29,7 @@ quack/
 │   ├── quack-tui/           # ratatui client
 │   ├── quack-exec/          # Headless client (text / json / stream-json)
 │   ├── quack-acp/           # Agent Client Protocol server (feature-gated)
-│   ├── quack-gui/           # Tauri + SvelteKit desktop client (see 15-desktop-client)
+│   ├── quack-gui/           # Native Iced desktop client (see 15-desktop-client)
 │   └── quack-cli/           # The `quack` binary: arg parsing, picks a client
 ├── defaults/                  # Default TOML files. NOT compiled in (see 14-packaging)
 │   ├── providers.d/
@@ -46,7 +46,8 @@ quack/
 ```
 quack-cli ─┬─> quack-tui ──┐
              ├─> quack-exec ─┼─> quack-core ─┬─> quack-providers ─> quack-config
-             └─> quack-acp ──┘                 ├─> quack-profiles
+             └─> quack-acp ──┤                 ├─> quack-profiles
+               quack-gui ────┘                 │
                                                  ├─> quack-context
                                                  ├─> quack-tools ─> quack-shell, quack-sandbox, quack-lsp
                                                  ├─> quack-mcp
@@ -55,7 +56,7 @@ quack-cli ─┬─> quack-tui ──┐
 all ─> quack-protocol
 ```
 
-Client crates (`tui`, `exec`, `acp`) never depend on each other. `quack-protocol` has no async-runtime dependency, so it can also be used for ACP translation and tests.
+Client crates (`tui`, `gui`, `exec`, `acp`) never depend on each other. `quack-protocol` has no async-runtime dependency, so it can also be used for ACP translation and tests.
 
 ## Engine protocol
 

@@ -28,24 +28,14 @@ tasks:
       - cargo build --release --locked -p quack-cli
 
   build-gui:
-    desc: Build the desktop GUI frontend and binary (quack-gui) in debug mode
+    desc: Build the native desktop GUI (quack-gui) in debug mode
     cmds:
       - task: gui:build
 
   build-gui-release:
-    desc: Build the desktop GUI frontend and binary (quack-gui) in release mode
+    desc: Build the native desktop GUI (quack-gui) in release mode
     cmds:
       - task: gui:build-release
-
-  build-iced:
-    desc: Build the experimental native iced desktop GUI (quack-iced) in debug mode
-    cmds:
-      - cargo build --locked -p quack-iced
-
-  build-iced-release:
-    desc: Build the experimental native iced desktop GUI (quack-iced) in release mode
-    cmds:
-      - cargo build --release --locked -p quack-iced
 
   build:
     desc: Build both the TUI (quack) and desktop GUI (quack-gui) in debug mode
@@ -72,24 +62,6 @@ tasks:
     desc: Build and launch the desktop GUI binary using the repo defaults/
     cmds:
       - task: gui:run
-
-  run-iced:
-    aliases: [iced]
-    desc: Build and launch the native iced desktop GUI using the repo defaults/
-    cmds:
-      - |
-        QUACK_DEFAULTS_DIR="${QUACK_DEFAULTS_DIR:-{{.TASKFILE_DIR}}/defaults}" cargo run --locked -p quack-iced -- {{.CLI_ARGS}}
-
-  gui-dev:
-    desc: Start the full desktop GUI dev environment (Vite HMR dev server + Tauri window)
-    cmds:
-      - task: gui:dev
-
-  gui-ui-dev:
-    aliases: [dev-server, ui-dev]
-    desc: Start the GUI frontend Vite dev server only (browser mode with scripted dev transport)
-    cmds:
-      - task: gui:ui-dev
 
   website-dev:
     desc: Start the marketing website Vite dev server
@@ -146,9 +118,8 @@ tasks:
       - QUACK_DEFAULTS_DIR=none cargo test --workspace --locked {{.CLI_ARGS}}
 
   check:
-    desc: Run formatting, Clippy, workspace tests, and GUI checks
+    desc: Run formatting, Clippy, and workspace tests
     cmds:
       - task: fmt
       - task: clippy
       - task: test
-      - task: gui:check

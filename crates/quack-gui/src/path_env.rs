@@ -20,7 +20,7 @@ mod unix {
     // fish (whose unquoted PATH is a list). NUL framing excludes banners/newlines.
     const SCRIPT: &str = "/bin/sh -c 'printf \"\\000quack-path\\000%s\\000\" \"$PATH\"'";
 
-    /// Called only by main, before Tauri or any other threads are created.
+    /// Called only by main, before Iced starts any threads.
     #[allow(unsafe_code)]
     pub fn apply() -> bool {
         let shell = std::env::var_os("SHELL").unwrap_or_else(|| "/bin/sh".into());
@@ -35,7 +35,7 @@ mod unix {
         let Some(merged) = merge(&login, &current) else {
             return false;
         };
-        // SAFETY: main calls this during single-threaded startup, before Tauri,
+        // SAFETY: main calls this during single-threaded startup, before Iced,
         // tokio, engines, or any worker threads can read the process environment.
         unsafe { std::env::set_var("PATH", merged) };
         true

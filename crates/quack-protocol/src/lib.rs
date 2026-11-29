@@ -22,7 +22,6 @@ use serde::{Deserialize, Serialize};
 
 /// A request from a client to the engine.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Op {
     UserTurn {
@@ -58,7 +57,6 @@ pub enum Op {
     /// remembered for the next start.
     SetReasoningEffort {
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[cfg_attr(feature = "ts", ts(optional))]
         effort: Option<String>,
     },
     /// Ask for the model catalogue; answered with `Event::ModelCatalog`.
@@ -77,14 +75,12 @@ pub enum Op {
     /// Summarize older history now. `focus` says what the summary should keep.
     Compact {
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[cfg_attr(feature = "ts", ts(optional))]
         focus: Option<String>,
     },
     /// Revert the files changed by the last edit call. `force` also overwrites files that
     /// changed again since.
     Undo {
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[cfg_attr(feature = "ts", ts(optional))]
         checkpoint: Option<CheckpointId>,
         #[serde(default)]
         force: bool,
@@ -142,7 +138,6 @@ pub enum Op {
     /// pending sign-in with `id = None`.
     McpLogin {
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[cfg_attr(feature = "ts", ts(optional))]
         id: Option<String>,
     },
     /// Revoke and delete saved OAuth credentials for a remote HTTP MCP server.
@@ -168,13 +163,10 @@ pub enum Op {
         #[serde(default)]
         args: Vec<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[cfg_attr(feature = "ts", ts(optional))]
         bearer_env: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[cfg_attr(feature = "ts", ts(optional))]
         bearer_token: Option<SecretText>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[cfg_attr(feature = "ts", ts(optional))]
         scope: Option<WriteScope>,
     },
     /// Create or update `<scope>/mcp.d/<id>.toml`, unlist it from `[mcp] disabled`, and
@@ -193,7 +185,6 @@ pub enum Op {
         #[serde(default)]
         url: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[cfg_attr(feature = "ts", ts(optional))]
         sandbox: Option<bool>,
         #[serde(default)]
         env: BTreeMap<String, McpSecretValue>,
@@ -214,7 +205,6 @@ pub enum Op {
         id: String,
         base_url: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[cfg_attr(feature = "ts", ts(optional))]
         api: Option<String>,
         model: String,
     },
@@ -224,7 +214,6 @@ pub enum Op {
     /// Start a subscription sign-in, or cancel the pending sign-in with `id = None`.
     SignIn {
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[cfg_attr(feature = "ts", ts(optional))]
         id: Option<String>,
     },
     /// Store a provider's API key: in the OS credential store when it is reachable,
@@ -244,7 +233,6 @@ pub enum Op {
     AddServer {
         base_url: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[cfg_attr(feature = "ts", ts(optional))]
         key: Option<SecretText>,
     },
     /// Read provider connection settings from disk without contacting the providers.
@@ -253,10 +241,8 @@ pub enum Op {
     SaveProviderConnection {
         id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[cfg_attr(feature = "ts", ts(optional))]
         http_version: Option<ProviderHttpVersion>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[cfg_attr(feature = "ts", ts(optional))]
         no_proxy: Option<bool>,
     },
     /// Ask for the memory notes; answered with `Event::MemoryNotes`.
@@ -273,10 +259,8 @@ pub enum Op {
         kind: String,
         body: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[cfg_attr(feature = "ts", ts(optional))]
         previous_scope: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[cfg_attr(feature = "ts", ts(optional))]
         previous_name: Option<String>,
     },
     /// Delete a memory note. `scope` is `global` or `project`.
@@ -300,7 +284,6 @@ pub enum Op {
     /// the session into it (`/fork --worktree [name]`).
     ForkWorktree {
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[cfg_attr(feature = "ts", ts(optional))]
         name: Option<String>,
     },
     /// Write the transcript to a file (`/export`): `path` relative to the session's folder,
@@ -308,7 +291,6 @@ pub enum Op {
     Export {
         format: ExportFormat,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[cfg_attr(feature = "ts", ts(optional))]
         path: Option<String>,
     },
     /// Ask for the messages the conversation can go back to; answered with
@@ -356,10 +338,8 @@ pub enum Op {
         connections: Vec<HookConnectionDraft>,
         /// None keeps the current enabled state.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[cfg_attr(feature = "ts", ts(optional))]
         enable: Option<bool>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[cfg_attr(feature = "ts", ts(optional))]
         replace_payload: Option<bool>,
     },
     CheckHookSetup {
@@ -382,7 +362,6 @@ pub enum Op {
     /// history entries (`indices = Some(...)`).
     PruneContext {
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[cfg_attr(feature = "ts", ts(optional))]
         indices: Option<Vec<usize>>,
     },
     /// Explicitly run an on-demand tool-calling diagnostic probe on the active model;
@@ -392,7 +371,6 @@ pub enum Op {
     /// `Event::LspDiagnostics`.
     ListLspDiagnostics {
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[cfg_attr(feature = "ts", ts(optional))]
         server_id: Option<String>,
     },
     Shutdown,
@@ -400,7 +378,6 @@ pub enum Op {
 
 /// A notification from the engine to its clients.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum Event {
     HookSetup {
@@ -411,7 +388,6 @@ pub enum Event {
         request: u64,
         info: HookSetupInfo,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[cfg_attr(feature = "ts", ts(optional))]
         note: Option<String>,
     },
     HookSetupPending {
@@ -440,7 +416,6 @@ pub enum Event {
     /// none for a new session.
     SessionTitle {
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[cfg_attr(feature = "ts", ts(optional))]
         title: Option<String>,
     },
     /// Every configured provider with its models (declared and discovered).
@@ -448,7 +423,6 @@ pub enum Event {
         providers: Vec<ProviderModels>,
         /// `<provider>/<model>` in use, if any.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[cfg_attr(feature = "ts", ts(optional))]
         current: Option<String>,
     },
     /// The instruction files in the system prompt, then those attached to tool results
@@ -494,7 +468,6 @@ pub enum Event {
         value: String,
         path: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[cfg_attr(feature = "ts", ts(optional))]
         note: Option<String>,
     },
     /// Enabling this hook needs a choice about the existing payload.
@@ -601,19 +574,15 @@ pub enum Event {
         used: u32,
         budget: u32,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[cfg_attr(feature = "ts", ts(optional))]
         window: Option<u32>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[cfg_attr(feature = "ts", ts(optional))]
         cache_hit_tokens: Option<u32>,
         /// Session-wide prompt cache hit percentage (`cached / prompt`, 0..=100), when any
         /// request in this session has reported cached prompt tokens.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[cfg_attr(feature = "ts", ts(optional))]
         cache_hit_percent: Option<u8>,
         /// Above this the next request is pruned, then compacted.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[cfg_attr(feature = "ts", ts(optional))]
         threshold: Option<u32>,
     },
     ContextPruned {
@@ -624,7 +593,6 @@ pub enum Event {
         ttft_ms: u32,
         /// Output tokens per second; `None` when the reply was too short to measure.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[cfg_attr(feature = "ts", ts(optional))]
         tokens_per_sec: Option<f32>,
     },
     /// A summary is being written; `reason` says why (e.g. `/compact`, the threshold).
@@ -673,7 +641,6 @@ pub enum Event {
     SignInResult {
         id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[cfg_attr(feature = "ts", ts(optional))]
         error: Option<String>,
     },
     /// A provider file was written (`path`), or an existing one reused (`path` is `None`).
@@ -681,7 +648,6 @@ pub enum Event {
     ProviderAdded {
         id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[cfg_attr(feature = "ts", ts(optional))]
         path: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         note: Option<String>,
@@ -747,7 +713,6 @@ pub enum Event {
         ms: u64,
         /// What the hook said, or why it failed.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[cfg_attr(feature = "ts", ts(optional))]
         message: Option<String>,
         /// Estimated tokens of context it added.
         #[serde(default)]
@@ -800,14 +765,11 @@ pub enum Event {
     UpdateCheckResult {
         current: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[cfg_attr(feature = "ts", ts(optional))]
         latest: Option<String>,
         update_available: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[cfg_attr(feature = "ts", ts(optional))]
         url: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[cfg_attr(feature = "ts", ts(optional))]
         error: Option<String>,
     },
     Warning {
@@ -842,7 +804,6 @@ pub enum Event {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum InputItem {
     Text {
@@ -866,18 +827,14 @@ impl InputItem {
 
 /// Per-turn overrides of session settings.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct TurnOverrides {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "ts", ts(optional))]
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "ts", ts(optional))]
     pub profile: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(rename_all = "snake_case")]
 pub enum ExportFormat {
     #[default]
@@ -886,7 +843,6 @@ pub enum ExportFormat {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(rename_all = "snake_case")]
 pub enum WriteScope {
     Session,
@@ -895,7 +851,6 @@ pub enum WriteScope {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(rename_all = "snake_case")]
 pub enum CompatKind {
     Skills,
@@ -903,7 +858,6 @@ pub enum CompatKind {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct CompatFolder {
     pub kind: CompatKind,
     pub path: String,
@@ -912,7 +866,6 @@ pub struct CompatFolder {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(tag = "decision", rename_all = "snake_case")]
 pub enum ApprovalDecision {
     AllowOnce,
@@ -925,7 +878,6 @@ pub enum ApprovalDecision {
 
 /// A question from the model to the user.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct Question {
     /// A word or two naming the topic, e.g. `Storage`.
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -936,22 +888,18 @@ pub struct Question {
     pub options: Vec<QuestionOption>,
     /// The option the model recommends.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "ts", ts(optional))]
     pub recommended: Option<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct QuestionOption {
     pub label: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "ts", ts(optional))]
     pub description: Option<String>,
 }
 
 /// The user's answer to one [`Question`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(tag = "answer", rename_all = "snake_case")]
 pub enum Answer {
     /// An option, by index.
@@ -965,7 +913,6 @@ pub enum Answer {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ApprovalRequest {
     Shell {
@@ -992,7 +939,6 @@ pub enum ApprovalRequest {
 
 /// Masked credential or high-entropy match flagged before outbound transmission.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct SecretFinding {
     pub id: String,
     /// Detector family / rule id (e.g. `aws_access_key_id`, `active_credential`).
@@ -1005,16 +951,13 @@ pub struct SecretFinding {
     pub fingerprint: String,
     /// One-based line in the scanned text, not necessarily a source-file line.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "ts", ts(optional))]
     pub line: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "ts", ts(optional))]
     pub context: Option<SecretFindingContext>,
 }
 
 /// Human-readable context derived from detector and source metadata, not the matched text.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct SecretFindingContext {
     pub label: String,
     pub source: String,
@@ -1022,7 +965,6 @@ pub struct SecretFindingContext {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct ToolCallInfo {
     pub call_id: CallId,
     pub name: String,
@@ -1031,19 +973,16 @@ pub struct ToolCallInfo {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct ToolResultSummary {
     pub ok: bool,
     pub summary: String,
     /// Full diff or output for display.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "ts", ts(optional))]
     pub detail: Option<String>,
 }
 
 /// A custom slash command (`commands/<name>.md`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct CommandInfo {
     /// Without the slash, e.g. `review` or `test:flaky`.
     pub name: String,
@@ -1057,7 +996,6 @@ pub struct CommandInfo {
 
 /// One instruction file the model has seen.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct InstructionFile {
     /// The path as shown to the model, relative to the workspace when inside it.
     pub source: String,
@@ -1071,7 +1009,6 @@ pub struct InstructionFile {
 
 /// A profile as it would shape the current model's session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct ProfileInfo {
     pub id: String,
     pub description: String,
@@ -1087,7 +1024,6 @@ pub struct ProfileInfo {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct ProviderModels {
     pub id: String,
     /// False when the provider cannot be used right now (missing key, unreachable).
@@ -1101,14 +1037,12 @@ pub struct ProviderModels {
     pub bundled: bool,
     /// Where its key is read from, when it takes one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "ts", ts(optional))]
     pub key: Option<KeySource>,
 }
 
 /// HTTP negotiation override for one provider.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub enum ProviderHttpVersion {
     Inherit,
     Http1Only,
@@ -1117,7 +1051,6 @@ pub enum ProviderHttpVersion {
 
 /// Provider connection settings that can be shown without resolving any secrets.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct ProviderConnection {
     pub id: String,
     pub http_version: ProviderHttpVersion,
@@ -1127,7 +1060,6 @@ pub struct ProviderConnection {
 
 /// A language server from `lsp.d/` and its state (one per project folder it serves).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct LspServerInfo {
     pub id: String,
     /// The command line.
@@ -1149,7 +1081,6 @@ pub struct LspServerInfo {
 
 /// An MCP server from `mcp.d/` and its state.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct McpServerInfo {
     pub id: String,
     /// `stdio` or `http`.
@@ -1179,7 +1110,6 @@ pub struct McpServerInfo {
 
 /// Credential/value binding used when saving an `mcp.d/<id>.toml` server entry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum McpSecretValue {
     Plain {
@@ -1188,7 +1118,6 @@ pub enum McpSecretValue {
     Env {
         env: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[cfg_attr(feature = "ts", ts(optional))]
         format: Option<String>,
     },
     Keyring {
@@ -1198,7 +1127,6 @@ pub enum McpSecretValue {
 
 /// The state of a language server, as `/lsp` shows it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub enum LspServerState {
     #[serde(rename = "not installed")]
     NotInstalled,
@@ -1255,7 +1183,6 @@ impl std::fmt::Display for LspServerState {
 
 /// The state of an MCP server, as `/mcp` shows it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(rename_all = "lowercase")]
 pub enum McpServerState {
     Starting,
@@ -1283,7 +1210,6 @@ impl std::fmt::Display for McpServerState {
 
 /// A model server found on this machine.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct DetectedServer {
     /// Suggested provider id, e.g. `ollama`.
     pub id: String,
@@ -1291,7 +1217,6 @@ pub struct DetectedServer {
     pub name: String,
     pub base_url: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "ts", ts(optional))]
     pub api: Option<String>,
     /// What this engine needs for tool calls, e.g. a server flag. May be empty.
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -1299,13 +1224,11 @@ pub struct DetectedServer {
     pub models: Vec<ModelInfo>,
     /// The configured provider that already points here, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "ts", ts(optional))]
     pub configured: Option<String>,
 }
 
 /// A hosted service from `providers.d` using an API key or subscription.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct ServiceInfo {
     /// Uses browser sign-in instead of an API key.
     #[serde(default)]
@@ -1317,19 +1240,16 @@ pub struct ServiceInfo {
     pub base_url: String,
     /// The variable its key is read from, when it is read from one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "ts", ts(optional))]
     pub env: Option<String>,
     /// Its key is configured, or its saved sign-in allows plan usage.
     pub ready: bool,
     /// Where its key is read from.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "ts", ts(optional))]
     pub key: Option<KeySource>,
 }
 
 /// Where a provider's `api_key` is read from.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(tag = "from", rename_all = "kebab-case")]
 pub enum KeySource {
     /// The OS credential store, under this name.
@@ -1351,7 +1271,6 @@ pub enum KeySource {
 /// Text the user typed that must not be shown: serialized as is, but `Debug` hides it, so
 /// it never reaches a log.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(transparent)]
 pub struct SecretText(pub String);
 
@@ -1362,18 +1281,14 @@ impl std::fmt::Debug for SecretText {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct ModelInfo {
     pub id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "ts", ts(optional))]
     pub alias: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "ts", ts(optional))]
     pub context_window: Option<u32>,
     /// For showing, e.g. `$0.30 in · $1.20 out per 1M tokens`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "ts", ts(optional))]
     pub price: Option<String>,
     /// Selectable thinking levels from the provider file's `reasoning.efforts`, in picker
     /// order. Empty means the model declares none.
@@ -1382,7 +1297,6 @@ pub struct ModelInfo {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct SessionSummary {
     pub id: SessionId,
     pub title: String,
@@ -1398,7 +1312,6 @@ pub struct SessionSummary {
 
 /// A user message the conversation can go back to.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct RewindPoint {
     /// 1 for the last user message, 2 for the one before, and so on.
     pub back: u32,
@@ -1409,7 +1322,6 @@ pub struct RewindPoint {
 
 /// A transcript entry of a resumed session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ReplayItem {
     User {
@@ -1424,7 +1336,6 @@ pub enum ReplayItem {
         result: String,
         /// The full diff or output, for a collapsible card in the desktop client.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[cfg_attr(feature = "ts", ts(optional))]
         detail: Option<String>,
     },
     /// Thinking streamed before an assistant reply, replayed collapsed.
@@ -1436,39 +1347,31 @@ pub enum ReplayItem {
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct Usage {
     pub prompt_tokens: u32,
     pub completion_tokens: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "ts", ts(optional))]
     pub cached_prompt_tokens: Option<u32>,
     /// Prompt tokens written to the server's cache, for servers that bill writes apart
     /// (Anthropic, OpenAI). Part of `prompt_tokens`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "ts", ts(optional))]
     pub cache_write_tokens: Option<u32>,
     /// Output tokens spent on reasoning/thinking, where the server reports them apart.
     /// Part of `completion_tokens`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "ts", ts(optional))]
     pub reasoning_tokens: Option<u32>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct ContextReport {
     /// `<provider>/<model>`.
     pub model: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "ts", ts(optional))]
     pub window: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "ts", ts(optional))]
     pub budget: Option<u32>,
     /// Requests estimated above this get pruned, then compacted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "ts", ts(optional))]
     pub threshold: Option<u32>,
     /// Estimated prompt tokens of the next request.
     pub used: u32,
@@ -1480,13 +1383,11 @@ pub struct ContextReport {
     pub tail_items: Vec<ContextItem>,
     /// Caveats, e.g. that the history is in use by a running turn.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "ts", ts(optional))]
     pub note: Option<String>,
 }
 
 /// Which cache region a context segment or message belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(rename_all = "snake_case")]
 pub enum ContextZone {
     CachedPrefix,
@@ -1496,7 +1397,6 @@ pub enum ContextZone {
 
 /// One inspectable / individually prunable message in the conversation tail.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct ContextItem {
     /// Index in the live session history.
     pub index: usize,
@@ -1521,7 +1421,6 @@ fn is_zero_u32(v: &u32) -> bool {
 /// Usage of one session. Token totals include earlier runs of a resumed session; timings
 /// and tool counts cover only the time since it was opened (`resumed`).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct StatsReport {
     /// The current `<provider>/<model>`.
     pub model: String,
@@ -1547,18 +1446,15 @@ pub struct StatsReport {
     pub cache_reported: u32,
     /// US dollars, from the `cost` of the models used. `None` when none had one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "ts", ts(optional))]
     pub cost: Option<f64>,
     /// Requests to models without a `cost`, left out of `cost`.
     #[serde(default)]
     pub unpriced: u32,
     /// Time to first token, median and slowest.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "ts", ts(optional))]
     pub ttft_ms: Option<(u32, u32)>,
     /// Median generation speed, tokens per second.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "ts", ts(optional))]
     pub tokens_per_sec: Option<f32>,
     /// Since the session was opened: in the session, waiting for the model, running tools,
     /// and waiting for the user to approve.
@@ -1590,7 +1486,6 @@ impl StatsReport {
 
 /// One model call, for the charts in `/stats`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct RequestStat {
     pub prompt: u32,
     pub cached: u32,
@@ -1600,19 +1495,15 @@ pub struct RequestStat {
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub reasoning: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "ts", ts(optional))]
     pub cost: Option<f64>,
     /// Absent for requests from before a resume, and for replies too short to time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "ts", ts(optional))]
     pub ttft_ms: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "ts", ts(optional))]
     pub tokens_per_sec: Option<f32>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct ToolStat {
     pub name: String,
     pub calls: u32,
@@ -1621,7 +1512,6 @@ pub struct ToolStat {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct SkillInfo {
     pub name: String,
     pub description: String,
@@ -1633,7 +1523,6 @@ pub struct SkillInfo {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct DoctorCheck {
     pub name: String,
     pub status: CheckStatus,
@@ -1641,7 +1530,6 @@ pub struct DoctorCheck {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(rename_all = "snake_case")]
 pub enum CheckStatus {
     Ok,
@@ -1651,7 +1539,6 @@ pub enum CheckStatus {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct MemoryNote {
     /// `global` or `project`.
     pub scope: String,
@@ -1662,21 +1549,18 @@ pub struct MemoryNote {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct ContextSegment {
     pub name: String,
     pub tokens: u32,
     /// One line, e.g. `12 messages, 3 pruned`.
     pub detail: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "ts", ts(optional))]
     pub zone: Option<ContextZone>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub prunable_indices: Vec<usize>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(rename_all = "snake_case")]
 pub enum EgressKind {
     Inference,
@@ -1690,7 +1574,6 @@ pub enum EgressKind {
 
 /// One recorded outbound or blocked network transaction in this session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct EgressEntry {
     pub seq: u64,
     pub timestamp_ms: u64,
@@ -1702,16 +1585,13 @@ pub struct EgressEntry {
     pub bytes_sent: u64,
     pub bytes_received: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "ts", ts(optional))]
     pub status: Option<u16>,
     pub redactions: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "ts", ts(optional))]
     pub blocked_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct EgressStats {
     pub total_requests: u64,
     pub total_bytes_sent: u64,
@@ -1723,7 +1603,6 @@ pub struct EgressStats {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct ToolProbeCase {
     pub name: String,
     pub passed: bool,
@@ -1732,20 +1611,17 @@ pub struct ToolProbeCase {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct ToolProbeReport {
     pub model: String,
     pub configured_mode: String,
     pub recommended_mode: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "ts", ts(optional))]
     pub recommended_text_format: Option<String>,
     pub cases: Vec<ToolProbeCase>,
     pub summary: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct LspDiagnosticItem {
     pub server: String,
     pub path: String,
@@ -1757,25 +1633,21 @@ pub struct LspDiagnosticItem {
     pub severity: String,
     pub message: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "ts", ts(optional))]
     pub code: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct PruneReport {
     pub removed_tokens: u32,
     pub items: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct SessionInfo {
     pub id: SessionId,
     pub cwd: String,
     /// `<provider-id>/<model-id>`, if a model is selected.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "ts", ts(optional))]
     pub model: Option<String>,
     pub profile: String,
     /// Effective effort, when the model has an explicit default or session selection.
@@ -1787,14 +1659,12 @@ pub struct SessionInfo {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct EngineError {
     pub kind: EngineErrorKind,
     pub message: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(rename_all = "snake_case")]
 pub enum EngineErrorKind {
     Config,
@@ -1857,11 +1727,8 @@ mod tests {
         );
     }
 
-    /// The wire shapes the exported TypeScript (crates/quack-gui/ui/src/lib/protocol.ts)
-    /// describes: tags as literal fields, transparent string ids, skipped fields absent.
-    #[cfg(feature = "ts")]
     #[test]
-    fn wire_shapes_agree_with_the_typescript_types() {
+    fn serde_json_preserves_protocol_wire_shapes() {
         fn wire_json<T: Serialize>(v: &T) -> String {
             serde_json::to_string(v).expect("protocol values always serialize")
         }

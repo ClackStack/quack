@@ -149,7 +149,7 @@ components:
 
 # Design System: quack desktop client
 
-Source of truth: the built world — `crates/quack-gui/ui/src/app.css` (tokens, both themes) and `crates/quack-gui/ui/src/lib/components/*.svelte`. Dark-theme values for every token live in `.impeccable/design.json` (`extensions.colorMeta.*.dark`); the frontmatter above carries the light (day-survey) canonicals.
+The native implementation lives in [`src/theme.rs`](src/theme.rs) (both themes) and [`src/views/`](src/views/). This guide records the visual intent; use the Rust code for exact rendered values.
 
 ## Overview
 
@@ -157,14 +157,14 @@ Source of truth: the built world — `crates/quack-gui/ui/src/app.css` (tokens, 
 
 The project is a pond quack surveys and the user reads the findings. The course of a job reads as curated field notes on paper — not a chat feed — and every requested change arrives as a full-strength specimen plate that earns the room's only chroma. Cream paper grounds the work; a deep pond-water rail with a ripple texture binds it — the duck works on its own element; double rules and hairlines frame every edge the way a guide book frames its plates.
 
-Three voices carry the whole surface, all self-hosted variable fonts (Tauri webview, CSP `'self'`, no external hosts): Bitter serif speaks prose and names, Archivo speaks chrome, Spline Sans Mono speaks for the machine. Chroma does one job at a time — duck yellow marks the live thing, leaf green what grows into the project, vermilion what is struck out of it, pond blue is the water everything sits on. Dark mode is the night survey: the same pond after dark, paper gone dark, inks kept in rank.
+Three voices carry the whole surface, all embedded in the binary: Bitter serif speaks prose and names, Archivo speaks chrome, Spline Sans Mono speaks for the machine. Chroma does one job at a time — duck yellow marks the live thing, leaf green what grows into the project, vermilion what is struck out of it, pond blue is the water everything sits on. Dark mode is the night survey: the same pond after dark, paper gone dark, inks kept in rank.
 
 The left rail answers "which project and job are we working in" — open folders (each open project a card that contains its jobs) and the active-jobs triage view. The right context rail mirrors the TUI's sidebar and answers "what is the state of this conversation" — context fill and cache hits, plan progress, modified files, usage, sub-agents, active LSP servers, skills, and memory. When quack asks, the log dims, a plate rises, and one decision is obvious.
 
 ### Recorded adaptations (deliberate; do not "correct" them toward the sketches)
 
-1. **Circled numerals on diff lines are inline CSS counters.** The decision sketch drew absolutely-positioned SVG circles; the build numbers each addition/deletion with a `::before` pseudo-element driven by `counter-increment: mark` (ApprovalCard.svelte). Same visual vocabulary — a 17px circle, 1.5px `currentColor` ring, Archivo numeral — but robust to line wrapping, scrolling, and both themes. This is a code-led adaptation, not drift.
-2. **The Welcome pond is the one gradient-as-illustration exception.** `Welcome.svelte` renders the logo in a radial-gradient pool (cyan tones, light and dark variants) with two ripple ellipses and a soft drop shadow. Everywhere else the world is flat paper and pond water; the pond is a deliberate first-screen flourish, the only place this device is allowed.
+1. **Circled numerals belong to the diff line.** Number additions and deletions with a ring and an Archivo numeral that stay with the line through wrapping and scrolling.
+2. **The Welcome pond is the one gradient-as-illustration exception.** The pond is a deliberate first-screen flourish. Everywhere else the world is flat paper and pond water.
 3. **Left-edge hairlines are 1px everywhere, and no colored edge exceeds 1px.** User notes carry a 1px vermilion left edge; field thoughts (reasoning) carry a 1px neutral rule. Chroma never thickens an edge beyond 1px anywhere in the world.
 
 **Key Characteristics:**
@@ -210,7 +210,7 @@ The palette is a field guide's: cream paper, deep pond water, and a handful of i
 **Body Font:** Archivo for chrome (with system-ui fallbacks); Bitter for prose
 **Label/Mono Font:** Spline Sans Mono (with ui-monospace, Cascadia Mono, Menlo, Consolas fallbacks)
 
-**Character:** A field guide's pairing — a warm slab-ish serif for the human record, a workaday grotesque for the instrument panel, and a quiet mono for the machine's own voice. All three ship as self-hosted variable TTFs in `ui/static/fonts/` (Bitter 100–900 + italic, Archivo 100–900 at 62–125% width, Spline Sans Mono 300–700); the UI loads no external hosts (CSP `'self'`).
+**Character:** A field guide's pairing — a warm slab-ish serif for the human record, a workaday grotesque for the instrument panel, and a quiet mono for the machine's own voice. All three are bundled variable TTFs (Bitter 100–900 + italic, Archivo 100–900 at 62–125% width, Spline Sans Mono 300–700).
 
 ### Hierarchy
 - **Display** (Bitter 600, 27px/1.15): the Welcome hero line.
@@ -287,7 +287,7 @@ Edges do the framing. The header base and composer head carry a 3px `double` rul
 - **Right rail (Chat Context):** the pond inspector column (`--context-w`, 296px) docked beside the chat transcript below the header/waterline — matching the TUI's right-hand sidebar — holding Context (gauge, pruning tick, speed & cache hit %), Plan (`PlanRiver` + numbered steps), Files (modified files with `+`/`−`, diff modal, reveal, and Undo last), Usage (cost, turns, tokens, cache hits, speed, sparkline + Details), Sub-agents (expandable runs + Inspect), LSP (active servers + Diagnostics), Skills (loaded + available), and Memory (notes + Manage). Pond-safe contrast tokens (`--cloth-ok`, `--cloth-fail`) carry additions, deletions, completed marks, issues, and pruning thresholds.
 
 ### Signature components
-- **The specimen plate** (ApprovalCard): the decision surface. Raised paper, 12px corners, dark 1px border, inset pale ring (5px inset), plate lift. Bitter headline ("quack asks to change a file"), serif lead, the diff as a mounted figure with a mono path header reading "SPECIMEN PLATE". Additions and deletions are numbered by **circled field marks drawn as CSS counters** — `counter-increment: mark` on each `.line.add`/`.line.del`, rendered as a 17px `::before` circle (1.5px `currentColor` ring, Archivo numeral) at the line's left — a deliberate adaptation from the sketch's SVG circles, robust to wrapping and theme; do not "fix" it back. An italic serif tally follows ("Field marks · N additions · M deletions"), then the actions: duck primary "Approve change ⏎", optional "Allow for this session", vermilion "Not this esc", and a clock-glyph waiting line. Enter approves from anywhere; Escape denies.
+- **The specimen plate**: the decision surface. Raised paper, 12px corners, dark 1px border, inset pale ring, plate lift. Bitter headline, serif lead, the diff as a mounted figure with a mono path header. Number additions and deletions with circled field marks at the start of each line. Keep the actions below the evidence and reserve duck yellow for the primary action.
 - **Field marks:** the circled numerals that number evidence — plan steps (done: green-filled circle; doing: duck ring; pending: dim ring), plate diff lines, and the shared 17px `.mark` device.
 - **Context gauge:** the rail's context instrument — a 12px pill track on pond, sky fill (300ms ease-out) with the used-token note and live speed + cache hit readout (`xx tokens/s · yy% cache hit`) beneath, and a 2px dashed vermilion tick at the pruning threshold ("Pruning starts here"). At ≥90% of threshold the fill and percentage turn duck. Expanding it reveals the segment breakdown and "Compact now".
 - **Usage:** cost, turns, tokens sent, cache hit share, speed as a two-column mono `dl`, under it a per-request sparkline — one bar per model call, cached share in muted cloth-ink, fresh tokens in duck.
@@ -300,20 +300,20 @@ Edges do the framing. The header base and composer head carry a 3px `double` rul
 ## Do's and Don'ts
 
 ### Do:
-- **Do** keep every color decision inside the token sheet (`app.css` custom properties) and give any new token a dark twin in the same file — both themes ship, always.
-- **Do** number diff evidence with circled field marks implemented as CSS counters on the line pseudo-element; the same vocabulary at plate, plan, and rail scale.
+- **Do** keep colors in `src/theme.rs` and define new tokens for both themes.
+- **Do** number diff evidence with circled field marks; use the same vocabulary at plate, plan, and rail scale.
 - **Do** keep the Welcome pond as the single gradient-as-illustration exception, with its own dark variant; gradient is illustration there and nowhere else.
 - **Do** draw the pond surface with the two-ripple repeating-gradient pattern (1px ripples, 4px pitch) whenever pond water appears.
-- **Do** tint diff washes with `color-mix` over transparent (≈10%) rather than solid pastels, so paper texture and themes survive.
+- **Do** use translucent diff washes (≈10%) rather than solid pastels, so paper texture and themes survive.
 - **Do** answer every focusable control with the 2px `--focus` outline at 1px offset.
-- **Do** honor `prefers-reduced-motion` and quack's `ui.reduced_motion` setting (`data-reduced-motion="true"`) — both collapse animation and transitions to 0.01ms and hold the welcome duck at rest.
+- **Do** honor `ui.reduced_motion` and hold the welcome duck at rest when motion is reduced.
 
 ### Don't:
-- **Don't** load fonts, images, or any asset from an external host; the webview is CSP `'self'` and the UI bundles everything (fonts under `ui/static/fonts/`, logo under `src/lib/assets/`).
+- **Don't** load fonts, images, or any asset from an external host; bundle them through `src/assets.rs`.
 - **Don't** use duck yellow as decoration or branding — it marks the live thing and the one primary action; rarity is the point.
 - **Don't** let any colored edge exceed 1px, and don't thicken entry hairlines (user notes' vermilion, field thoughts' neutral rule) to raise emphasis.
 - **Don't** add a third shadow, a glow, or a blur beyond the two named shadow tokens; depth is tonal steps and hairlines.
 - **Don't** put machine text (paths, commands, diffs, token counts) in anything but Spline Sans Mono, or prose in anything but Bitter.
-- **Don't** re-draw the duck: the brand mark is the bundled `icon.png` (`src/lib/assets/`), never an inline approximation.
+- **Don't** redraw the duck: use the bundled brand mark.
 - **Don't** let the left rail (`--sidebar-w`, 304px) or right context rail (`--context-w`, 296px) expand past their columns, let the outer viewport scroll, or let the workspace lose its 720×480 floor.
 - **Don't** rebuild the circled numerals as absolutely-positioned SVG overlays or per-line DOM nodes — the counter implementation is the recorded decision.

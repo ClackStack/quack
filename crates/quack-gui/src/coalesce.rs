@@ -1,12 +1,10 @@
 //! The 16 ms delta coalescer (docs/plan/15-desktop-client.md#the-bridge).
 //!
 //! Engine streams can produce hundreds of [`Event::AssistantDelta`],
-//! [`Event::ReasoningDelta`] and [`Event::ToolCallOutputDelta`] events per second. The
-//! webview sink (`Channel::send` on desktop) never blocks, so sending each one means
-//! IPC and DOM churn that outpaces rendering. The coalescer buffers deltas and merges
-//! chunks addressed at the same stream; the registry flushes them on a 16 ms tick and
-//! always flushes before a non-delta event, so ordering with the rest of the protocol
-//! is preserved. Deltas inside [`Event::Agent`] are buffered per sub-agent the same way.
+//! [`Event::ReasoningDelta`] and [`Event::ToolCallOutputDelta`] events per second,
+//! faster than the app can draw. The coalescer merges chunks from the same stream;
+//! the registry flushes them on a 16 ms tick and before each non-delta event to
+//! preserve protocol order. Deltas inside [`Event::Agent`] are buffered per sub-agent.
 
 use std::collections::HashMap;
 
