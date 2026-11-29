@@ -357,6 +357,7 @@ impl Engine {
             .lock()
             .is_ok_and(|p| p.work_mode == WorkMode::Plan)
             .then(|| plan_note(&setup));
+        let planning = plan.is_some();
         // A correction or lasting preference: remind the model to save it.
         let remember = setup
             .surface
@@ -378,7 +379,7 @@ impl Engine {
                 None => body,
             };
             match plan {
-                Some(p) => format!("{body}\n\n{p}"),
+                Some(p) => format!("{body}\n\n{p}\n\n{}", crate::plan_reply::GUIDANCE),
                 None => body,
             }
         };
@@ -450,6 +451,7 @@ impl Engine {
                 files,
                 images,
                 start,
+                planning,
             },
             compose,
         );
@@ -471,6 +473,7 @@ impl Engine {
             files,
             images,
             start,
+            planning,
         } = launch;
         let turn = ctx.turn;
         let is_mcp_prompt = mcp_prompt.is_some();
@@ -529,6 +532,7 @@ impl Engine {
                 typed,
                 images,
                 start,
+                planning,
             };
             let history = turn::run(ctx, history, prompt).await.history;
             let _ = done.send((turn, history)).await;

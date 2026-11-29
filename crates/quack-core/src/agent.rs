@@ -378,6 +378,7 @@ async fn start(parent: &TurnCtx, call_key: &str, req: TaskRequest) -> TaskReport
         typed: req.prompt,
         images: Vec::new(),
         start: None,
+        planning: false,
     };
     let outcome = turn::run(ctx, Vec::new(), prompt).await;
     let report = report(

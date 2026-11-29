@@ -14,7 +14,10 @@ use quack_protocol::{
     StatsReport, ToolProbeReport, TurnId, Usage, WorkMode,
 };
 
-use crate::domain::{FileDiff, compact_snippet, compact_tokens, format_duration_ms, parse_diff};
+use crate::domain::{
+    FileDiff, PlanStepState, compact_snippet, compact_tokens, format_duration_ms, parse_diff,
+    parse_plan_steps,
+};
 use crate::theme::NoticeTone;
 use crate::widgets::markdown::Markdown;
 
@@ -201,6 +204,19 @@ impl ShowReasoningMode {
     }
 }
 
+#[derive(Debug)]
+pub struct PlanReview {
+    /// Unfinished steps from the checklist updated during the submission turn, if any.
+    pub unfinished_steps: usize,
+}
+
+#[derive(Debug)]
+struct PlanTurn {
+    id: TurnId,
+    submitted: bool,
+    checklist_updated: bool,
+}
+
 /// Complete live state for one workspace tab.
 #[derive(Debug)]
 pub struct SessionState {
@@ -244,6 +260,7 @@ pub struct SessionState {
     pub reasoning_efforts: Vec<String>,
     pub work_mode: WorkMode,
     pub approvals: ApprovalPolicy,
+    pub pre_yolo_approvals: Option<ApprovalPolicy>,
     pub sandbox_off: bool,
     pub show_reasoning: ShowReasoningMode,
 
@@ -252,7 +269,8 @@ pub struct SessionState {
     pub questions: Option<PendingQuestions>,
     pub step_limit: Option<StepLimitPrompt>,
     pub trust: Option<ProjectTrustPrompt>,
-    pub plan_review_ready: bool,
+    pub plan_review: Option<PlanReview>,
+    plan_turn: Option<PlanTurn>,
 
     // Context, speed & stats
     pub context: Option<ContextState>,
@@ -314,6 +332,8 @@ pub struct EventOutcome {
     pub open_worktree: Option<(String, String)>,
     pub refresh_inspectors: bool,
     pub theme_from_config: Option<String>,
+    pub markdown_changed: bool,
+    pub focus_composer: bool,
 }
 
 impl SessionState {
@@ -352,13 +372,15 @@ impl SessionState {
             reasoning_efforts: Vec::new(),
             work_mode: WorkMode::Edit,
             approvals: ApprovalPolicy::Ask,
+            pre_yolo_approvals: None,
             sandbox_off: false,
             show_reasoning: ShowReasoningMode::Collapsed,
             approval: None,
             questions: None,
             step_limit: None,
             trust: None,
-            plan_review_ready: false,
+            plan_review: None,
+            plan_turn: None,
             context: None,
             context_report: None,
             cache_hit_percent: None,
@@ -508,7 +530,7 @@ impl SessionState {
         self.turn_pending = true;
         self.action_error = None;
         self.issue = None;
-        self.plan_review_ready = false;
+        self.plan_review = None;
     }
 
     pub fn push_system_note(&mut self, tone: NoticeTone, text: impl Into<String>) {
@@ -540,6 +562,13 @@ impl SessionState {
         }
     }
 
+    /// Replace the composer draft and move the caret to the end of the text.
+    pub fn set_draft_text(&mut self, text: &str) {
+        self.draft = text_editor::Content::with_text(text);
+        self.draft
+            .perform(text_editor::Action::Move(text_editor::Motion::DocumentEnd));
+    }
+
     /// Navigate shared prompt history (`up = true` goes to older prompts).
     pub fn step_history(&mut self, up: bool) {
         if self.input_history.is_empty() {
@@ -552,12 +581,14 @@ impl SessionState {
                     self.stashed_draft = Some(self.draft.text());
                     let idx = len - 1;
                     self.history_cursor = Some(idx);
-                    self.draft = text_editor::Content::with_text(&self.input_history[idx]);
+                    let entry = self.input_history[idx].clone();
+                    self.set_draft_text(&entry);
                 }
                 Some(idx) if idx > 0 => {
                     let next = idx - 1;
                     self.history_cursor = Some(next);
-                    self.draft = text_editor::Content::with_text(&self.input_history[next]);
+                    let entry = self.input_history[next].clone();
+                    self.set_draft_text(&entry);
                 }
                 _ => {}
             }
@@ -565,11 +596,12 @@ impl SessionState {
             if idx + 1 < len {
                 let next = idx + 1;
                 self.history_cursor = Some(next);
-                self.draft = text_editor::Content::with_text(&self.input_history[next]);
+                let entry = self.input_history[next].clone();
+                self.set_draft_text(&entry);
             } else {
                 self.history_cursor = None;
                 let restored = self.stashed_draft.take().unwrap_or_default();
-                self.draft = text_editor::Content::with_text(&restored);
+                self.set_draft_text(&restored);
             }
         }
     }
@@ -581,6 +613,17 @@ impl SessionState {
                 let is_first = self.info.is_none();
                 if is_first {
                     outcome.theme_from_config = Some(info.ui.theme.clone());
+                    self.work_mode = match info.work_mode.as_str() {
+                        "plan" => WorkMode::Plan,
+                        _ => WorkMode::Edit,
+                    };
+                    self.approvals = match info.permission_mode.as_str() {
+                        "allow" => ApprovalPolicy::Allow,
+                        "yolo" => ApprovalPolicy::Yolo,
+                        "auto-edit" => ApprovalPolicy::AutoEdit,
+                        "read-only" => ApprovalPolicy::ReadOnly,
+                        _ => ApprovalPolicy::Ask,
+                    };
                 }
                 self.show_reasoning = ShowReasoningMode::from_label(&info.ui.show_reasoning);
                 if self.input_history.is_empty() && !info.history.is_empty() {
@@ -589,17 +632,6 @@ impl SessionState {
                 if self.current_model.is_none() {
                     self.current_model = info.model.clone();
                 }
-                self.work_mode = match info.work_mode.as_str() {
-                    "plan" => WorkMode::Plan,
-                    _ => WorkMode::Edit,
-                };
-                self.approvals = match info.permission_mode.as_str() {
-                    "allow" => ApprovalPolicy::Allow,
-                    "yolo" => ApprovalPolicy::Yolo,
-                    "auto-edit" => ApprovalPolicy::AutoEdit,
-                    "read-only" => ApprovalPolicy::ReadOnly,
-                    _ => ApprovalPolicy::Ask,
-                };
                 self.info = Some(*info);
             }
             Payload::History { history } => {
@@ -616,6 +648,8 @@ impl SessionState {
                 self.approval = None;
                 self.questions = None;
                 self.step_limit = None;
+                self.plan_review = None;
+                self.plan_turn = None;
             }
             Payload::Event { event } => {
                 self.apply_event(*event, &mut outcome);
@@ -660,7 +694,10 @@ impl SessionState {
                 self.compat_importing = None;
             }
             Event::SessionConfigured { session } => {
-                let changed_session = self.session_id.as_deref() != Some(session.id.0.as_str());
+                let switched_session = self
+                    .session_id
+                    .as_deref()
+                    .is_some_and(|prev| prev != session.id.0.as_str());
                 self.session_id = Some(session.id.0);
                 self.current_model = session.model;
                 self.current_profile = Some(session.profile);
@@ -671,7 +708,7 @@ impl SessionState {
                 if self.current_model.is_some() {
                     self.setup_open = false;
                 }
-                if changed_session {
+                if switched_session {
                     self.clear_conversation_view();
                 }
             }
@@ -688,6 +725,8 @@ impl SessionState {
                 }
                 outcome.scroll_to_end = true;
                 outcome.refresh_inspectors = true;
+                outcome.markdown_changed = true;
+                outcome.focus_composer = true;
             }
             Event::SessionResumeFailed { reason } => {
                 self.switching = false;
@@ -699,13 +738,18 @@ impl SessionState {
             Event::SessionList { sessions } => {
                 self.sessions = sessions;
             }
-            Event::TurnStarted { .. } => {
+            Event::TurnStarted { turn } => {
                 self.streaming = true;
                 self.turn_pending = false;
                 self.turn_started_at = Some(Instant::now());
                 self.turn_tools_count = 0;
                 self.queued_reason = None;
-                self.plan_review_ready = false;
+                self.plan_review = None;
+                self.plan_turn = (self.work_mode == WorkMode::Plan).then_some(PlanTurn {
+                    id: turn,
+                    submitted: false,
+                    checklist_updated: false,
+                });
                 self.issue = None;
                 outcome.scroll_to_end = true;
             }
@@ -717,6 +761,7 @@ impl SessionState {
                 self.streaming = true;
                 self.turn_pending = false;
                 self.finish_active_reasoning();
+                let highlight_trigger = text.contains('\n') || text.contains("```");
                 if let Some(TranscriptItem::Assistant {
                     text: existing,
                     markdown,
@@ -737,6 +782,7 @@ impl SessionState {
                     });
                 }
                 outcome.scroll_to_end = true;
+                outcome.markdown_changed = highlight_trigger;
             }
             Event::AssistantRewrite { text } => {
                 self.finish_active_reasoning();
@@ -759,6 +805,7 @@ impl SessionState {
                         streaming: true,
                     });
                 }
+                outcome.markdown_changed = true;
             }
             Event::ReasoningDelta { text } => {
                 self.streaming = true;
@@ -784,6 +831,7 @@ impl SessionState {
             }
             Event::ToolCallBegin { call } => {
                 self.finish_active_streams();
+                outcome.markdown_changed = true;
                 self.turn_tools_count += 1;
                 let id = self.alloc_id();
                 self.items.push(TranscriptItem::Tool {
@@ -862,8 +910,16 @@ impl SessionState {
                 outcome.request_attention = true;
                 outcome.scroll_to_end = true;
             }
-            Event::TurnComplete { usage, .. } => {
+            Event::TurnComplete { turn, usage } => {
+                if self
+                    .plan_turn
+                    .as_ref()
+                    .is_some_and(|active| active.id != turn)
+                {
+                    return;
+                }
                 self.finish_active_streams();
+                outcome.markdown_changed = true;
                 self.streaming = false;
                 self.turn_pending = false;
                 self.queued_reason = None;
@@ -871,8 +927,19 @@ impl SessionState {
                 self.questions = None;
                 self.step_limit = None;
                 self.last_usage = Some(usage);
-                if self.work_mode == WorkMode::Plan {
-                    self.plan_review_ready = true;
+                if let Some(active) = self.plan_turn.take()
+                    && active.submitted
+                    && self.work_mode == WorkMode::Plan
+                {
+                    let unfinished_steps = if active.checklist_updated {
+                        parse_plan_steps(&self.plan)
+                            .iter()
+                            .filter(|step| step.state != PlanStepState::Done)
+                            .count()
+                    } else {
+                        0
+                    };
+                    self.plan_review = Some(PlanReview { unfinished_steps });
                 }
                 let elapsed = self
                     .turn_started_at
@@ -916,7 +983,14 @@ impl SessionState {
                 outcome.refresh_inspectors = true;
                 outcome.scroll_to_end = true;
             }
-            Event::TurnAborted { reason, .. } => {
+            Event::TurnAborted { turn, reason } => {
+                if self
+                    .plan_turn
+                    .as_ref()
+                    .is_some_and(|active| active.id != turn)
+                {
+                    return;
+                }
                 self.finish_active_streams();
                 self.streaming = false;
                 self.turn_pending = false;
@@ -926,6 +1000,8 @@ impl SessionState {
                 self.approval = None;
                 self.questions = None;
                 self.step_limit = None;
+                self.plan_review = None;
+                self.plan_turn = None;
                 self.issue = Some(JobIssue {
                     tone: NoticeTone::Warn,
                     message: if reason.is_empty() {
@@ -964,6 +1040,9 @@ impl SessionState {
                 });
             }
             Event::Compacting { reason } => {
+                if reason == "/compact" {
+                    self.plan_turn = None;
+                }
                 self.push_system_note(NoticeTone::Info, format!("Compacting context ({reason})…"));
             }
             Event::Compacted {
@@ -1076,22 +1155,26 @@ impl SessionState {
                 self.work_mode = work_mode;
                 self.approvals = approvals;
                 if work_mode != WorkMode::Plan {
-                    self.plan_review_ready = false;
+                    self.plan_review = None;
+                    self.plan_turn = None;
                 }
             }
             Event::PermissionMode { mode } => {
                 if mode == quack_protocol::PermissionMode::Plan {
                     self.work_mode = WorkMode::Plan;
-                } else if mode == quack_protocol::PermissionMode::Edit {
-                    self.work_mode = WorkMode::Edit;
                 } else {
-                    self.approvals = match mode {
-                        quack_protocol::PermissionMode::Allow => ApprovalPolicy::Allow,
-                        quack_protocol::PermissionMode::Yolo => ApprovalPolicy::Yolo,
-                        quack_protocol::PermissionMode::AutoEdit => ApprovalPolicy::AutoEdit,
-                        quack_protocol::PermissionMode::ReadOnly => ApprovalPolicy::ReadOnly,
-                        _ => ApprovalPolicy::Ask,
-                    };
+                    self.work_mode = WorkMode::Edit;
+                    self.plan_review = None;
+                    self.plan_turn = None;
+                    if mode != quack_protocol::PermissionMode::Edit {
+                        self.approvals = match mode {
+                            quack_protocol::PermissionMode::Allow => ApprovalPolicy::Allow,
+                            quack_protocol::PermissionMode::Yolo => ApprovalPolicy::Yolo,
+                            quack_protocol::PermissionMode::AutoEdit => ApprovalPolicy::AutoEdit,
+                            quack_protocol::PermissionMode::ReadOnly => ApprovalPolicy::ReadOnly,
+                            _ => ApprovalPolicy::Ask,
+                        };
+                    }
                 }
             }
             Event::Sandbox { off } => {
@@ -1099,6 +1182,14 @@ impl SessionState {
             }
             Event::Plan { checklist } => {
                 self.plan = checklist;
+                if let Some(turn) = &mut self.plan_turn {
+                    turn.checklist_updated = true;
+                }
+            }
+            Event::PlanSubmitted { turn } => {
+                if let Some(active) = self.plan_turn.as_mut().filter(|active| active.id == turn) {
+                    active.submitted = true;
+                }
             }
             Event::AgentStarted {
                 id,
@@ -1229,14 +1320,17 @@ impl SessionState {
                 self.rewind_points = points;
             }
             Event::Rewound { back, text } => {
+                self.plan_review = None;
+                self.plan_turn = None;
                 self.push_system_note(
                     NoticeTone::Info,
                     format!("Rewound {back} message(s) — restored prompt to composer."),
                 );
                 if !text.trim().is_empty() {
-                    self.draft = text_editor::Content::with_text(&text);
+                    self.set_draft_text(&text);
                 }
                 outcome.refresh_inspectors = true;
+                outcome.focus_composer = true;
             }
             Event::FilesRestored {
                 restored,
@@ -1365,7 +1459,8 @@ impl SessionState {
         self.edited_files.clear();
         self.agents.clear();
         self.plan.clear();
-        self.plan_review_ready = false;
+        self.plan_review = None;
+        self.plan_turn = None;
         self.approval = None;
         self.questions = None;
         self.step_limit = None;
@@ -1545,6 +1640,7 @@ impl SessionState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::domain::{JobCategory, describe_job};
     use quack_protocol::{SessionId, SessionInfo, ToolCallInfo, ToolResultSummary};
 
     #[test]
@@ -1603,5 +1699,168 @@ mod tests {
         assert_eq!(session.edited_files.len(), 1);
         assert_eq!(session.edited_files[0].path, "foo.rs");
         assert_eq!(session.edited_files[0].adds, 1);
+    }
+
+    fn emit(session: &mut SessionState, event: Event) {
+        session.apply_payload(Payload::Event {
+            event: Box::new(event),
+        });
+    }
+
+    fn complete_turn(session: &mut SessionState, turn: TurnId) {
+        emit(
+            session,
+            Event::TurnComplete {
+                turn,
+                usage: Usage::default(),
+            },
+        );
+    }
+
+    fn test_session_info(id: &str) -> Box<SessionInfo> {
+        Box::new(SessionInfo {
+            id: SessionId::from(id),
+            cwd: "/tmp/demo".into(),
+            model: Some("mock/tiny".into()),
+            profile: "generic".into(),
+            reasoning_effort: None,
+            reasoning_efforts: Vec::new(),
+        })
+    }
+
+    fn plan_session() -> SessionState {
+        let mut session = SessionState::new(1, "/tmp/demo".into());
+        session.starting = false;
+        session.work_mode = WorkMode::Plan;
+        session.current_model = Some("mock/tiny".into());
+        session
+    }
+
+    #[test]
+    fn initial_session_configuration_keeps_completed_checklist_progress() {
+        let mut session = plan_session();
+        emit(
+            &mut session,
+            Event::Plan {
+                checklist: "[x] Step one\n[x] Step two".into(),
+            },
+        );
+        emit(
+            &mut session,
+            Event::SessionConfigured {
+                session: test_session_info("sess-1"),
+            },
+        );
+        let summary = describe_job(&session);
+        assert_eq!(summary.category, JobCategory::Ready);
+        assert_eq!(summary.status_label, "Plan complete");
+        assert_eq!((summary.plan_done, summary.plan_total), (2, 2));
+    }
+
+    #[test]
+    fn unfinished_checklist_is_progress_until_a_plan_is_submitted() {
+        let mut session = plan_session();
+        let turn = TurnId(1);
+        emit(&mut session, Event::TurnStarted { turn });
+        emit(
+            &mut session,
+            Event::Plan {
+                checklist: "[x] Step one\n[ ] Step two".into(),
+            },
+        );
+        complete_turn(&mut session, turn);
+        assert!(session.plan_review.is_none());
+        let progress = describe_job(&session);
+        assert_eq!(progress.category, JobCategory::Ready);
+        assert_eq!(progress.status_label, "Ready");
+        assert_eq!((progress.plan_done, progress.plan_total), (1, 2));
+
+        let turn = TurnId(2);
+        emit(&mut session, Event::TurnStarted { turn });
+        emit(
+            &mut session,
+            Event::Plan {
+                checklist: "[x] Step one\n[ ] Updated step".into(),
+            },
+        );
+        emit(&mut session, Event::PlanSubmitted { turn });
+        assert!(session.plan_review.is_none());
+        complete_turn(&mut session, turn);
+        let review = describe_job(&session);
+        assert_eq!(review.category, JobCategory::Input);
+        assert_eq!(review.status_label, "Plan ready");
+        assert_eq!(review.detail, "1 step waiting for review.");
+
+        emit(
+            &mut session,
+            Event::PermissionMode {
+                mode: quack_protocol::PermissionMode::Ask,
+            },
+        );
+        assert_eq!(session.work_mode, WorkMode::Edit);
+        assert!(session.plan_review.is_none());
+    }
+
+    #[test]
+    fn prose_plan_review_requires_matching_turn_and_ignores_stale_checklist() {
+        let mut session = plan_session();
+        emit(
+            &mut session,
+            Event::Plan {
+                checklist: "[ ] Old step".into(),
+            },
+        );
+        let turn = TurnId(2);
+        emit(&mut session, Event::TurnStarted { turn });
+        emit(&mut session, Event::PlanSubmitted { turn: TurnId(1) });
+        complete_turn(&mut session, turn);
+        assert!(session.plan_review.is_none());
+
+        let turn = TurnId(3);
+        emit(&mut session, Event::TurnStarted { turn });
+        emit(&mut session, Event::PlanSubmitted { turn });
+        complete_turn(&mut session, TurnId(2));
+        assert!(session.plan_review.is_none());
+        complete_turn(&mut session, turn);
+        let review = describe_job(&session);
+        assert_eq!(review.category, JobCategory::Input);
+        assert_eq!(review.status_label, "Plan ready");
+        assert_eq!(
+            review.detail,
+            "Read the submitted plan in the conversation."
+        );
+        assert_eq!((review.plan_done, review.plan_total), (0, 1));
+    }
+
+    #[test]
+    fn plan_submission_is_discarded_on_mode_change_and_resume() {
+        let mut session = plan_session();
+        let turn = TurnId(1);
+        emit(&mut session, Event::TurnStarted { turn });
+        emit(&mut session, Event::PlanSubmitted { turn });
+        for work_mode in [WorkMode::Edit, WorkMode::Plan] {
+            emit(
+                &mut session,
+                Event::ModeChanged {
+                    work_mode,
+                    approvals: ApprovalPolicy::Ask,
+                },
+            );
+        }
+        complete_turn(&mut session, turn);
+        assert!(session.plan_review.is_none());
+
+        let turn = TurnId(2);
+        emit(&mut session, Event::TurnStarted { turn });
+        emit(&mut session, Event::PlanSubmitted { turn });
+        emit(
+            &mut session,
+            Event::SessionResumed {
+                session: test_session_info("resumed"),
+                items: Vec::new().into(),
+            },
+        );
+        complete_turn(&mut session, turn);
+        assert!(session.plan_review.is_none());
     }
 }

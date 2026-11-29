@@ -30,11 +30,16 @@ futures.workspace = true
 iced = { version = "0.14", features = [
     "tokio",
     "svg",
-    "image",
+    "image-without-codecs",
     "canvas",
     "markdown",
-    "highlighter",
     "advanced",
+] }
+image = { version = "0.25", default-features = false, features = [
+    "png",
+    "jpeg",
+    "gif",
+    "webp",
 ] }
 open = "5"
 regex.workspace = true

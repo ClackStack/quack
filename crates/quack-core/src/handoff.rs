@@ -19,6 +19,7 @@ pub(crate) fn brief(
     same_model: bool,
 ) -> String {
     let suffix = format!("\n\n{plan_note}");
+    let submission_guidance = format!("\n\n{}", crate::plan_reply::GUIDANCE);
     let mut requests = Vec::new();
     let mut answers = Vec::new();
     let mut summary = "";
@@ -26,6 +27,9 @@ pub(crate) fn brief(
     for m in segment {
         match m {
             Message::User { content, .. } => {
+                let content = content
+                    .strip_suffix(&submission_guidance)
+                    .unwrap_or(content);
                 let text = content.strip_suffix(&suffix).unwrap_or(content).trim();
                 if !text.is_empty() {
                     requests.push(text);
@@ -37,7 +41,8 @@ pub(crate) fn brief(
                 ..
             } => {
                 if !content.trim().is_empty() {
-                    summary = content.trim();
+                    summary =
+                        crate::plan_reply::submitted(content).unwrap_or_else(|| content.trim());
                 }
                 asks.extend(
                     tool_calls

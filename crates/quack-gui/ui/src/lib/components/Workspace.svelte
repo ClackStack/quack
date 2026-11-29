@@ -1,6 +1,6 @@
 <script lang="ts">
 	import { tick } from 'svelte';
-	import { parsePlanSteps, summarizeJobs, type JobActionTarget } from '#lib/jobs';
+	import { summarizeJobs, type JobActionTarget } from '#lib/jobs';
 	import { isHttpUrl, type Session } from '#lib/session.svelte';
 	import type { SidebarProject } from '#lib/workspaces.svelte';
 	import { theme } from '#lib/theme.svelte';
@@ -129,16 +129,7 @@
 	const attentionCount = $derived(summarizeJobs(sessions).attention);
 
 	const pendingPlanText = $derived(
-		parsePlanSteps(session.plan)
-			.filter((step) => step.state !== 'x')
-			.map((step) => `[${step.state}] ${step.text}`)
-			.join('\n')
-	);
-	const planReady = $derived(
-		session.planReviewReady &&
-			session.workMode === 'plan' &&
-			!session.streaming &&
-			!session.turnPending
+		session.planReviewSteps?.map((step) => `[${step.state}] ${step.text}`).join('\n') ?? ''
 	);
 	// While a decision is on the table, the rest of the room steps back: the log,
 	// the rail and the composer dim so the specimen plate holds the only full-strength ink.
@@ -456,7 +447,7 @@
 				{#key session.tab}<SetupPanel {session} />{/key}
 			{:else}
 				<Transcript {session} onOpenTasks={() => (activeModal = 'tasks')} />
-				{#if planReady}
+				{#if session.planReviewReady}
 					<div class="plan-bar">
 						<span class="pill pill-live">Plan ready</span>
 						<p>{pendingPlanText || 'Review the plan above before implementing.'}</p>

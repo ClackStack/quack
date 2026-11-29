@@ -12,7 +12,7 @@ use iced::border::Radius;
 use iced::widget::{
     button, center_x, column, container, row, scrollable, space, text, text_input, toggler,
 };
-use iced::{Alignment, Background, Border, Element, Fill, Length, Theme};
+use iced::{Alignment, Background, Border, Element, Fill, Length, Padding, Theme};
 use quack_protocol::{ApprovalRequest, ProviderHttpVersion, WriteScope};
 
 use crate::assets::fonts;
@@ -24,6 +24,8 @@ use crate::session::{
 };
 use crate::theme::{self, NoticeTone, Tokens};
 use crate::widgets::{badge, field_mark, hairline, kbd_chip, kicker};
+
+pub const APPROVAL_FEEDBACK_ID: &str = "quack-approval-feedback";
 
 // ---------------------------------------------------------------------------
 // Specimen Plate (ApprovalRequest)
@@ -46,7 +48,7 @@ pub fn approval_plate<'a>(
     let mut body = column![
         text(title)
             .font(fonts::PROSE_SEMIBOLD)
-            .size(21)
+            .size(23)
             .color(t.ink),
     ]
     .spacing(12)
@@ -71,15 +73,15 @@ pub fn approval_plate<'a>(
             };
             let mut risk_col = column![
                 row![
-                    text(pill_label).font(fonts::UI_BOLD).size(11),
-                    text(risk.summary).font(fonts::UI_SEMIBOLD).size(12.5),
+                    text(pill_label).font(fonts::UI_BOLD).size(12.5),
+                    text(risk.summary).font(fonts::UI_SEMIBOLD).size(14),
                 ]
                 .spacing(8)
                 .align_y(Alignment::Center),
             ]
             .spacing(4);
             for reason in risk.reasons {
-                risk_col = risk_col.push(text(format!("• {reason}")).font(fonts::UI).size(12));
+                risk_col = risk_col.push(text(format!("• {reason}")).font(fonts::UI).size(13.5));
             }
             body = body.push(
                 container(risk_col)
@@ -88,21 +90,25 @@ pub fn approval_plate<'a>(
                     .style(theme::notice_box(tone)),
             );
             body = body.push(
-                container(text(command).font(fonts::MONO).size(13).color(t.term_text))
-                    .padding([10, 12])
-                    .width(Fill)
-                    .style(theme::terminal_box),
+                container(
+                    text(command)
+                        .font(fonts::MONO)
+                        .size(14.5)
+                        .color(t.term_text)
+                        .width(Fill)
+                        .wrapping(text::Wrapping::WordOrGlyph),
+                )
+                .padding([10, 12])
+                .width(Fill)
+                .style(theme::terminal_box),
             );
             body = body.push(
                 row![
-                    text("Runs in ")
-                        .font(fonts::PROSE)
-                        .size(13.5)
-                        .color(t.ink_2),
-                    text(cwd).font(fonts::MONO).size(12.5).color(t.sky_ink),
+                    text("Runs in ").font(fonts::PROSE).size(15).color(t.ink_2),
+                    text(cwd).font(fonts::MONO).size(14).color(t.sky_ink),
                     text(". Approve if this step matches what you asked for.")
                         .font(fonts::PROSE)
-                        .size(13.5)
+                        .size(15)
                         .color(t.ink_2),
                 ]
                 .wrap(),
@@ -115,7 +121,7 @@ pub fn approval_plate<'a>(
                     "Review the change below; the circled numbers mark each addition and deletion.",
                 )
                 .font(fonts::PROSE)
-                .size(14)
+                .size(15.5)
                 .color(t.ink_2),
             );
 
@@ -145,7 +151,7 @@ pub fn approval_plate<'a>(
                         container(
                             row![
                                 field_mark(mark_seq.to_string(), t.ok, None, t.ok, 17.0),
-                                text(line).font(fonts::MONO).size(12.5).color(t.ok),
+                                text(line).font(fonts::MONO).size(14).color(t.ok),
                             ]
                             .spacing(8)
                             .align_y(Alignment::Center),
@@ -164,7 +170,7 @@ pub fn approval_plate<'a>(
                         container(
                             row![
                                 field_mark(mark_seq.to_string(), t.fail, None, t.fail, 17.0),
-                                text(line).font(fonts::MONO).size(12.5).color(t.fail),
+                                text(line).font(fonts::MONO).size(14).color(t.fail),
                             ]
                             .spacing(8)
                             .align_y(Alignment::Center),
@@ -178,7 +184,7 @@ pub fn approval_plate<'a>(
                     );
                 } else if is_hunk || is_meta {
                     lines_col = lines_col.push(
-                        container(text(line).font(fonts::MONO).size(11.5).color(t.ink_3))
+                        container(text(line).font(fonts::MONO).size(13).color(t.ink_3))
                             .padding([2, 8]),
                     );
                 } else {
@@ -186,7 +192,7 @@ pub fn approval_plate<'a>(
                         container(
                             row![
                                 space::horizontal().width(17),
-                                text(line).font(fonts::MONO).size(12.5).color(t.ink_2),
+                                text(line).font(fonts::MONO).size(14).color(t.ink_2),
                             ]
                             .spacing(8),
                         )
@@ -199,12 +205,12 @@ pub fn approval_plate<'a>(
                 row![
                     text(path)
                         .font(fonts::MONO_BOLD)
-                        .size(12)
+                        .size(13.5)
                         .color(t.ink)
                         .width(Fill),
                     text("SPECIMEN PLATE")
                         .font(fonts::UI_SEMIBOLD)
-                        .size(10.5)
+                        .size(12)
                         .color(t.ink_3),
                 ]
                 .align_y(Alignment::Center),
@@ -234,7 +240,7 @@ pub fn approval_plate<'a>(
                     if dels == 1 { "" } else { "s" }
                 ))
                 .font(fonts::PROSE_ITALIC)
-                .size(13)
+                .size(14.5)
                 .color(t.ink_2),
             );
         }
@@ -251,7 +257,7 @@ pub fn approval_plate<'a>(
                     if findings.len() == 1 { "" } else { "s" }
                 ))
                 .font(fonts::PROSE)
-                .size(14.5)
+                .size(16)
                 .color(t.ink),
             );
 
@@ -283,16 +289,16 @@ pub fn approval_plate<'a>(
                             row![
                                 text(kind_label)
                                     .font(fonts::UI_SEMIBOLD)
-                                    .size(12.5)
+                                    .size(14)
                                     .color(t.fail),
                                 space::horizontal(),
-                                text(loc).font(fonts::MONO).size(11).color(t.ink_3),
+                                text(loc).font(fonts::MONO).size(12.5).color(t.ink_3),
                             ],
-                            text(impact).font(fonts::UI).size(12).color(t.ink_2),
+                            text(impact).font(fonts::UI).size(13.5).color(t.ink_2),
                             row![
-                                text(&f.preview).font(fonts::MONO).size(12).color(t.ink),
+                                text(&f.preview).font(fonts::MONO).size(13.5).color(t.ink),
                                 space::horizontal(),
-                                text(fp).font(fonts::MONO).size(11).color(t.ink_3),
+                                text(fp).font(fonts::MONO).size(12.5).color(t.ink_3),
                             ],
                         ]
                         .spacing(4),
@@ -306,7 +312,7 @@ pub fn approval_plate<'a>(
             body = body.push(
                 text("Redacting replaces detected matches with placeholders before sending. Sending unredacted text may include it in later requests.")
                     .font(fonts::PROSE)
-                    .size(13)
+                    .size(14.5)
                     .color(t.ink_2),
             );
         }
@@ -316,8 +322,10 @@ pub fn approval_plate<'a>(
                 container(
                     text(arguments)
                         .font(fonts::MONO)
-                        .size(12.5)
-                        .color(t.term_text),
+                        .size(14)
+                        .color(t.term_text)
+                        .width(Fill)
+                        .wrapping(text::Wrapping::WordOrGlyph),
                 )
                 .padding([10, 12])
                 .width(Fill)
@@ -333,7 +341,7 @@ pub fn approval_plate<'a>(
         actions = actions.push(
             button(
                 row![
-                    text("Redact & send").font(fonts::UI_SEMIBOLD).size(13),
+                    text("Redact & send").font(fonts::UI_SEMIBOLD).size(14.5),
                     kbd_chip("⏎", true, t),
                 ]
                 .spacing(6)
@@ -344,7 +352,7 @@ pub fn approval_plate<'a>(
             .on_press(Message::ApproveRedactAndSend),
         );
         actions = actions.push(
-            button(text("Send unredacted").font(fonts::UI_MEDIUM).size(13))
+            button(text("Send unredacted").font(fonts::UI_MEDIUM).size(14.5))
                 .padding([7, 12])
                 .style(theme::btn_default)
                 .on_press(Message::ApproveOnce),
@@ -358,7 +366,7 @@ pub fn approval_plate<'a>(
         actions = actions.push(
             button(
                 row![
-                    text(primary_label).font(fonts::UI_SEMIBOLD).size(13),
+                    text(primary_label).font(fonts::UI_SEMIBOLD).size(14.5),
                     kbd_chip("⏎", true, t),
                 ]
                 .spacing(6)
@@ -375,14 +383,14 @@ pub fn approval_plate<'a>(
             button(
                 text("Allow for this session")
                     .font(fonts::UI_MEDIUM)
-                    .size(12.5),
+                    .size(14),
             )
             .padding([7, 12])
             .style(theme::btn_default)
             .on_press(Message::ApproveSession),
         );
         actions = actions.push(
-            button(text("Always allow…").font(fonts::UI_MEDIUM).size(12.5))
+            button(text("Always allow…").font(fonts::UI_MEDIUM).size(14))
                 .padding([7, 12])
                 .style(theme::btn_default)
                 .on_press(Message::ToggleApprovalSave),
@@ -392,7 +400,7 @@ pub fn approval_plate<'a>(
     actions = actions.push(
         button(
             row![
-                text("Not this").font(fonts::UI_SEMIBOLD).size(12.5),
+                text("Not this").font(fonts::UI_SEMIBOLD).size(14),
                 kbd_chip("esc", false, t),
             ]
             .spacing(6)
@@ -404,13 +412,13 @@ pub fn approval_plate<'a>(
     );
 
     actions = actions.push(
-        button(text("Tell quack why…").font(fonts::UI_MEDIUM).size(12))
+        button(text("Tell quack why…").font(fonts::UI_MEDIUM).size(13.5))
             .padding([7, 10])
             .style(theme::btn_ghost)
             .on_press(Message::ToggleApprovalFeedback),
     );
 
-    body = body.push(actions.wrap());
+    let mut actions_block = column![actions.wrap()].spacing(12).width(Fill);
 
     if forms.approval_save_open && !approval.always.is_empty() {
         let scope = forms.approval_scope();
@@ -419,19 +427,19 @@ pub fn approval_plate<'a>(
             column![
                 text(format!("Save allow rule: {rules_preview}"))
                     .font(fonts::MONO)
-                    .size(11.5)
+                    .size(13)
                     .color(t.ink_2),
                 row![
-                    button(text("Project (.quack)").font(fonts::UI_MEDIUM).size(12))
+                    button(text("Project (.quack)").font(fonts::UI_MEDIUM).size(13.5))
                         .padding([4, 10])
                         .style(theme::btn_pill(scope == WriteScope::Project))
                         .on_press(Message::SetApprovalSaveScope(WriteScope::Project)),
-                    button(text("User (global)").font(fonts::UI_MEDIUM).size(12))
+                    button(text("User (global)").font(fonts::UI_MEDIUM).size(13.5))
                         .padding([4, 10])
                         .style(theme::btn_pill(scope == WriteScope::User))
                         .on_press(Message::SetApprovalSaveScope(WriteScope::User)),
                     space::horizontal(),
-                    button(text("Save & allow").font(fonts::UI_SEMIBOLD).size(12))
+                    button(text("Save & allow").font(fonts::UI_SEMIBOLD).size(13.5))
                         .padding([5, 12])
                         .style(theme::btn_primary)
                         .on_press(Message::ApproveAlways(scope)),
@@ -444,8 +452,10 @@ pub fn approval_plate<'a>(
         .padding([10, 12])
         .width(Fill)
         .style(theme::soft_card);
-        body = body.push(save_box);
+        actions_block = actions_block.push(save_box);
     }
+
+    body = body.push(actions_block);
 
     if forms.approval_feedback_open {
         let fb = row![
@@ -453,13 +463,14 @@ pub fn approval_plate<'a>(
                 "Explain what quack should do instead…",
                 &forms.approval_feedback
             )
+            .id(APPROVAL_FEEDBACK_ID)
             .font(fonts::PROSE)
-            .size(13.5)
+            .size(15)
             .padding([7, 10])
             .style(theme::field_input)
             .on_input(Message::ApprovalFeedbackChanged)
             .on_submit(Message::SubmitApprovalFeedback),
-            button(text("Send & deny").font(fonts::UI_SEMIBOLD).size(12.5))
+            button(text("Send & deny").font(fonts::UI_SEMIBOLD).size(14))
                 .padding([7, 12])
                 .style(theme::btn_danger)
                 .on_press(Message::SubmitApprovalFeedback),
@@ -474,7 +485,7 @@ pub fn approval_plate<'a>(
             icons::clock(12.0, Some(t.ink_3)),
             text("Waiting for your decision — Enter approves, Esc denies.")
                 .font(fonts::PROSE_ITALIC)
-                .size(12.5)
+                .size(14)
                 .color(t.ink_3),
         ]
         .spacing(6)
@@ -493,9 +504,7 @@ pub fn approval_plate<'a>(
         .width(Fill)
         .style(theme::specimen_plate_outer);
 
-    center_x(container(outer).padding([12, 20]).width(Fill))
-        .width(Fill)
-        .into()
+    outer.into()
 }
 
 // ---------------------------------------------------------------------------
@@ -512,7 +521,7 @@ pub fn questions_card<'a>(
     let mut col = column![
         text("quack has a question")
             .font(fonts::PROSE_SEMIBOLD)
-            .size(19)
+            .size(21)
             .color(t.sky_ink),
     ]
     .spacing(12)
@@ -526,7 +535,7 @@ pub fn questions_card<'a>(
         q_col = q_col.push(
             text(&q.question)
                 .font(fonts::PROSE_SEMIBOLD)
-                .size(14.5)
+                .size(16)
                 .color(t.ink),
         );
 
@@ -534,7 +543,35 @@ pub fn questions_card<'a>(
         for (oi, opt) in q.options.iter().enumerate() {
             let selected = picked == Some(oi);
             let recommended = q.recommended == Some(oi);
-            let mut label_row = row![
+            let mut opt_col = column![
+                row![
+                    text(&opt.label)
+                        .font(fonts::UI_SEMIBOLD)
+                        .size(14.5)
+                        .color(t.ink)
+                        .wrapping(text::Wrapping::WordOrGlyph),
+                    if recommended {
+                        badge("recommended", t.duck_soft, t.duck_line, t.duck_ink, false)
+                    } else {
+                        space::horizontal().width(0).into()
+                    },
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
+            ]
+            .spacing(2)
+            .width(Fill);
+            if let Some(desc) = &opt.description {
+                opt_col = opt_col.push(
+                    text(desc)
+                        .font(fonts::UI)
+                        .size(13.5)
+                        .color(t.ink_2)
+                        .width(Fill)
+                        .wrapping(text::Wrapping::WordOrGlyph),
+                );
+            }
+            let label_row = row![
                 field_mark(
                     (oi + 1).to_string(),
                     if selected { t.duck_line } else { t.sky },
@@ -542,31 +579,11 @@ pub fn questions_card<'a>(
                     if selected { t.duck_deep_ink } else { t.sky_ink },
                     18.0
                 ),
-                column![
-                    row![
-                        text(&opt.label)
-                            .font(fonts::UI_SEMIBOLD)
-                            .size(13)
-                            .color(t.ink),
-                        if recommended {
-                            badge("recommended", t.duck_soft, t.duck_line, t.duck_ink, false)
-                        } else {
-                            space::horizontal().width(0).into()
-                        },
-                    ]
-                    .spacing(6)
-                    .align_y(Alignment::Center),
-                    if let Some(desc) = &opt.description {
-                        text(desc).font(fonts::UI).size(12).color(t.ink_2)
-                    } else {
-                        text("")
-                    },
-                ]
-                .spacing(2),
+                opt_col,
             ]
             .spacing(10)
+            .width(Fill)
             .align_y(Alignment::Center);
-            label_row = label_row.width(Fill);
 
             q_col = q_col.push(
                 button(label_row)
@@ -606,7 +623,7 @@ pub fn questions_card<'a>(
                 current_txt,
             )
             .font(fonts::PROSE)
-            .size(13.5)
+            .size(15)
             .padding([7, 10])
             .style(theme::field_input)
             .on_input(move |v| Message::QuestionTextChanged(qi, v)),
@@ -617,11 +634,11 @@ pub fn questions_card<'a>(
 
     col = col.push(
         row![
-            button(text("Submit answers").font(fonts::UI_SEMIBOLD).size(13))
+            button(text("Submit answers").font(fonts::UI_SEMIBOLD).size(14.5))
                 .padding([7, 14])
                 .style(theme::btn_primary)
                 .on_press(Message::SubmitQuestions(false)),
-            button(text("Skip & stop asking").font(fonts::UI_MEDIUM).size(12.5))
+            button(text("Skip & stop asking").font(fonts::UI_MEDIUM).size(14))
                 .padding([7, 12])
                 .style(theme::btn_default)
                 .on_press(Message::SubmitQuestions(true)),
@@ -635,9 +652,7 @@ pub fn questions_card<'a>(
         .width(Fill)
         .style(theme::questions_card);
 
-    center_x(container(card).padding([12, 20]).width(Fill))
-        .width(Fill)
-        .into()
+    card.into()
 }
 
 // ---------------------------------------------------------------------------
@@ -650,18 +665,18 @@ pub fn step_limit_plate<'a>(prompt: &'a StepLimitPrompt, theme: &Theme) -> Eleme
         column![
             text(format!("Paused at {} model steps", prompt.limit))
                 .font(fonts::PROSE_SEMIBOLD)
-                .size(19)
+                .size(21)
                 .color(t.ink),
             text("This turn hit agent.max_steps. Continue to grant another batch of steps, or stop here to review.")
                 .font(fonts::PROSE)
-                .size(14)
+                .size(15.5)
                 .color(t.ink_2),
             row![
-                button(text("Continue turn").font(fonts::UI_SEMIBOLD).size(13))
+                button(text("Continue turn").font(fonts::UI_SEMIBOLD).size(14.5))
                     .padding([7, 14])
                     .style(theme::btn_primary)
                     .on_press(Message::ContinueStepLimit(true)),
-                button(text("Stop here").font(fonts::UI_SEMIBOLD).size(13))
+                button(text("Stop here").font(fonts::UI_SEMIBOLD).size(14.5))
                     .padding([7, 12])
                     .style(theme::btn_danger)
                     .on_press(Message::ContinueStepLimit(false)),
@@ -680,9 +695,7 @@ pub fn step_limit_plate<'a>(prompt: &'a StepLimitPrompt, theme: &Theme) -> Eleme
         .width(Fill)
         .style(theme::specimen_plate_outer);
 
-    center_x(container(outer).padding([12, 20]).width(Fill))
-        .width(Fill)
-        .into()
+    outer.into()
 }
 
 // ---------------------------------------------------------------------------
@@ -703,30 +716,30 @@ pub fn trust_gate<'a>(trust: &'a ProjectTrustPrompt, theme: &Theme) -> Element<'
                 kicker("WORKSPACE TRUST", t.duck_ink),
                 text(heading)
                     .font(fonts::PROSE_SEMIBOLD)
-                    .size(21)
+                    .size(23)
                     .color(t.ink),
                 text(&trust.path)
                     .font(fonts::MONO)
-                    .size(12.5)
+                    .size(14)
                     .color(t.sky_ink),
-                container(text(&trust.summary).font(fonts::PROSE).size(14).color(t.ink))
+                container(text(&trust.summary).font(fonts::PROSE).size(15.5).color(t.ink))
                     .padding([10, 12])
                     .width(Fill)
                     .style(theme::soft_card),
                 text("Project configs can define MCP servers, hooks, and tool rules. Untrusted configs execute nothing until you decide.")
                     .font(fonts::UI)
-                    .size(12.5)
+                    .size(14)
                     .color(t.ink_2),
                 row![
-                    button(text("Trust project").font(fonts::UI_SEMIBOLD).size(13))
+                    button(text("Trust project").font(fonts::UI_SEMIBOLD).size(14.5))
                         .padding([7, 14])
                         .style(theme::btn_primary)
                         .on_press(Message::TrustProject("trusted".to_owned())),
-                    button(text("Settings only").font(fonts::UI_MEDIUM).size(13))
+                    button(text("Settings only").font(fonts::UI_MEDIUM).size(14.5))
                         .padding([7, 12])
                         .style(theme::btn_default)
                         .on_press(Message::TrustProject("settings-only".to_owned())),
-                    button(text("Ignore .quack/").font(fonts::UI_MEDIUM).size(13))
+                    button(text("Ignore .quack/").font(fonts::UI_MEDIUM).size(14.5))
                         .padding([7, 12])
                         .style(theme::btn_danger)
                         .on_press(Message::TrustProject("ignored".to_owned())),
@@ -765,35 +778,44 @@ pub fn setup_panel<'a>(
 ) -> Element<'a, Message> {
     let t = Tokens::from_theme(theme);
 
-    let mut content = column![
-        row![
-            column![
-                kicker("PROVIDERS & MODELS", t.sky_ink),
-                text("Connect a local server or hosted provider")
-                    .font(fonts::PROSE_SEMIBOLD)
-                    .size(22)
-                    .color(t.ink),
+    let section_gap = Padding {
+        bottom: 14.0,
+        ..Padding::ZERO
+    };
+
+    let intro_slot = container(
+        column![
+            row![
+                column![
+                    kicker("PROVIDERS & MODELS", t.sky_ink),
+                    text("Connect a local server or hosted provider")
+                        .font(fonts::PROSE_SEMIBOLD)
+                        .size(24)
+                        .color(t.ink),
+                ]
+                .spacing(4)
+                .width(Fill),
+                if session.current_model.is_some() {
+                    button(text("Back to notes").font(fonts::UI_MEDIUM).size(14))
+                        .padding([6, 12])
+                        .style(theme::btn_default)
+                        .on_press(Message::ToggleSetup(false))
+                        .into()
+                } else {
+                    Element::from(space::horizontal().width(0))
+                },
             ]
-            .spacing(4)
-            .width(Fill),
-            if session.current_model.is_some() {
-                button(text("Back to notes").font(fonts::UI_MEDIUM).size(12.5))
-                    .padding([6, 12])
-                    .style(theme::btn_default)
-                    .on_press(Message::ToggleSetup(false))
-                    .into()
-            } else {
-                Element::from(space::horizontal().width(0))
-            },
+            .align_y(Alignment::Center),
+            text("Keys are stored in the OS credential store (or a user-only key file) and never leave your machine except to the provider you configure.")
+                .font(fonts::PROSE)
+                .size(15.5)
+                .color(t.ink_2),
         ]
-        .align_y(Alignment::Center),
-        text("Keys are stored in the OS credential store (or a user-only key file) and never leave your machine except to the provider you configure.")
-            .font(fonts::PROSE)
-            .size(14)
-            .color(t.ink_2),
-    ]
-    .spacing(14)
-    .width(Fill);
+        .spacing(14)
+        .width(Fill),
+    )
+    .width(Fill)
+    .padding(section_gap);
 
     // 0. Quick-pick already available models (if any provider is ready).
     let ready_models: Vec<(&str, &str)> = session
@@ -808,13 +830,13 @@ pub fn setup_panel<'a>(
         })
         .take(12)
         .collect();
-    if !ready_models.is_empty() {
+    let ready_slot: Element<'a, Message> = if !ready_models.is_empty() {
         let mut chips = row![].spacing(6);
         for (pid, mid) in ready_models {
             let full = format!("{pid}/{mid}");
             let is_cur = session.current_model.as_deref() == Some(full.as_str());
             chips = chips.push(
-                button(text(full).font(fonts::MONO).size(11.5))
+                button(text(full).font(fonts::MONO).size(13))
                     .padding([5, 10])
                     .style(if is_cur {
                         theme::btn_primary
@@ -827,13 +849,18 @@ pub fn setup_panel<'a>(
                     }),
             );
         }
-        content = content.push(
+        container(
             container(column![kicker("READY TO USE RIGHT NOW", t.ok), chips.wrap(),].spacing(8))
                 .padding([10, 12])
                 .width(Fill)
                 .style(theme::raised_card),
-        );
-    }
+        )
+        .width(Fill)
+        .padding(section_gap)
+        .into()
+    } else {
+        container(column![]).width(Fill).into()
+    };
 
     // 1. Local servers detection (loopback only).
     let mut local_col = column![
@@ -849,7 +876,7 @@ pub fn setup_panel<'a>(
                         "Scan localhost"
                     })
                     .font(fonts::UI_MEDIUM)
-                    .size(12),
+                    .size(13.5),
                 ]
                 .spacing(6)
                 .align_y(Alignment::Center),
@@ -866,7 +893,7 @@ pub fn setup_panel<'a>(
         local_col = local_col.push(
             text("Click Scan localhost to detect running Ollama, llama.cpp, vLLM, or LM Studio servers.")
                 .font(fonts::UI)
-                .size(12.5)
+                .size(14)
                 .color(t.ink_3),
         );
     } else {
@@ -876,11 +903,11 @@ pub fn setup_panel<'a>(
                 row![
                     text(&srv.name)
                         .font(fonts::PROSE_SEMIBOLD)
-                        .size(14.5)
+                        .size(16)
                         .color(t.ink),
                     text(&srv.base_url)
                         .font(fonts::MONO)
-                        .size(12)
+                        .size(13.5)
                         .color(t.ink_3),
                     space::horizontal(),
                     if let Some(cfg) = &srv.configured {
@@ -895,7 +922,7 @@ pub fn setup_panel<'a>(
             .spacing(6);
 
             if !srv.note.is_empty() {
-                srv_col = srv_col.push(text(&srv.note).font(fonts::UI).size(12).color(t.ink_2));
+                srv_col = srv_col.push(text(&srv.note).font(fonts::UI).size(13.5).color(t.ink_2));
             }
             if !srv.models.is_empty() {
                 let mut mrow = row![].spacing(6);
@@ -905,7 +932,7 @@ pub fn setup_panel<'a>(
                     let api = srv.api.clone();
                     let mid = m.id.clone();
                     mrow = mrow.push(
-                        button(text(&m.id).font(fonts::MONO).size(11.5))
+                        button(text(&m.id).font(fonts::MONO).size(13))
                             .padding([4, 9])
                             .style(theme::btn_primary)
                             .on_press(Message::AddDetectedServer {
@@ -922,7 +949,7 @@ pub fn setup_panel<'a>(
                 let url = srv.base_url.clone();
                 let api = srv.api.clone();
                 srv_col = srv_col.push(
-                    button(text("Use server").font(fonts::UI_SEMIBOLD).size(12))
+                    button(text("Use server").font(fonts::UI_SEMIBOLD).size(13.5))
                         .padding([5, 10])
                         .style(theme::btn_primary)
                         .on_press(Message::AddDetectedServer {
@@ -941,18 +968,20 @@ pub fn setup_panel<'a>(
             );
         }
     }
-    content = content.push(local_col);
+    let local_slot = container(local_col).width(Fill).padding(section_gap);
 
     // 2. Hosted services (API key or browser subscription sign-in).
-    if !session.services.is_empty() {
-        let mut srv_section = column![kicker("HOSTED SERVICES", t.ink_3)].spacing(8);
+    let srv_slot: Element<'a, Message> = if !session.services.is_empty() {
+        let mut srv_header = column![kicker("HOSTED SERVICES", t.ink_3)]
+            .spacing(8)
+            .width(Fill);
 
         if let Some((id, err)) = &session.sign_in_error {
-            srv_section = srv_section.push(
+            srv_header = srv_header.push(
                 container(
                     text(format!("Sign-in failed for {id}: {err}"))
                         .font(fonts::UI)
-                        .size(12.5)
+                        .size(14)
                         .color(t.fail),
                 )
                 .padding([8, 12])
@@ -960,6 +989,8 @@ pub fn setup_panel<'a>(
                 .style(theme::notice_box(NoticeTone::Error)),
             );
         }
+
+        let mut srv_section = column![srv_header].spacing(8).width(Fill);
 
         for svc in &session.services {
             let sid = svc.id.clone();
@@ -976,21 +1007,21 @@ pub fn setup_panel<'a>(
                     let mut r = row![
                         text("Waiting for browser sign-in…")
                             .font(fonts::UI)
-                            .size(12)
+                            .size(13.5)
                             .color(t.duck_ink),
                     ]
                     .spacing(6)
                     .align_y(Alignment::Center);
                     if let Some(u) = url {
                         r = r.push(
-                            button(text("Open link").font(fonts::UI_MEDIUM).size(12))
+                            button(text("Open link").font(fonts::UI_MEDIUM).size(13.5))
                                 .padding([4, 9])
                                 .style(theme::btn_default)
                                 .on_press(Message::OpenExternalUrl(u)),
                         );
                     }
                     r = r.push(
-                        button(text("Cancel").font(fonts::UI_MEDIUM).size(12))
+                        button(text("Cancel").font(fonts::UI_MEDIUM).size(13.5))
                             .padding([4, 9])
                             .style(theme::btn_danger)
                             .on_press(Message::CancelSignIn),
@@ -1004,7 +1035,7 @@ pub fn setup_panel<'a>(
                             "Sign in in browser"
                         })
                         .font(fonts::UI_SEMIBOLD)
-                        .size(12),
+                        .size(13.5),
                     )
                     .padding([5, 11])
                     .style(if svc.ready {
@@ -1022,13 +1053,13 @@ pub fn setup_panel<'a>(
                     text_input(svc.env.as_deref().unwrap_or("API key…"), draft_key,)
                         .secure(true)
                         .font(fonts::MONO)
-                        .size(12)
+                        .size(13.5)
                         .padding([5, 9])
                         .width(Length::Fixed(220.0))
                         .style(theme::field_input)
                         .on_input(move |v| Message::ServiceKeyChanged(sid_input.clone(), v))
                         .on_submit(Message::SaveServiceKey(sid.clone())),
-                    button(text("Save key").font(fonts::UI_SEMIBOLD).size(12))
+                    button(text("Save key").font(fonts::UI_SEMIBOLD).size(13.5))
                         .padding([5, 10])
                         .style(theme::btn_primary)
                         .on_press_maybe(
@@ -1054,7 +1085,7 @@ pub fn setup_panel<'a>(
                             row![
                                 text(&svc.name)
                                     .font(fonts::PROSE_SEMIBOLD)
-                                    .size(14)
+                                    .size(15.5)
                                     .color(t.ink),
                                 status_badge,
                             ]
@@ -1062,7 +1093,7 @@ pub fn setup_panel<'a>(
                             .align_y(Alignment::Center),
                             text(&svc.base_url)
                                 .font(fonts::MONO)
-                                .size(11)
+                                .size(12.5)
                                 .color(t.ink_3),
                         ]
                         .spacing(2)
@@ -1078,9 +1109,17 @@ pub fn setup_panel<'a>(
             );
         }
 
-        content = content.push(hairline(t.rule_soft));
-        content = content.push(srv_section);
-    }
+        container(
+            column![hairline(t.rule_soft), srv_section]
+                .spacing(14)
+                .width(Fill),
+        )
+        .width(Fill)
+        .padding(section_gap)
+        .into()
+    } else {
+        container(column![]).width(Fill).into()
+    };
 
     // 3. Custom OpenAI-compatible server URL.
     let custom_section = column![
@@ -1089,7 +1128,7 @@ pub fn setup_panel<'a>(
         row![
             text_input("https://host/v1", &forms.custom_url)
                 .font(fonts::MONO)
-                .size(12.5)
+                .size(14)
                 .padding([7, 10])
                 .width(Fill)
                 .style(theme::field_input)
@@ -1097,12 +1136,12 @@ pub fn setup_panel<'a>(
             text_input("Optional API key", &forms.custom_key)
                 .secure(true)
                 .font(fonts::MONO)
-                .size(12.5)
+                .size(14)
                 .padding([7, 10])
                 .width(Length::Fixed(200.0))
                 .style(theme::field_input)
                 .on_input(Message::CustomKeyChanged),
-            button(text("Add server").font(fonts::UI_SEMIBOLD).size(12.5))
+            button(text("Add server").font(fonts::UI_SEMIBOLD).size(14))
                 .padding([7, 12])
                 .style(theme::btn_primary)
                 .on_press_maybe(
@@ -1114,7 +1153,7 @@ pub fn setup_panel<'a>(
         .align_y(Alignment::Center),
     ]
     .spacing(8);
-    content = content.push(custom_section);
+    let custom_slot = container(custom_section).width(Fill).padding(section_gap);
 
     // 4. Advanced connection settings (per-provider HTTP/1.1 & no_proxy).
     let mut adv_col = column![
@@ -1145,7 +1184,7 @@ pub fn setup_panel<'a>(
             adv_col = adv_col.push(
                 text("No configured provider files found yet.")
                     .font(fonts::PROSE_ITALIC)
-                    .size(12.5)
+                    .size(14)
                     .color(t.ink_3),
             );
         } else {
@@ -1153,7 +1192,7 @@ pub fn setup_panel<'a>(
             for conn in &session.provider_connections {
                 let selected = forms.advanced_conn_provider == conn.id;
                 prov_row = prov_row.push(
-                    button(text(&conn.id).font(fonts::MONO).size(11.5))
+                    button(text(&conn.id).font(fonts::MONO).size(13))
                         .padding([4, 10])
                         .style(theme::btn_pill(selected))
                         .on_press(Message::SelectAdvancedProvider(conn.id.clone())),
@@ -1165,27 +1204,27 @@ pub fn setup_panel<'a>(
                 column![
                     text("Choose provider:")
                         .font(fonts::UI_MEDIUM)
-                        .size(12)
+                        .size(13.5)
                         .color(t.ink_2),
                     prov_row.wrap(),
                     row![
                         text("HTTP version:")
                             .font(fonts::UI_MEDIUM)
-                            .size(12)
+                            .size(13.5)
                             .color(t.ink_2),
-                        button(text("Inherit").font(fonts::UI_MEDIUM).size(11.5))
+                        button(text("Inherit").font(fonts::UI_MEDIUM).size(13))
                             .padding([4, 10])
                             .style(theme::btn_pill(cur_http == ProviderHttpVersion::Inherit))
                             .on_press(Message::SetAdvancedHttpVersion(
                                 ProviderHttpVersion::Inherit,
                             )),
-                        button(text("HTTP/1.1 only").font(fonts::UI_MEDIUM).size(11.5))
+                        button(text("HTTP/1.1 only").font(fonts::UI_MEDIUM).size(13))
                             .padding([4, 10])
                             .style(theme::btn_pill(cur_http == ProviderHttpVersion::Http1Only))
                             .on_press(Message::SetAdvancedHttpVersion(
                                 ProviderHttpVersion::Http1Only,
                             )),
-                        button(text("Negotiate (H2)").font(fonts::UI_MEDIUM).size(11.5))
+                        button(text("Negotiate (H2)").font(fonts::UI_MEDIUM).size(13))
                             .padding([4, 10])
                             .style(theme::btn_pill(cur_http == ProviderHttpVersion::Negotiate))
                             .on_press(Message::SetAdvancedHttpVersion(
@@ -1199,11 +1238,11 @@ pub fn setup_panel<'a>(
                         column![
                             text("Direct connection (no_proxy)")
                                 .font(fonts::UI_MEDIUM)
-                                .size(12.5)
+                                .size(14)
                                 .color(t.ink),
                             text("Bypass configured HTTP proxy when talking to this provider.")
                                 .font(fonts::UI)
-                                .size(11.5)
+                                .size(13)
                                 .color(t.ink_3),
                         ]
                         .width(Fill),
@@ -1213,7 +1252,7 @@ pub fn setup_panel<'a>(
                     .align_y(Alignment::Center),
                     row![
                         space::horizontal(),
-                        button(text("Save connection").font(fonts::UI_SEMIBOLD).size(12))
+                        button(text("Save connection").font(fonts::UI_SEMIBOLD).size(13.5))
                             .padding([5, 12])
                             .style(theme::btn_primary)
                             .on_press_maybe(can_save.then_some(Message::SaveProviderConnection)),
@@ -1227,7 +1266,15 @@ pub fn setup_panel<'a>(
             adv_col = adv_col.push(adv_card);
         }
     }
-    content = content.push(adv_col);
+    let content = column![
+        intro_slot,
+        ready_slot,
+        local_slot,
+        srv_slot,
+        custom_slot,
+        adv_col,
+    ]
+    .width(Fill);
 
     scrollable(center_x(container(content).max_width(760).width(Fill).padding(24)).width(Fill))
         .height(Fill)

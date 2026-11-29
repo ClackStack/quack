@@ -35,7 +35,11 @@ pub fn welcome_logo() -> image::Handle {
 
 /// Native window icon decoded from the bundled 128x128 PNG.
 pub fn window_icon() -> Option<window::Icon> {
-    window::icon::from_file_data(WINDOW_ICON_PNG, None).ok()
+    let rgba = ::image::load_from_memory_with_format(WINDOW_ICON_PNG, ::image::ImageFormat::Png)
+        .ok()?
+        .to_rgba8();
+    let (width, height) = rgba.dimensions();
+    window::icon::from_rgba(rgba.into_raw(), width, height).ok()
 }
 
 /// The three typographic voices from `crates/quack-gui/DESIGN.md`:

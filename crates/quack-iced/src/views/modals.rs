@@ -29,16 +29,21 @@ use crate::messages::{
 };
 use crate::session::SessionState;
 use crate::theme::{self, NoticeTone, ThemePreference, Tokens};
+use crate::widgets::markdown::CodeHighlights;
 use crate::widgets::{
     badge,
     canvas::{context_gauge, meter_bar, usage_sparkline},
     hairline, kicker, status_dot,
 };
 
+pub const MODELS_SEARCH_ID: &str = "quack-models-search";
+pub const PALETTE_SEARCH_ID: &str = "quack-palette-search";
+
 pub fn view<'a>(
     modal: &'a ModalKind,
     session: &'a SessionState,
     forms: &'a UiForms,
+    highlights: &'a CodeHighlights,
     theme_pref: ThemePreference,
     ui_scale: f32,
     theme: &Theme,
@@ -67,10 +72,10 @@ pub fn view<'a>(
         ModalKind::Memory => (
             "Shared Memory Notes",
             820.0,
-            memory_body(session, forms, theme, t),
+            memory_body(session, forms, highlights, theme, t),
         ),
         ModalKind::Settings => (
-            "Settings, MCP & Hooks",
+            "Settings",
             880.0,
             settings_body(session, forms, theme_pref, ui_scale, t),
         ),
@@ -98,7 +103,7 @@ pub fn view<'a>(
     let header = row![
         text(title)
             .font(fonts::PROSE_SEMIBOLD)
-            .size(19)
+            .size(21)
             .color(t.ink)
             .width(Fill),
         button(icons::close(15.0, Some(t.ink_2)))
@@ -184,13 +189,13 @@ fn models_body<'a>(
             space::horizontal(),
             text("Save roles to:")
                 .font(fonts::UI)
-                .size(11.5)
+                .size(13)
                 .color(t.ink_3),
-            button(text("User").font(fonts::UI_MEDIUM).size(11))
+            button(text("User").font(fonts::UI_MEDIUM).size(12.5))
                 .padding([3, 9])
                 .style(theme::btn_pill(write_scope == WriteScope::User))
                 .on_press(Message::SetModelWriteScope(WriteScope::User)),
-            button(text("Project").font(fonts::UI_MEDIUM).size(11))
+            button(text("Project").font(fonts::UI_MEDIUM).size(12.5))
                 .padding([3, 9])
                 .style(theme::btn_pill(write_scope == WriteScope::Project))
                 .on_press(Message::SetModelWriteScope(WriteScope::Project)),
@@ -207,17 +212,18 @@ fn models_body<'a>(
         roles_strip,
         row![
             text_input("Filter providers or models…", &forms.model_search)
+                .id(MODELS_SEARCH_ID)
                 .font(fonts::UI)
-                .size(13)
+                .size(14.5)
                 .padding([7, 10])
                 .width(Fill)
                 .style(theme::field_input)
                 .on_input(Message::ModelSearchChanged),
-            button(text("Probe tool calling").font(fonts::UI_MEDIUM).size(12))
+            button(text("Probe tool calling").font(fonts::UI_MEDIUM).size(13.5))
                 .padding([7, 11])
                 .style(theme::btn_default)
                 .on_press_maybe(session.can_interact().then_some(Message::ProbeToolCalling)),
-            button(text("Providers…").font(fonts::UI_MEDIUM).size(12))
+            button(text("Providers…").font(fonts::UI_MEDIUM).size(13.5))
                 .padding([7, 11])
                 .style(theme::btn_default)
                 .on_press(Message::ToggleSetup(true)),
@@ -235,7 +241,7 @@ fn models_body<'a>(
                 probe.model, probe.summary, probe.recommended_mode
             ))
             .font(fonts::UI_SEMIBOLD)
-            .size(12.5)
+            .size(14)
             .color(t.sky_ink),
         ]
         .spacing(4);
@@ -249,7 +255,7 @@ fn models_body<'a>(
                     case.detail
                 ))
                 .font(fonts::MONO)
-                .size(11.5)
+                .size(13)
                 .color(if case.passed { t.ok } else { t.fail }),
             );
         }
@@ -291,7 +297,7 @@ fn models_body<'a>(
                 status_dot(if prov.available { t.ok } else { t.ink_3 }, 7.0),
                 text(&prov.id)
                     .font(fonts::PROSE_SEMIBOLD)
-                    .size(14.5)
+                    .size(16)
                     .color(t.ink),
                 if is_local {
                     badge("Local / Free", t.ok_soft, t.ok, t.ok, false)
@@ -299,7 +305,7 @@ fn models_body<'a>(
                     badge("Hosted", t.bg_soft, t.rule_soft, t.ink_3, false)
                 },
                 space::horizontal(),
-                text(&prov.note).font(fonts::MONO).size(11).color(t.ink_3),
+                text(&prov.note).font(fonts::MONO).size(12.5).color(t.ink_3),
             ]
             .spacing(8)
             .align_y(Alignment::Center),
@@ -309,7 +315,7 @@ fn models_body<'a>(
         for m in matching_models {
             let full = format!("{}/{}", prov.id, m.id);
             let is_active = session.current_model.as_deref() == Some(full.as_str());
-            let mut tags = row![text(&m.id).font(fonts::MONO_MEDIUM).size(12.5).color(t.ink)]
+            let mut tags = row![text(&m.id).font(fonts::MONO_MEDIUM).size(14).color(t.ink)]
                 .spacing(6)
                 .align_y(Alignment::Center);
 
@@ -361,14 +367,14 @@ fn models_body<'a>(
 
             let mut info_col = column![tags.wrap()].spacing(2).width(Fill);
             if !meta.is_empty() {
-                info_col = info_col.push(text(meta).font(fonts::MONO).size(10.5).color(t.ink_3));
+                info_col = info_col.push(text(meta).font(fonts::MONO).size(12).color(t.ink_3));
             }
 
             let row_box = container(
                 row![
                     info_col,
                     row![
-                        button(text("Use").font(fonts::UI_SEMIBOLD).size(11.5))
+                        button(text("Use").font(fonts::UI_SEMIBOLD).size(13))
                             .padding([4, 10])
                             .style(if is_active {
                                 theme::btn_default
@@ -379,7 +385,7 @@ fn models_body<'a>(
                                 provider: pid,
                                 model: mid,
                             })),
-                        button(text("Default").font(fonts::UI).size(11))
+                        button(text("Default").font(fonts::UI).size(12.5))
                             .padding([4, 7])
                             .style(theme::btn_ghost)
                             .on_press_maybe((!default_locked).then_some(Message::SaveModelRole {
@@ -387,7 +393,7 @@ fn models_body<'a>(
                                 value: full_def,
                                 scope: write_scope,
                             })),
-                        button(text("Small").font(fonts::UI).size(11))
+                        button(text("Small").font(fonts::UI).size(12.5))
                             .padding([4, 7])
                             .style(theme::btn_ghost)
                             .on_press_maybe((!small_locked).then_some(Message::SaveModelRole {
@@ -395,7 +401,7 @@ fn models_body<'a>(
                                 value: full_small,
                                 scope: write_scope,
                             })),
-                        button(text("Planner").font(fonts::UI).size(11))
+                        button(text("Planner").font(fonts::UI).size(12.5))
                             .padding([4, 7])
                             .style(theme::btn_ghost)
                             .on_press_maybe((!planner_locked).then_some(Message::SaveModelRole {
@@ -428,7 +434,7 @@ fn models_body<'a>(
         list = list.push(
             text("Loading model catalog…")
                 .font(fonts::PROSE_ITALIC)
-                .size(14)
+                .size(15.5)
                 .color(t.ink_3),
         );
     }
@@ -455,9 +461,12 @@ fn role_summary_chip<'a>(
     let mut r = row![
         text(format!("{role}:"))
             .font(fonts::MONO)
-            .size(10.5)
+            .size(12)
             .color(t.ink_3),
-        text(display).font(fonts::MONO_MEDIUM).size(11).color(t.ink),
+        text(display)
+            .font(fonts::MONO_MEDIUM)
+            .size(12.5)
+            .color(t.ink),
     ]
     .spacing(4)
     .align_y(Alignment::Center);
@@ -495,10 +504,10 @@ fn context_body<'a>(session: &'a SessionState, t: Tokens) -> Element<'a, Message
                         (fill * 100.0).round() as u32
                     ))
                     .font(fonts::MONO)
-                    .size(12)
+                    .size(13.5)
                     .color(t.ink_2),
                     space::horizontal(),
-                    button(text("Prune stale").font(fonts::UI_MEDIUM).size(12))
+                    button(text("Prune stale").font(fonts::UI_MEDIUM).size(13.5))
                         .padding([5, 11])
                         .style(theme::btn_default)
                         .on_press_maybe(
@@ -506,7 +515,7 @@ fn context_body<'a>(session: &'a SessionState, t: Tokens) -> Element<'a, Message
                                 .can_interact()
                                 .then_some(Message::PruneContext(None))
                         ),
-                    button(text("Compact now").font(fonts::UI_SEMIBOLD).size(12))
+                    button(text("Compact now").font(fonts::UI_SEMIBOLD).size(13.5))
                         .padding([5, 12])
                         .style(theme::btn_primary)
                         .on_press_maybe(session.can_interact().then_some(Message::CompactContext)),
@@ -526,7 +535,7 @@ fn context_body<'a>(session: &'a SessionState, t: Tokens) -> Element<'a, Message
                 report.model, report.strategy
             ))
             .font(fonts::MONO)
-            .size(11.5)
+            .size(13)
             .color(t.ink_3),
         );
 
@@ -563,22 +572,24 @@ fn context_body<'a>(session: &'a SessionState, t: Tokens) -> Element<'a, Message
                         badge(&item.role, t.bg_soft, t.rule_soft, t.ink_2, true),
                         text(&item.label)
                             .font(fonts::UI)
-                            .size(12)
+                            .size(13.5)
                             .color(t.ink)
                             .width(Fill)
                             .wrapping(text::Wrapping::None),
                         text(compact_tokens(u64::from(item.tokens)))
                             .font(fonts::MONO)
-                            .size(11.5)
+                            .size(13)
                             .color(t.ink_2),
                         if item.prunable && !item.pruned {
-                            button(text("Trim").font(fonts::UI_MEDIUM).size(11))
+                            button(text("Trim").font(fonts::UI_MEDIUM).size(12.5))
                                 .padding([3, 8])
                                 .style(theme::btn_default)
                                 .on_press(Message::PruneContext(Some(vec![idx])))
                                 .into()
                         } else if item.pruned {
-                            Element::from(text("pruned").font(fonts::MONO).size(11).color(t.ink_3))
+                            Element::from(
+                                text("pruned").font(fonts::MONO).size(12.5).color(t.ink_3),
+                            )
                         } else {
                             Element::from(space::horizontal().width(0))
                         },
@@ -592,7 +603,7 @@ fn context_body<'a>(session: &'a SessionState, t: Tokens) -> Element<'a, Message
         list = list.push(
             text("Loading context breakdown…")
                 .font(fonts::PROSE_ITALIC)
-                .size(14)
+                .size(15.5)
                 .color(t.ink_3),
         );
     }
@@ -614,14 +625,14 @@ fn context_segment_row<'a>(
             column![
                 text(&seg.name)
                     .font(fonts::UI_SEMIBOLD)
-                    .size(13)
+                    .size(14.5)
                     .color(t.ink),
-                text(&seg.detail).font(fonts::UI).size(11.5).color(t.ink_3),
+                text(&seg.detail).font(fonts::UI).size(13).color(t.ink_3),
             ]
             .width(Fill),
             text(compact_tokens(u64::from(seg.tokens)))
                 .font(fonts::MONO_BOLD)
-                .size(12.5)
+                .size(14)
                 .color(t.ink),
         ]
         .align_y(Alignment::Center),
@@ -642,14 +653,14 @@ fn egress_body<'a>(
     t: Tokens,
 ) -> Element<'a, Message> {
     let tabs = row![
-        button(text("Policy & Shield").font(fonts::UI_SEMIBOLD).size(12.5))
+        button(text("Policy & Shield").font(fonts::UI_SEMIBOLD).size(14))
             .padding([6, 14])
             .style(theme::btn_pill(forms.egress_tab == EgressTab::Policy))
             .on_press(Message::SetEgressTab(EgressTab::Policy)),
         button(
             text(format!("Session Ledger ({})", session.egress_entries.len()))
                 .font(fonts::UI_SEMIBOLD)
-                .size(12.5)
+                .size(14)
         )
         .padding([6, 14])
         .style(theme::btn_pill(forms.egress_tab == EgressTab::Ledger))
@@ -670,11 +681,11 @@ fn egress_body<'a>(
                             column![
                                 text("Strict offline mode (network.offline)")
                                     .font(fonts::UI_SEMIBOLD)
-                                    .size(13)
+                                    .size(14.5)
                                     .color(t.ink),
                                 text("Blocks all non-loopback requests at the egress gate.")
                                     .font(fonts::UI)
-                                    .size(12)
+                                    .size(13.5)
                                     .color(t.ink_3),
                             ]
                             .width(Fill),
@@ -693,7 +704,7 @@ fn egress_body<'a>(
                 let mut shield_col = column![
                     text("Pre-egress Secret Shield (network.secret_guard)")
                         .font(fonts::UI_SEMIBOLD)
-                        .size(13)
+                        .size(14.5)
                         .color(t.ink),
                     row![
                         for_guard_btn("ask", &eg.secret_guard),
@@ -705,11 +716,11 @@ fn egress_body<'a>(
                         column![
                             text("Scan loopback / local traffic (network.secret_guard_local)")
                                 .font(fonts::UI_MEDIUM)
-                                .size(12.5)
+                                .size(14)
                                 .color(t.ink),
                             text("Also scan prompts sent to localhost model servers.")
                                 .font(fonts::UI)
-                                .size(11.5)
+                                .size(13)
                                 .color(t.ink_3),
                         ]
                         .width(Fill),
@@ -728,10 +739,10 @@ fn egress_body<'a>(
                             row![
                                 text(fp)
                                     .font(fonts::MONO)
-                                    .size(11.5)
+                                    .size(13)
                                     .color(t.ink_2)
                                     .width(Fill),
-                                button(text("Revoke").font(fonts::UI_MEDIUM).size(11))
+                                button(text("Revoke").font(fonts::UI_MEDIUM).size(12.5))
                                     .padding([2, 8])
                                     .style(theme::btn_danger)
                                     .on_press(Message::RemoveSecretAllowlist(fp_rm)),
@@ -775,7 +786,7 @@ fn egress_body<'a>(
                             kicker("OS SANDBOX", t.sky_ink),
                             text(format!("Mode: {} · {}", sb.mode, sb.status_detail))
                                 .font(fonts::MONO)
-                                .size(12)
+                                .size(13.5)
                                 .color(t.ink),
                         ]
                         .spacing(4),
@@ -836,7 +847,7 @@ fn egress_body<'a>(
                             ),
                             text(format!("{}{}", entry.host, entry.path))
                                 .font(fonts::MONO)
-                                .size(11.5)
+                                .size(13)
                                 .color(t.ink)
                                 .width(Fill)
                                 .wrapping(text::Wrapping::None),
@@ -847,7 +858,7 @@ fn egress_body<'a>(
                                     .unwrap_or_else(|| "—".to_owned())
                             )
                             .font(fonts::MONO)
-                            .size(11.5)
+                            .size(13)
                             .color(t.ink_3),
                         ]
                         .spacing(8)
@@ -862,7 +873,7 @@ fn egress_body<'a>(
                 list = list.push(
                     text("No outbound network requests recorded in this session yet.")
                         .font(fonts::PROSE_ITALIC)
-                        .size(13.5)
+                        .size(15)
                         .color(t.ink_3),
                 );
             }
@@ -893,10 +904,13 @@ fn flag_badge<'a>(label: &'a str, on: bool, t: Tokens) -> Element<'a, Message> {
 
 fn endpoint_row<'a>(ep: &'a quack_gui::appinfo::EgressEndpoint, t: Tokens) -> Element<'a, Message> {
     row![
-        text(&ep.id).font(fonts::MONO_MEDIUM).size(12).color(t.ink),
+        text(&ep.id)
+            .font(fonts::MONO_MEDIUM)
+            .size(13.5)
+            .color(t.ink),
         text(&ep.host)
             .font(fonts::MONO)
-            .size(12)
+            .size(13.5)
             .color(t.ink_2)
             .width(Fill),
         badge(
@@ -913,7 +927,7 @@ fn endpoint_row<'a>(ep: &'a quack_gui::appinfo::EgressEndpoint, t: Tokens) -> El
 }
 
 fn for_guard_btn<'a>(mode: &'a str, active: &str) -> Element<'a, Message> {
-    button(text(mode).font(fonts::MONO).size(12))
+    button(text(mode).font(fonts::MONO).size(13.5))
         .padding([4, 12])
         .style(theme::btn_pill(active == mode))
         .on_press(Message::SetSecretGuard(mode.to_owned()))
@@ -932,7 +946,7 @@ fn stats_body<'a>(
     let Some(stats) = &session.stats else {
         return text("No telemetry recorded yet — send a turn to measure usage.")
             .font(fonts::PROSE_ITALIC)
-            .size(14)
+            .size(15.5)
             .color(t.ink_3)
             .into();
     };
@@ -1049,7 +1063,7 @@ fn stats_body<'a>(
                         stats.unpriced, stats.unreported
                     ))
                     .font(fonts::MONO)
-                    .size(11)
+                    .size(12.5)
                     .color(t.ink_3),
                 );
             }
@@ -1094,7 +1108,7 @@ fn stats_body<'a>(
                 tcol = tcol.push(
                     text("No tool calls recorded in this session yet.")
                         .font(fonts::PROSE_ITALIC)
-                        .size(13.5)
+                        .size(15)
                         .color(t.ink_3),
                 );
             } else {
@@ -1114,12 +1128,12 @@ fn stats_body<'a>(
                                 row![
                                     text(&tool.name)
                                         .font(fonts::MONO_MEDIUM)
-                                        .size(12.5)
+                                        .size(14)
                                         .color(t.ink)
                                         .width(Fill),
                                     text(format!("{} calls", tool.calls))
                                         .font(fonts::MONO)
-                                        .size(11.5)
+                                        .size(13)
                                         .color(t.ink_2),
                                     if tool.failed > 0 {
                                         badge(
@@ -1134,7 +1148,7 @@ fn stats_body<'a>(
                                     },
                                     text(format_duration_ms(tool.ms))
                                         .font(fonts::MONO)
-                                        .size(11.5)
+                                        .size(13)
                                         .color(t.ink_3),
                                 ]
                                 .spacing(8)
@@ -1164,7 +1178,7 @@ fn stats_tab_btn<'a>(
     tab: StatsTab,
     active: StatsTab,
 ) -> Element<'a, Message> {
-    button(text(label.into()).font(fonts::UI_SEMIBOLD).size(12))
+    button(text(label.into()).font(fonts::UI_SEMIBOLD).size(13.5))
         .padding([5, 12])
         .style(theme::btn_pill(tab == active))
         .on_press(Message::SetStatsTab(tab))
@@ -1210,17 +1224,29 @@ fn stats_spark_card<'a>(
         container(
             column![
                 row![
-                    kicker("REQUESTS (CACHED SKY · FRESH DUCK · OUTPUT SAGE)", t.ink_3),
+                    kicker(
+                        format!("PER-REQUEST TOKENS ({})", stats.history.len()),
+                        t.ink_3
+                    ),
                     space::horizontal(),
-                    text(format!("{} calls", stats.history.len()))
-                        .font(fonts::MONO)
-                        .size(11)
-                        .color(t.ink_3),
-                ],
+                    row![
+                        status_dot(t.sky, 7.0),
+                        text("cached").font(fonts::MONO).size(12.5).color(t.ink_3),
+                        space::horizontal().width(6),
+                        status_dot(t.duck, 7.0),
+                        text("fresh").font(fonts::MONO).size(12.5).color(t.ink_3),
+                        space::horizontal().width(6),
+                        status_dot(t.ok, 7.0),
+                        text("output").font(fonts::MONO).size(12.5).color(t.ink_3),
+                    ]
+                    .spacing(4)
+                    .align_y(Alignment::Center),
+                ]
+                .align_y(Alignment::Center),
                 usage_sparkline(bars, hovered, false, height, t, Message::HoverStatsSpark),
                 text(readout)
                     .font(fonts::MONO)
-                    .size(11)
+                    .size(12.5)
                     .color(if hovered.is_some() { t.ink } else { t.ink_3 }),
             ]
             .spacing(7),
@@ -1250,12 +1276,12 @@ fn time_breakdown_card<'a>(
                 row![
                     text(slice.label)
                         .font(fonts::UI_MEDIUM)
-                        .size(12)
+                        .size(13.5)
                         .color(t.ink)
                         .width(Fill),
                     text(format!("{} ({}%)", format_duration_ms(slice.ms), slice.pct))
                         .font(fonts::MONO)
-                        .size(11.5)
+                        .size(13)
                         .color(t.ink_2),
                 ]
                 .align_y(Alignment::Center),
@@ -1274,11 +1300,8 @@ fn time_breakdown_card<'a>(
 fn stat_tile<'a>(label: &'a str, value: String, t: Tokens) -> Element<'a, Message> {
     container(
         column![
-            text(label)
-                .font(fonts::UI_SEMIBOLD)
-                .size(10.5)
-                .color(t.ink_3),
-            text(value).font(fonts::MONO_BOLD).size(14).color(t.ink),
+            text(label).font(fonts::UI_SEMIBOLD).size(12).color(t.ink_3),
+            text(value).font(fonts::MONO_BOLD).size(15.5).color(t.ink),
         ]
         .spacing(3),
     )
@@ -1301,7 +1324,7 @@ fn diff_body<'a>(
     let Some(file) = session.edited_files.iter().find(|f| f.path == path) else {
         return text("No recorded edits for this file.")
             .font(fonts::PROSE_ITALIC)
-            .size(14)
+            .size(15.5)
             .color(t.ink_3)
             .into();
     };
@@ -1314,22 +1337,22 @@ fn diff_body<'a>(
     let mut top = row![
         text(&file.path)
             .font(fonts::MONO_BOLD)
-            .size(13)
+            .size(14.5)
             .color(t.sky_ink),
         text(format!("+{}", file.adds))
             .font(fonts::MONO)
-            .size(12)
+            .size(13.5)
             .color(t.ok),
         text(format!("−{}", file.dels))
             .font(fonts::MONO)
-            .size(12)
+            .size(13.5)
             .color(t.fail),
         space::horizontal(),
-        button(text("Inline").font(fonts::UI_MEDIUM).size(12))
+        button(text("Inline").font(fonts::UI_MEDIUM).size(13.5))
             .padding([4, 10])
             .style(theme::btn_pill(forms.diff_mode == DiffViewMode::Inline))
             .on_press(Message::SetDiffMode(DiffViewMode::Inline)),
-        button(text("Side by side").font(fonts::UI_MEDIUM).size(12))
+        button(text("Side by side").font(fonts::UI_MEDIUM).size(13.5))
             .padding([4, 10])
             .style(theme::btn_pill(forms.diff_mode == DiffViewMode::SideBySide))
             .on_press(Message::SetDiffMode(DiffViewMode::SideBySide)),
@@ -1340,7 +1363,7 @@ fn diff_body<'a>(
     if file.edits.len() > 1 {
         for i in 0..file.edits.len() {
             top = top.push(
-                button(text(format!("#{}", i + 1)).font(fonts::MONO).size(11))
+                button(text(format!("#{}", i + 1)).font(fonts::MONO).size(12.5))
                     .padding([3, 7])
                     .style(theme::btn_pill(i == edit_idx))
                     .on_press(Message::SelectDiffEdit(i)),
@@ -1352,15 +1375,10 @@ fn diff_body<'a>(
     for section in &edit.sections {
         for hunk in &section.hunks {
             diff_col = diff_col.push(
-                container(
-                    text(&hunk.header)
-                        .font(fonts::MONO)
-                        .size(11.5)
-                        .color(t.ink_3),
-                )
-                .padding([4, 8])
-                .width(Fill)
-                .style(theme::soft_card),
+                container(text(&hunk.header).font(fonts::MONO).size(13).color(t.ink_3))
+                    .padding([4, 8])
+                    .width(Fill)
+                    .style(theme::soft_card),
             );
             match forms.diff_mode {
                 DiffViewMode::Inline => {
@@ -1384,10 +1402,10 @@ fn diff_body<'a>(
                                     row![
                                         text(format!("{lno} {rno}"))
                                             .font(fonts::MONO)
-                                            .size(11)
+                                            .size(12.5)
                                             .color(t.ink_3),
-                                        text(sign).font(fonts::MONO_BOLD).size(12).color(fg),
-                                        text(&line.text).font(fonts::MONO).size(12).color(fg),
+                                        text(sign).font(fonts::MONO_BOLD).size(13.5).color(fg),
+                                        text(&line.text).font(fonts::MONO).size(13.5).color(fg),
                                     ]
                                     .spacing(8),
                                 )
@@ -1444,12 +1462,9 @@ fn diff_half_cell<'a>(
         .unwrap_or_else(|| "    ".to_owned());
     container(
         row![
-            text(num).font(fonts::MONO).size(11).color(t.ink_3),
-            text(sign).font(fonts::MONO_BOLD).size(11.5).color(fg),
-            text(line.text.clone())
-                .font(fonts::MONO)
-                .size(11.5)
-                .color(fg),
+            text(num).font(fonts::MONO).size(12.5).color(t.ink_3),
+            text(sign).font(fonts::MONO_BOLD).size(13).color(fg),
+            text(line.text.clone()).font(fonts::MONO).size(13).color(fg),
         ]
         .spacing(6),
     )
@@ -1509,7 +1524,7 @@ fn palette_body<'a>(
             PaletteAction::OpenModal(ModalKind::Memory),
         ),
         (
-            "Settings, MCP & hooks",
+            "Settings",
             "Paths, bundles, MCP servers, hooks, zoom & TOML",
             PaletteAction::OpenModal(ModalKind::Settings),
         ),
@@ -1542,6 +1557,11 @@ fn palette_body<'a>(
             "Toggle Ask / Allow approvals",
             "Switch approval policy (Ctrl+Y)",
             PaletteAction::ToggleApprovalPolicy,
+        ),
+        (
+            "Toggle YOLO mode",
+            "Auto-approve edits and commands without the OS sandbox (Plan & deny rules still apply)",
+            PaletteAction::ToggleYolo,
         ),
         (
             "Toggle OS sandbox",
@@ -1657,8 +1677,8 @@ fn palette_body<'a>(
         list = list.push(
             button(
                 column![
-                    text(title).font(fonts::UI_SEMIBOLD).size(13).color(t.ink),
-                    text(desc).font(fonts::UI).size(11.5).color(t.ink_3),
+                    text(title).font(fonts::UI_SEMIBOLD).size(14.5).color(t.ink),
+                    text(desc).font(fonts::UI).size(13).color(t.ink_3),
                 ]
                 .spacing(2),
             )
@@ -1671,8 +1691,9 @@ fn palette_body<'a>(
 
     column![
         text_input("Type a command…", &forms.palette_query)
+            .id(PALETTE_SEARCH_ID)
             .font(fonts::UI)
-            .size(13.5)
+            .size(15)
             .padding([8, 12])
             .style(theme::field_input)
             .on_input(Message::PaletteQueryChanged),
@@ -1692,6 +1713,7 @@ fn palette_body<'a>(
 fn memory_body<'a>(
     session: &'a SessionState,
     forms: &'a UiForms,
+    highlights: &'a CodeHighlights,
     theme: &Theme,
     t: Tokens,
 ) -> Element<'a, Message> {
@@ -1699,15 +1721,15 @@ fn memory_body<'a>(
     let scope_filter = forms.memory_scope_filter;
 
     let filter_pills = row![
-        button(text("All").font(fonts::UI_MEDIUM).size(11))
+        button(text("All").font(fonts::UI_MEDIUM).size(12.5))
             .padding([3, 8])
             .style(theme::btn_pill(scope_filter == MemoryScopeFilter::All))
             .on_press(Message::SetMemoryScopeFilter(MemoryScopeFilter::All)),
-        button(text("Project").font(fonts::UI_MEDIUM).size(11))
+        button(text("Project").font(fonts::UI_MEDIUM).size(12.5))
             .padding([3, 8])
             .style(theme::btn_pill(scope_filter == MemoryScopeFilter::Project))
             .on_press(Message::SetMemoryScopeFilter(MemoryScopeFilter::Project)),
-        button(text("Global").font(fonts::UI_MEDIUM).size(11))
+        button(text("Global").font(fonts::UI_MEDIUM).size(12.5))
             .padding([3, 8])
             .style(theme::btn_pill(scope_filter == MemoryScopeFilter::Global))
             .on_press(Message::SetMemoryScopeFilter(MemoryScopeFilter::Global)),
@@ -1718,12 +1740,12 @@ fn memory_body<'a>(
         row![
             text_input("Search notes…", &forms.memory_filter)
                 .font(fonts::UI)
-                .size(12.5)
+                .size(14)
                 .padding([6, 9])
                 .width(Fill)
                 .style(theme::field_input)
                 .on_input(Message::MemoryFilterChanged),
-            button(text("+ New").font(fonts::UI_SEMIBOLD).size(12))
+            button(text("+ New").font(fonts::UI_SEMIBOLD).size(13.5))
                 .padding([6, 10])
                 .style(theme::btn_primary)
                 .on_press(Message::MemoryNew),
@@ -1732,7 +1754,7 @@ fn memory_body<'a>(
         filter_pills,
         text(format!("Index fill: {}%", session.memory_index_fill))
             .font(fonts::MONO)
-            .size(11)
+            .size(12.5)
             .color(if session.memory_index_fill >= 80 {
                 t.fail
             } else {
@@ -1765,14 +1787,14 @@ fn memory_body<'a>(
                     row![
                         text(&note.name)
                             .font(fonts::PROSE_SEMIBOLD)
-                            .size(13)
+                            .size(14.5)
                             .color(t.ink)
                             .width(Fill),
                         badge(&note.scope, t.bg_soft, t.rule_soft, t.ink_3, true),
                     ],
                     text(&note.description)
                         .font(fonts::UI)
-                        .size(11)
+                        .size(12.5)
                         .color(t.ink_3)
                         .wrapping(text::Wrapping::None),
                 ]
@@ -1803,7 +1825,7 @@ fn memory_body<'a>(
                 text_editor(&forms.memory_body)
                     .placeholder("Write persistent note content (Markdown supported)…")
                     .font(fonts::PROSE)
-                    .size(13.5)
+                    .size(15)
                     .padding([8, 10])
                     .height(Length::Fixed(220.0))
                     .on_action(Message::MemoryBodyAction)
@@ -1815,9 +1837,14 @@ fn memory_body<'a>(
             .into(),
             MemoryEditorTab::Preview => container(
                 scrollable(
-                    container(forms.memory_preview.view(theme).map(Message::Markdown))
-                        .padding([8, 12])
-                        .width(Fill),
+                    container(
+                        forms
+                            .memory_preview
+                            .view(theme, highlights)
+                            .map(Message::Markdown),
+                    )
+                    .padding([8, 12])
+                    .width(Fill),
                 )
                 .height(Length::Fixed(220.0))
                 .style(theme::scrollable_paper),
@@ -1831,16 +1858,16 @@ fn memory_body<'a>(
             row![
                 text("Scope:")
                     .font(fonts::UI_MEDIUM)
-                    .size(12)
+                    .size(13.5)
                     .color(t.ink_2),
-                button(text("project").font(fonts::MONO).size(11.5))
+                button(text("project").font(fonts::MONO).size(13))
                     .padding([3, 9])
                     .style(theme::btn_pill(forms.memory_scope != "global"))
                     .on_press(Message::MemoryFieldChanged(
                         MemoryField::Scope,
                         "project".to_owned(),
                     )),
-                button(text("global").font(fonts::MONO).size(11.5))
+                button(text("global").font(fonts::MONO).size(13))
                     .padding([3, 9])
                     .style(theme::btn_pill(forms.memory_scope == "global"))
                     .on_press(Message::MemoryFieldChanged(
@@ -1848,7 +1875,10 @@ fn memory_body<'a>(
                         "global".to_owned(),
                     )),
                 space::horizontal(),
-                text("Kind:").font(fonts::UI_MEDIUM).size(12).color(t.ink_2),
+                text("Kind:")
+                    .font(fonts::UI_MEDIUM)
+                    .size(13.5)
+                    .color(t.ink_2),
                 for_kind_pill("project", &forms.memory_kind),
                 for_kind_pill("user", &forms.memory_kind),
                 for_kind_pill("feedback", &forms.memory_kind),
@@ -1859,24 +1889,24 @@ fn memory_body<'a>(
             .wrap(),
             text_input("Note slug (e.g. rust-conventions)", &forms.memory_name)
                 .font(fonts::MONO)
-                .size(12.5)
+                .size(14)
                 .padding([6, 9])
                 .style(theme::field_input)
                 .on_input(|v| Message::MemoryFieldChanged(MemoryField::Name, v)),
             text_input("One-line description", &forms.memory_description)
                 .font(fonts::UI)
-                .size(12.5)
+                .size(14)
                 .padding([6, 9])
                 .style(theme::field_input)
                 .on_input(|v| Message::MemoryFieldChanged(MemoryField::Description, v)),
             row![
-                button(text("Write").font(fonts::UI_MEDIUM).size(11.5))
+                button(text("Write").font(fonts::UI_MEDIUM).size(13))
                     .padding([3, 10])
                     .style(theme::btn_pill(
                         forms.memory_editor_tab == MemoryEditorTab::Write,
                     ))
                     .on_press(Message::SetMemoryEditorTab(MemoryEditorTab::Write)),
-                button(text("Preview").font(fonts::UI_MEDIUM).size(11.5))
+                button(text("Preview").font(fonts::UI_MEDIUM).size(13))
                     .padding([3, 10])
                     .style(theme::btn_pill(
                         forms.memory_editor_tab == MemoryEditorTab::Preview,
@@ -1890,7 +1920,7 @@ fn memory_body<'a>(
         .width(Fill);
 
         let mut actions = row![
-            button(text("Save note").font(fonts::UI_SEMIBOLD).size(12.5))
+            button(text("Save note").font(fonts::UI_SEMIBOLD).size(14))
                 .padding([6, 14])
                 .style(theme::btn_primary)
                 .on_press_maybe(can_save.then_some(Message::MemorySave)),
@@ -1903,7 +1933,7 @@ fn memory_body<'a>(
         {
             if forms.memory_confirm_delete {
                 actions = actions.push(
-                    button(text("Confirm delete").font(fonts::UI_SEMIBOLD).size(12))
+                    button(text("Confirm delete").font(fonts::UI_SEMIBOLD).size(13.5))
                         .padding([6, 12])
                         .style(theme::btn_danger)
                         .on_press(Message::MemoryDelete {
@@ -1912,14 +1942,14 @@ fn memory_body<'a>(
                         }),
                 );
                 actions = actions.push(
-                    button(text("Cancel").font(fonts::UI_MEDIUM).size(12))
+                    button(text("Cancel").font(fonts::UI_MEDIUM).size(13.5))
                         .padding([6, 10])
                         .style(theme::btn_ghost)
                         .on_press(Message::MemoryCancelDelete),
                 );
             } else {
                 actions = actions.push(
-                    button(text("Delete").font(fonts::UI_MEDIUM).size(12.5))
+                    button(text("Delete").font(fonts::UI_MEDIUM).size(14))
                         .padding([6, 12])
                         .style(theme::btn_danger)
                         .on_press(Message::MemoryRequestDelete),
@@ -1932,7 +1962,7 @@ fn memory_body<'a>(
         container(
             text("Select a note to inspect or edit, or click + New to create one.")
                 .font(fonts::PROSE_ITALIC)
-                .size(14)
+                .size(15.5)
                 .color(t.ink_3),
         )
         .width(Fill)
@@ -1946,7 +1976,7 @@ fn memory_body<'a>(
 }
 
 fn for_kind_pill<'a>(kind: &'a str, active: &str) -> Element<'a, Message> {
-    button(text(kind).font(fonts::MONO).size(11))
+    button(text(kind).font(fonts::MONO).size(12.5))
         .padding([2, 8])
         .style(theme::btn_pill(active == kind))
         .on_press(Message::MemoryFieldChanged(
@@ -1983,7 +2013,7 @@ fn settings_body<'a>(
                     } else {
                         fonts::UI_MEDIUM
                     })
-                    .size(12.5),
+                    .size(14),
             )
             .width(Fill)
             .padding([7, 10])
@@ -2001,11 +2031,11 @@ fn settings_body<'a>(
     nav = nav.push(kicker("WRITE LAYER", t.ink_3));
     nav = nav.push(
         row![
-            button(text("User").font(fonts::UI_MEDIUM).size(11.5))
+            button(text("User").font(fonts::UI_MEDIUM).size(13))
                 .padding([4, 10])
                 .style(theme::btn_pill(scope == WriteScope::User))
                 .on_press(Message::SettingsScopeChanged(WriteScope::User)),
-            button(text("Project").font(fonts::UI_MEDIUM).size(11.5))
+            button(text("Project").font(fonts::UI_MEDIUM).size(13))
                 .padding([4, 10])
                 .style(theme::btn_pill(scope == WriteScope::Project))
                 .on_press(Message::SettingsScopeChanged(WriteScope::Project)),
@@ -2016,7 +2046,7 @@ fn settings_body<'a>(
         button(
             row![
                 icons::refresh(12.0, Some(t.ink_2)),
-                text("Reload config").font(fonts::UI_MEDIUM).size(12),
+                text("Reload config").font(fonts::UI_MEDIUM).size(13.5),
             ]
             .spacing(6)
             .align_y(Alignment::Center),
@@ -2033,7 +2063,7 @@ fn settings_body<'a>(
         &forms.settings_query,
     )
     .font(fonts::UI)
-    .size(12.5)
+    .size(14)
     .padding([7, 10])
     .width(Fill)
     .style(theme::field_input)
@@ -2056,7 +2086,7 @@ fn settings_body<'a>(
                 content = content.push(
                     text("No settings match your filter.")
                         .font(fonts::PROSE_ITALIC)
-                        .size(13)
+                        .size(14.5)
                         .color(t.ink_3),
                 );
             }
@@ -2087,16 +2117,16 @@ fn settings_body<'a>(
                                 row![
                                     text(label)
                                         .font(fonts::UI_MEDIUM)
-                                        .size(12)
+                                        .size(13.5)
                                         .color(t.ink_2)
                                         .width(Length::Fixed(130.0)),
                                     text(path)
                                         .font(fonts::MONO)
-                                        .size(11.5)
+                                        .size(13)
                                         .color(t.ink)
                                         .width(Fill)
                                         .wrapping(text::Wrapping::None),
-                                    button(text("Copy").font(fonts::UI).size(11))
+                                    button(text("Copy").font(fonts::UI).size(12.5))
                                         .padding([2, 8])
                                         .style(theme::btn_ghost)
                                         .on_press(Message::CopyText(
@@ -2121,14 +2151,11 @@ fn settings_body<'a>(
                         content = content.push(
                             row![
                                 badge(&layer.layer, t.bg_soft, t.rule_soft, t.ink_2, true),
-                                text(&layer.status)
-                                    .font(fonts::MONO)
-                                    .size(11.5)
-                                    .color(t.ink),
+                                text(&layer.status).font(fonts::MONO).size(13).color(t.ink),
                                 space::horizontal(),
                                 text(layer.file.as_deref().unwrap_or(""))
                                     .font(fonts::MONO)
-                                    .size(11)
+                                    .size(12.5)
                                     .color(t.ink_3),
                             ]
                             .spacing(8)
@@ -2143,11 +2170,15 @@ fn settings_body<'a>(
                 SettingsSection::Models => {
                     content = content.push(
                         row![
-                            button(text("Open Models & Roles…").font(fonts::UI_MEDIUM).size(12))
-                                .padding([5, 11])
-                                .style(theme::btn_default)
-                                .on_press(Message::OpenModal(ModalKind::Models)),
-                            button(text("Open Profiles…").font(fonts::UI_MEDIUM).size(12))
+                            button(
+                                text("Open Models & Roles…")
+                                    .font(fonts::UI_MEDIUM)
+                                    .size(13.5)
+                            )
+                            .padding([5, 11])
+                            .style(theme::btn_default)
+                            .on_press(Message::OpenModal(ModalKind::Models)),
+                            button(text("Open Profiles…").font(fonts::UI_MEDIUM).size(13.5))
                                 .padding([5, 11])
                                 .style(theme::btn_default)
                                 .on_press(Message::OpenModal(ModalKind::Profiles)),
@@ -2169,7 +2200,7 @@ fn settings_body<'a>(
                             button(
                                 text("Open Network Boundary & Secret Shield…")
                                     .font(fonts::UI_MEDIUM)
-                                    .size(12)
+                                    .size(13.5)
                             )
                             .padding([5, 11])
                             .style(theme::btn_default)
@@ -2192,7 +2223,7 @@ fn settings_body<'a>(
                                         info.sandbox.mode, info.sandbox.status_detail
                                     ))
                                     .font(fonts::MONO)
-                                    .size(12)
+                                    .size(13.5)
                                     .color(t.ink),
                                 ]
                                 .spacing(3)
@@ -2204,7 +2235,7 @@ fn settings_body<'a>(
                                         "Disable for session"
                                     })
                                     .font(fonts::UI_MEDIUM)
-                                    .size(11.5),
+                                    .size(13),
                                 )
                                 .padding([5, 10])
                                 .style(theme::btn_default)
@@ -2230,7 +2261,7 @@ fn settings_body<'a>(
                                             row![
                                                 text(&b.id)
                                                     .font(fonts::MONO_BOLD)
-                                                    .size(12.5)
+                                                    .size(14)
                                                     .color(t.ink),
                                                 badge(
                                                     &b.layer,
@@ -2243,7 +2274,7 @@ fn settings_body<'a>(
                                             .spacing(6),
                                             text(&b.contents)
                                                 .font(fonts::UI)
-                                                .size(11.5)
+                                                .size(13)
                                                 .color(t.ink_3),
                                         ]
                                         .width(Fill),
@@ -2274,7 +2305,7 @@ fn settings_body<'a>(
                             content = content.push(
                                 row![
                                     badge(&rule.list, bg, border, fg, true),
-                                    text(&rule.rule).font(fonts::MONO).size(12).color(t.ink),
+                                    text(&rule.rule).font(fonts::MONO).size(13.5).color(t.ink),
                                 ]
                                 .spacing(8)
                                 .align_y(Alignment::Center),
@@ -2299,7 +2330,7 @@ fn settings_body<'a>(
                                     "+ Add custom server"
                                 })
                                 .font(fonts::UI_MEDIUM)
-                                .size(11.5),
+                                .size(13),
                             )
                             .padding([4, 10])
                             .style(theme::btn_primary)
@@ -2336,13 +2367,13 @@ fn settings_body<'a>(
                             let lid = mcp.id.clone();
                             let lout = mcp.id.clone();
                             actions = actions.push(
-                                button(text("Sign in").font(fonts::UI_MEDIUM).size(11))
+                                button(text("Sign in").font(fonts::UI_MEDIUM).size(12.5))
                                     .padding([3, 8])
                                     .style(theme::btn_primary)
                                     .on_press(Message::McpLogin(lid)),
                             );
                             actions = actions.push(
-                                button(text("Sign out").font(fonts::UI).size(11))
+                                button(text("Sign out").font(fonts::UI).size(12.5))
                                     .padding([3, 8])
                                     .style(theme::btn_ghost)
                                     .on_press(Message::McpLogout(lout)),
@@ -2350,7 +2381,7 @@ fn settings_body<'a>(
                         }
                         if mcp.enabled {
                             actions = actions.push(
-                                button(text("Restart").font(fonts::UI_MEDIUM).size(11))
+                                button(text("Restart").font(fonts::UI_MEDIUM).size(12.5))
                                     .padding([3, 8])
                                     .style(theme::btn_default)
                                     .on_press(Message::RestartMcp(id_restart)),
@@ -2361,7 +2392,7 @@ fn settings_body<'a>(
                                 button(
                                     text(if log_open { "Hide log" } else { "Logs" })
                                         .font(fonts::MONO)
-                                        .size(10.5),
+                                        .size(12),
                                 )
                                 .padding([3, 7])
                                 .style(theme::btn_ghost)
@@ -2372,7 +2403,7 @@ fn settings_body<'a>(
                             button(
                                 text(if mcp.enabled { "Disable" } else { "Enable" })
                                     .font(fonts::UI_MEDIUM)
-                                    .size(11),
+                                    .size(12.5),
                             )
                             .padding([3, 8])
                             .style(theme::btn_default)
@@ -2386,10 +2417,7 @@ fn settings_body<'a>(
                             row![
                                 column![
                                     row![
-                                        text(&mcp.id)
-                                            .font(fonts::MONO_BOLD)
-                                            .size(12.5)
-                                            .color(t.ink),
+                                        text(&mcp.id).font(fonts::MONO_BOLD).size(14).color(t.ink),
                                         state_badge,
                                         if let Some(tr) = &mcp.transport {
                                             badge(tr, t.bg_soft, t.rule_soft, t.ink_3, true)
@@ -2399,7 +2427,10 @@ fn settings_body<'a>(
                                     ]
                                     .spacing(6)
                                     .align_y(Alignment::Center),
-                                    text(&mcp.target).font(fonts::MONO).size(11).color(t.ink_3),
+                                    text(&mcp.target)
+                                        .font(fonts::MONO)
+                                        .size(12.5)
+                                        .color(t.ink_3),
                                 ]
                                 .spacing(2)
                                 .width(Fill),
@@ -2419,17 +2450,18 @@ fn settings_body<'a>(
                                 compact_tokens(u64::from(l.tool_tokens))
                             );
                             card_col = card_col
-                                .push(text(counts).font(fonts::MONO).size(10.5).color(t.ink_2));
+                                .push(text(counts).font(fonts::MONO).size(12).color(t.ink_2));
                             if !l.error.is_empty() {
-                                card_col = card_col
-                                    .push(text(&l.error).font(fonts::MONO).size(11).color(t.fail));
+                                card_col = card_col.push(
+                                    text(&l.error).font(fonts::MONO).size(12.5).color(t.fail),
+                                );
                             }
                             if log_open && !l.log.is_empty() {
                                 card_col = card_col.push(
                                     container(
                                         text(l.log.join("\n"))
                                             .font(fonts::MONO)
-                                            .size(11)
+                                            .size(12.5)
                                             .color(t.term_text),
                                     )
                                     .padding([6, 8])
@@ -2461,11 +2493,11 @@ fn settings_body<'a>(
                                         "Hook '{hid}' already has a script payload at {hpath}."
                                     ))
                                     .font(fonts::UI_SEMIBOLD)
-                                    .size(12.5)
+                                    .size(14)
                                     .color(t.duck_ink),
                                     row![
                                         button(
-                                            text("Keep existing").font(fonts::UI_MEDIUM).size(11.5)
+                                            text("Keep existing").font(fonts::UI_MEDIUM).size(13)
                                         )
                                         .padding([4, 10])
                                         .style(theme::btn_default)
@@ -2478,7 +2510,7 @@ fn settings_body<'a>(
                                         button(
                                             text("Replace payload")
                                                 .font(fonts::UI_SEMIBOLD)
-                                                .size(11.5)
+                                                .size(13)
                                         )
                                         .padding([4, 10])
                                         .style(theme::btn_primary)
@@ -2503,7 +2535,7 @@ fn settings_body<'a>(
                         content = content.push(
                             text("No hooks configured in hooks.d/.")
                                 .font(fonts::PROSE_ITALIC)
-                                .size(12.5)
+                                .size(14)
                                 .color(t.ink_3),
                         );
                     } else {
@@ -2516,7 +2548,7 @@ fn settings_body<'a>(
                                             row![
                                                 text(&hook.id)
                                                     .font(fonts::MONO_BOLD)
-                                                    .size(12.5)
+                                                    .size(14)
                                                     .color(t.ink),
                                                 badge(
                                                     &hook.state,
@@ -2540,28 +2572,26 @@ fn settings_body<'a>(
                                             if !hook.description.is_empty() {
                                                 text(&hook.description)
                                                     .font(fonts::UI)
-                                                    .size(11.5)
+                                                    .size(13)
                                                     .color(t.ink_2)
                                             } else {
                                                 text(&hook.detail)
                                                     .font(fonts::MONO)
-                                                    .size(11)
+                                                    .size(12.5)
                                                     .color(t.ink_3)
                                             },
                                         ]
                                         .spacing(2)
                                         .width(Fill),
                                         if !hook.enabled && hook.can_toggle {
-                                            button(
-                                                text("Enable").font(fonts::UI_SEMIBOLD).size(11.5),
-                                            )
-                                            .padding([4, 10])
-                                            .style(theme::btn_primary)
-                                            .on_press(Message::EnableHook {
-                                                id: hid,
-                                                replace_payload: None,
-                                            })
-                                            .into()
+                                            button(text("Enable").font(fonts::UI_SEMIBOLD).size(13))
+                                                .padding([4, 10])
+                                                .style(theme::btn_primary)
+                                                .on_press(Message::EnableHook {
+                                                    id: hid,
+                                                    replace_payload: None,
+                                                })
+                                                .into()
                                         } else {
                                             Element::from(space::horizontal().width(0))
                                         },
@@ -2581,19 +2611,16 @@ fn settings_body<'a>(
                         for run in session.hook_runs.iter().rev().take(8) {
                             content = content.push(
                                 row![
-                                    text(&run.id)
-                                        .font(fonts::MONO_MEDIUM)
-                                        .size(11.5)
-                                        .color(t.ink),
+                                    text(&run.id).font(fonts::MONO_MEDIUM).size(13).color(t.ink),
                                     badge(&run.on, t.bg_soft, t.rule_soft, t.ink_2, true),
                                     badge(&run.outcome, t.sky_soft, t.sky, t.sky_ink, true),
                                     text(format!("{}ms", run.ms))
                                         .font(fonts::MONO)
-                                        .size(11)
+                                        .size(12.5)
                                         .color(t.ink_3),
                                     text(run.message.as_deref().unwrap_or(""))
                                         .font(fonts::UI)
-                                        .size(11.5)
+                                        .size(13)
                                         .color(t.ink_2)
                                         .width(Fill),
                                 ]
@@ -2617,29 +2644,29 @@ fn settings_body<'a>(
                                     column![
                                         text("UI text scale (Ctrl/Cmd + = / - / 0)")
                                             .font(fonts::UI_SEMIBOLD)
-                                            .size(12.5)
+                                            .size(14)
                                             .color(t.ink),
                                         text(
                                             "Scales typography and spacing across the whole window."
                                         )
                                         .font(fonts::UI)
-                                        .size(11.5)
+                                        .size(13)
                                         .color(t.ink_3),
                                     ]
                                     .width(Fill),
-                                    button(text("A−").font(fonts::UI_SEMIBOLD).size(12))
+                                    button(text("A−").font(fonts::UI_SEMIBOLD).size(13.5))
                                         .padding([4, 10])
                                         .style(theme::btn_default)
                                         .on_press(Message::AdjustUiScale(-0.05)),
                                     button(
                                         text(format!("{scale_pct}%"))
                                             .font(fonts::MONO_BOLD)
-                                            .size(12)
+                                            .size(13.5)
                                     )
                                     .padding([4, 10])
                                     .style(theme::btn_ghost)
                                     .on_press(Message::ResetUiScale),
-                                    button(text("A+").font(fonts::UI_SEMIBOLD).size(12))
+                                    button(text("A+").font(fonts::UI_SEMIBOLD).size(13.5))
                                         .padding([4, 10])
                                         .style(theme::btn_default)
                                         .on_press(Message::AdjustUiScale(0.05)),
@@ -2650,22 +2677,22 @@ fn settings_body<'a>(
                                 row![
                                     text("Survey theme")
                                         .font(fonts::UI_SEMIBOLD)
-                                        .size(12.5)
+                                        .size(14)
                                         .color(t.ink)
                                         .width(Fill),
-                                    button(text("Auto").font(fonts::UI_MEDIUM).size(12))
+                                    button(text("Auto").font(fonts::UI_MEDIUM).size(13.5))
                                         .padding([4, 11])
                                         .style(theme::btn_pill(
                                             theme_pref == ThemePreference::System,
                                         ))
                                         .on_press(Message::SetTheme(ThemePreference::System)),
-                                    button(text("Day Survey").font(fonts::UI_MEDIUM).size(12))
+                                    button(text("Day Survey").font(fonts::UI_MEDIUM).size(13.5))
                                         .padding([4, 11])
                                         .style(theme::btn_pill(
                                             theme_pref == ThemePreference::Light,
                                         ))
                                         .on_press(Message::SetTheme(ThemePreference::Light)),
-                                    button(text("Night Survey").font(fonts::UI_MEDIUM).size(12))
+                                    button(text("Night Survey").font(fonts::UI_MEDIUM).size(13.5))
                                         .padding([4, 11])
                                         .style(
                                             theme::btn_pill(theme_pref == ThemePreference::Dark,)
@@ -2748,7 +2775,7 @@ fn setting_row_card<'a>(
         row![
             text_input("", val)
                 .font(fonts::MONO)
-                .size(12)
+                .size(13.5)
                 .padding([4, 8])
                 .width(Length::Fixed(168.0))
                 .style(theme::field_input)
@@ -2757,7 +2784,7 @@ fn setting_row_card<'a>(
                         .then_some(move |v| Message::SettingsDraftChanged(k_in.clone(), v))
                 )
                 .on_submit(Message::SettingsSaveRow(key.clone())),
-            button(text("Save").font(fonts::UI_MEDIUM).size(11.5))
+            button(text("Save").font(fonts::UI_MEDIUM).size(13))
                 .padding([4, 9])
                 .style(theme::btn_default)
                 .on_press_maybe((!row_item.locked).then_some(Message::SettingsSaveRow(k_save))),
@@ -2773,14 +2800,14 @@ fn setting_row_card<'a>(
                 row![
                     text(&row_item.key)
                         .font(fonts::MONO_MEDIUM)
-                        .size(12)
+                        .size(13.5)
                         .color(t.ink),
                     badge(&row_item.origin, t.bg_soft, t.rule_soft, t.ink_3, true),
                 ]
                 .spacing(6),
                 text(&row_item.description)
                     .font(fonts::UI)
-                    .size(11.5)
+                    .size(13)
                     .color(t.ink_3),
             ]
             .spacing(2)
@@ -2808,13 +2835,13 @@ fn render_add_mcp_form<'a>(forms: &'a UiForms, t: Tokens) -> Element<'a, Message
         row![
             text("Transport:")
                 .font(fonts::UI_MEDIUM)
-                .size(12)
+                .size(13.5)
                 .color(t.ink_2),
-            button(text("stdio (command)").font(fonts::MONO).size(11.5))
+            button(text("stdio (command)").font(fonts::MONO).size(13))
                 .padding([3, 9])
                 .style(theme::btn_pill(!forms.mcp_http))
                 .on_press(Message::McpFormHttp(false)),
-            button(text("http (remote URL)").font(fonts::MONO).size(11.5))
+            button(text("http (remote URL)").font(fonts::MONO).size(13))
                 .padding([3, 9])
                 .style(theme::btn_pill(forms.mcp_http))
                 .on_press(Message::McpFormHttp(true)),
@@ -2824,14 +2851,14 @@ fn render_add_mcp_form<'a>(forms: &'a UiForms, t: Tokens) -> Element<'a, Message
         row![
             text_input("Server id (e.g. github)", &forms.mcp_id)
                 .font(fonts::MONO)
-                .size(12)
+                .size(13.5)
                 .padding([6, 9])
                 .width(Length::Fixed(180.0))
                 .style(theme::field_input)
                 .on_input(Message::McpFormId),
             text_input("Description (optional)", &forms.mcp_desc)
                 .font(fonts::UI)
-                .size(12)
+                .size(13.5)
                 .padding([6, 9])
                 .width(Fill)
                 .style(theme::field_input)
@@ -2845,7 +2872,7 @@ fn render_add_mcp_form<'a>(forms: &'a UiForms, t: Tokens) -> Element<'a, Message
         form = form.push(
             text_input("https://mcp.example.com/mcp", &forms.mcp_url)
                 .font(fonts::MONO)
-                .size(12)
+                .size(13.5)
                 .padding([6, 9])
                 .style(theme::field_input)
                 .on_input(Message::McpFormUrl),
@@ -2855,14 +2882,14 @@ fn render_add_mcp_form<'a>(forms: &'a UiForms, t: Tokens) -> Element<'a, Message
             row![
                 text_input("Command (e.g. npx)", &forms.mcp_cmd)
                     .font(fonts::MONO)
-                    .size(12)
+                    .size(13.5)
                     .padding([6, 9])
                     .width(Length::Fixed(180.0))
                     .style(theme::field_input)
                     .on_input(Message::McpFormCmd),
                 text_input("Arguments (space-separated)", &forms.mcp_args)
                     .font(fonts::MONO)
-                    .size(12)
+                    .size(13.5)
                     .padding([6, 9])
                     .width(Fill)
                     .style(theme::field_input)
@@ -2874,7 +2901,7 @@ fn render_add_mcp_form<'a>(forms: &'a UiForms, t: Tokens) -> Element<'a, Message
 
     form = form.push(row![
         space::horizontal(),
-        button(text("Save server").font(fonts::UI_SEMIBOLD).size(12))
+        button(text("Save server").font(fonts::UI_SEMIBOLD).size(13.5))
             .padding([5, 12])
             .style(theme::btn_primary)
             .on_press_maybe(can_save.then_some(Message::SaveCustomMcp)),
@@ -2895,7 +2922,7 @@ fn compat_body<'a>(session: &'a SessionState, t: Tokens) -> Element<'a, Message>
     let mut list = column![
         text("quack found skills or slash-command folders from other coding agents. Nothing is loaded until you choose.")
             .font(fonts::PROSE)
-            .size(13.5)
+            .size(15)
             .color(t.ink_2),
     ]
     .spacing(10)
@@ -2905,7 +2932,7 @@ fn compat_body<'a>(session: &'a SessionState, t: Tokens) -> Element<'a, Message>
         list = list.push(
             text("No pending compatible folders to import.")
                 .font(fonts::PROSE_ITALIC)
-                .size(14)
+                .size(15.5)
                 .color(t.ink_3),
         );
     } else {
@@ -2932,7 +2959,7 @@ fn compat_body<'a>(session: &'a SessionState, t: Tokens) -> Element<'a, Message>
                         "Load for this run"
                     })
                     .font(fonts::UI_MEDIUM)
-                    .size(11.5),
+                    .size(13),
                 )
                 .padding([5, 10])
                 .style(theme::btn_default)
@@ -2946,7 +2973,7 @@ fn compat_body<'a>(session: &'a SessionState, t: Tokens) -> Element<'a, Message>
 
             if folder.can_save {
                 btns = btns.push(
-                    button(text("Load & save").font(fonts::UI_SEMIBOLD).size(11.5))
+                    button(text("Load & save").font(fonts::UI_SEMIBOLD).size(13))
                         .padding([5, 11])
                         .style(theme::btn_primary)
                         .on_press_maybe((!busy).then_some(Message::ImportCompat {
@@ -2965,7 +2992,7 @@ fn compat_body<'a>(session: &'a SessionState, t: Tokens) -> Element<'a, Message>
                             badge(scope_lbl, t.bg_soft, t.rule_soft, t.ink_2, true),
                             text(&folder.path)
                                 .font(fonts::MONO)
-                                .size(12)
+                                .size(13.5)
                                 .color(t.ink)
                                 .width(Fill),
                         ]
@@ -3000,10 +3027,10 @@ fn diagnostics_body<'a>(session: &'a SessionState, t: Tokens) -> Element<'a, Mes
                 session.diagnostics_counts.0, session.diagnostics_counts.1
             ))
             .font(fonts::MONO)
-            .size(12)
+            .size(13.5)
             .color(t.ink_2),
             space::horizontal(),
-            button(text("Refresh").font(fonts::UI_MEDIUM).size(12))
+            button(text("Refresh").font(fonts::UI_MEDIUM).size(13.5))
                 .padding([4, 10])
                 .style(theme::btn_default)
                 .on_press(Message::RefreshDiagnostics),
@@ -3017,7 +3044,7 @@ fn diagnostics_body<'a>(session: &'a SessionState, t: Tokens) -> Element<'a, Mes
         list = list.push(
             text("No active LSP diagnostics reported.")
                 .font(fonts::PROSE_ITALIC)
-                .size(14)
+                .size(15.5)
                 .color(t.ink_3),
         );
     } else {
@@ -3033,17 +3060,20 @@ fn diagnostics_body<'a>(session: &'a SessionState, t: Tokens) -> Element<'a, Mes
                         row![
                             text(&item.severity)
                                 .font(fonts::MONO_BOLD)
-                                .size(11.5)
+                                .size(13)
                                 .color(sev_col),
                             text(format!("{}:{}:{}", item.path, item.line, item.column))
                                 .font(fonts::MONO)
-                                .size(11.5)
+                                .size(13)
                                 .color(t.ink_2),
                             space::horizontal(),
-                            text(&item.server).font(fonts::MONO).size(11).color(t.ink_3),
+                            text(&item.server)
+                                .font(fonts::MONO)
+                                .size(12.5)
+                                .color(t.ink_3),
                         ]
                         .spacing(8),
-                        text(&item.message).font(fonts::UI).size(12.5).color(t.ink),
+                        text(&item.message).font(fonts::UI).size(14).color(t.ink),
                     ]
                     .spacing(3),
                 )
@@ -3068,7 +3098,7 @@ fn tasks_body<'a>(
     if session.agents.is_empty() {
         return text("No sub-agent runs in this session yet.")
             .font(fonts::PROSE_ITALIC)
-            .size(14)
+            .size(15.5)
             .color(t.ink_3)
             .into();
     }
@@ -3093,19 +3123,19 @@ fn tasks_body<'a>(
                         status_dot(dot, 7.0),
                         text(&run.agent)
                             .font(fonts::PROSE_SEMIBOLD)
-                            .size(13)
+                            .size(14.5)
                             .color(t.ink)
                             .width(Fill),
                         text(format!("{}c", run.tool_calls))
                             .font(fonts::MONO)
-                            .size(10.5)
+                            .size(12)
                             .color(t.ink_3),
                     ]
                     .spacing(6)
                     .align_y(Alignment::Center),
                     text(&run.description)
                         .font(fonts::UI)
-                        .size(11.5)
+                        .size(13)
                         .color(t.ink_3)
                         .wrapping(text::Wrapping::None),
                 ]
@@ -3139,17 +3169,17 @@ fn tasks_body<'a>(
             status_dot(dot, 8.0),
             text(format!("{} ({})", run.agent, run.id))
                 .font(fonts::PROSE_SEMIBOLD)
-                .size(15.5)
+                .size(17)
                 .color(t.ink),
             badge(status_lbl, t.bg_soft, t.rule_soft, t.ink_2, true),
             space::horizontal(),
-            text(&run.model).font(fonts::MONO).size(11.5).color(t.ink_3),
+            text(&run.model).font(fonts::MONO).size(13).color(t.ink_3),
         ]
         .spacing(8)
         .align_y(Alignment::Center),
         text(&run.description)
             .font(fonts::PROSE)
-            .size(13.5)
+            .size(15)
             .color(t.ink_2),
     ]
     .spacing(8)
@@ -3159,7 +3189,7 @@ fn tasks_body<'a>(
         detail = detail.push(
             text(&run.summary)
                 .font(fonts::MONO)
-                .size(11.5)
+                .size(13)
                 .color(t.sky_ink),
         );
     }
@@ -3178,7 +3208,14 @@ fn tasks_body<'a>(
                 }
                 _ => format!("{mark} {}", step.summary),
             };
-            detail = detail.push(text(line).font(fonts::MONO).size(11.5).color(col));
+            detail = detail.push(
+                text(line)
+                    .font(fonts::MONO)
+                    .size(13)
+                    .color(col)
+                    .width(Fill)
+                    .wrapping(text::Wrapping::WordOrGlyph),
+            );
         }
     }
 
@@ -3188,7 +3225,7 @@ fn tasks_body<'a>(
             row![
                 kicker("AGENT REPORT", t.sky_ink),
                 space::horizontal(),
-                button(text("Copy report").font(fonts::UI_MEDIUM).size(11))
+                button(text("Copy report").font(fonts::UI_MEDIUM).size(12.5))
                     .padding([2, 8])
                     .style(theme::btn_ghost)
                     .on_press(Message::CopyText(
@@ -3202,7 +3239,7 @@ fn tasks_body<'a>(
             container(
                 text(&run.text)
                     .font(fonts::PROSE)
-                    .size(13.5)
+                    .size(15)
                     .line_height(1.5)
                     .color(t.ink),
             )
@@ -3232,10 +3269,10 @@ fn doctor_body<'a>(session: &'a SessionState, t: Tokens) -> Element<'a, Message>
         row![
             text("Config layers, providers, and runtime readiness:")
                 .font(fonts::UI)
-                .size(12.5)
+                .size(14)
                 .color(t.ink_2)
                 .width(Fill),
-            button(text("Re-run doctor").font(fonts::UI_MEDIUM).size(12))
+            button(text("Re-run doctor").font(fonts::UI_MEDIUM).size(13.5))
                 .padding([5, 10])
                 .style(theme::btn_default)
                 .on_press(Message::RunDoctor),
@@ -3257,17 +3294,17 @@ fn doctor_body<'a>(session: &'a SessionState, t: Tokens) -> Element<'a, Message>
                 row![
                     text(lbl)
                         .font(fonts::MONO_BOLD)
-                        .size(11.5)
+                        .size(13)
                         .color(col)
                         .width(Length::Fixed(48.0)),
                     column![
                         text(&check.name)
                             .font(fonts::UI_SEMIBOLD)
-                            .size(13)
+                            .size(14.5)
                             .color(t.ink),
                         text(&check.detail)
                             .font(fonts::MONO)
-                            .size(11.5)
+                            .size(13)
                             .color(t.ink_2),
                     ]
                     .spacing(2)
@@ -3292,13 +3329,13 @@ fn instructions_body<'a>(session: &'a SessionState, t: Tokens) -> Element<'a, Me
         row![
             text("Instruction files included in the model's context:")
                 .font(fonts::UI)
-                .size(12.5)
+                .size(14)
                 .color(t.ink_2)
                 .width(Fill),
             button(
                 text("Create / update AGENTS.md")
                     .font(fonts::UI_MEDIUM)
-                    .size(12)
+                    .size(13.5)
             )
             .padding([5, 10])
             .style(theme::btn_primary)
@@ -3313,7 +3350,7 @@ fn instructions_body<'a>(session: &'a SessionState, t: Tokens) -> Element<'a, Me
         list = list.push(
             text("No instruction files loaded for this workspace.")
                 .font(fonts::PROSE_ITALIC)
-                .size(14)
+                .size(15.5)
                 .color(t.ink_3),
         );
     } else {
@@ -3324,7 +3361,7 @@ fn instructions_body<'a>(session: &'a SessionState, t: Tokens) -> Element<'a, Me
                         row![
                             text(&f.source)
                                 .font(fonts::MONO_BOLD)
-                                .size(12.5)
+                                .size(14)
                                 .color(t.sky_ink),
                             space::horizontal(),
                             badge(
@@ -3340,7 +3377,7 @@ fn instructions_body<'a>(session: &'a SessionState, t: Tokens) -> Element<'a, Me
                             ),
                             text(format!("~{} tok", f.tokens))
                                 .font(fonts::MONO)
-                                .size(11)
+                                .size(12.5)
                                 .color(t.ink_3),
                         ]
                         .spacing(8),
@@ -3350,7 +3387,7 @@ fn instructions_body<'a>(session: &'a SessionState, t: Tokens) -> Element<'a, Me
                             f.text.clone()
                         })
                         .font(fonts::MONO)
-                        .size(11.5)
+                        .size(13)
                         .color(t.ink_2),
                     ]
                     .spacing(6),
@@ -3373,10 +3410,10 @@ fn profiles_body<'a>(session: &'a SessionState, t: Tokens) -> Element<'a, Messag
         row![
             text("Profiles shape the system prompt and tool schemas for each model family.")
                 .font(fonts::UI)
-                .size(12.5)
+                .size(14)
                 .color(t.ink_2)
                 .width(Fill),
-            button(text("Reset to auto").font(fonts::UI_MEDIUM).size(12))
+            button(text("Reset to auto").font(fonts::UI_MEDIUM).size(13.5))
                 .padding([5, 10])
                 .style(theme::btn_default)
                 .on_press(Message::SelectProfile("auto".to_owned())),
@@ -3395,7 +3432,7 @@ fn profiles_body<'a>(session: &'a SessionState, t: Tokens) -> Element<'a, Messag
                     row![
                         column![
                             row![
-                                text(&p.id).font(fonts::MONO_BOLD).size(13).color(t.ink),
+                                text(&p.id).font(fonts::MONO_BOLD).size(14.5).color(t.ink),
                                 if is_active {
                                     badge(
                                         if *forced { "active (forced)" } else { "active" },
@@ -3411,19 +3448,22 @@ fn profiles_body<'a>(session: &'a SessionState, t: Tokens) -> Element<'a, Messag
                                 },
                             ]
                             .spacing(8),
-                            text(&p.description).font(fonts::UI).size(12).color(t.ink_2),
+                            text(&p.description)
+                                .font(fonts::UI)
+                                .size(13.5)
+                                .color(t.ink_2),
                             text(format!(
                                 "edit_format: {} · {} tools",
                                 p.edit_format,
                                 p.tools.len()
                             ))
                             .font(fonts::MONO)
-                            .size(11)
+                            .size(12.5)
                             .color(t.ink_3),
                         ]
                         .spacing(3)
                         .width(Fill),
-                        button(text("Use").font(fonts::UI_SEMIBOLD).size(12))
+                        button(text("Use").font(fonts::UI_SEMIBOLD).size(13.5))
                             .padding([5, 11])
                             .style(if is_active {
                                 theme::btn_default
@@ -3444,7 +3484,7 @@ fn profiles_body<'a>(session: &'a SessionState, t: Tokens) -> Element<'a, Messag
         list = list.push(
             text("Loading profiles…")
                 .font(fonts::PROSE_ITALIC)
-                .size(14)
+                .size(15.5)
                 .color(t.ink_3),
         );
     }
@@ -3459,7 +3499,7 @@ fn rewind_body<'a>(session: &'a SessionState, t: Tokens) -> Element<'a, Message>
     let mut list = column![
         text("Choose a previous prompt checkpoint to rewind conversation history, files, or both.")
             .font(fonts::UI)
-            .size(12.5)
+            .size(14)
             .color(t.ink_2),
     ]
     .spacing(8)
@@ -3469,14 +3509,14 @@ fn rewind_body<'a>(session: &'a SessionState, t: Tokens) -> Element<'a, Message>
         list = list.push(
             text("No rewind checkpoints available yet.")
                 .font(fonts::PROSE_ITALIC)
-                .size(14)
+                .size(15.5)
                 .color(t.ink_3),
         );
     } else {
         for pt in &session.rewind_points {
             let back = pt.back;
             let mut r = row![
-                button(text("Conversation").font(fonts::UI_MEDIUM).size(11.5))
+                button(text("Conversation").font(fonts::UI_MEDIUM).size(13))
                     .padding([4, 9])
                     .style(theme::btn_default)
                     .on_press(Message::RewindTo {
@@ -3488,7 +3528,7 @@ fn rewind_body<'a>(session: &'a SessionState, t: Tokens) -> Element<'a, Message>
             .spacing(6);
             if !pt.files.is_empty() {
                 r = r.push(
-                    button(text("Files only").font(fonts::UI_MEDIUM).size(11.5))
+                    button(text("Files only").font(fonts::UI_MEDIUM).size(13))
                         .padding([4, 9])
                         .style(theme::btn_default)
                         .on_press(Message::RewindTo {
@@ -3498,7 +3538,7 @@ fn rewind_body<'a>(session: &'a SessionState, t: Tokens) -> Element<'a, Message>
                         }),
                 );
                 r = r.push(
-                    button(text("Both").font(fonts::UI_SEMIBOLD).size(11.5))
+                    button(text("Both").font(fonts::UI_SEMIBOLD).size(13))
                         .padding([4, 10])
                         .style(theme::btn_primary)
                         .on_press(Message::RewindTo {
@@ -3514,17 +3554,17 @@ fn rewind_body<'a>(session: &'a SessionState, t: Tokens) -> Element<'a, Message>
                     column![
                         text(format!("#{back} · {}", pt.text))
                             .font(fonts::PROSE)
-                            .size(13.5)
+                            .size(15)
                             .color(t.ink),
                         if !pt.files.is_empty() {
                             text(format!("Modified since: {}", pt.files.join(", ")))
                                 .font(fonts::MONO)
-                                .size(11)
+                                .size(12.5)
                                 .color(t.ink_3)
                         } else {
                             text("No file changes since this prompt.")
                                 .font(fonts::MONO)
-                                .size(11)
+                                .size(12.5)
                                 .color(t.ink_3)
                         },
                         r,

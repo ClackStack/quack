@@ -252,21 +252,64 @@ describe('describeJob', () => {
 		});
 	});
 
-	it('identifies plan-ready and missing-model jobs cleanly', () => {
+	it('identifies missing-model jobs', () => {
 		const noModel = makeSession(1, { model: null });
 		expect(describeJob(noModel)).toMatchObject({
 			category: 'input',
 			statusLabel: 'Choose model',
 			actionTarget: 'providers'
 		});
+	});
 
+	it('keeps checklist progress separate from review and counts only fresh pending steps', () => {
 		const planned = makeSession(2);
+		const usage = { prompt_tokens: 100, completion_tokens: 20 };
 		planned.onEvent({ event: 'mode_changed', work_mode: 'plan', approvals: 'ask' });
-		planned.onEvent({ event: 'plan', checklist: '[ ] step 1\n[ ] step 2' });
+		planned.onEvent({ event: 'turn_started', turn: 1 });
+		planned.onEvent({ event: 'plan', checklist: '[x] step 1\n[ ] step 2' });
+		planned.onEvent({ event: 'turn_complete', turn: 1, usage });
+		expect(describeJob(planned)).toMatchObject({
+			category: 'ready',
+			statusLabel: 'Ready',
+			planDone: 1,
+			planTotal: 2
+		});
+
+		planned.onEvent({ event: 'turn_started', turn: 2 });
+		planned.onEvent({ event: 'plan', checklist: '[x] step 1\n[ ] revised step 2' });
+		planned.onEvent({ event: 'plan_submitted', turn: 2 });
+		expect(describeJob(planned).statusLabel).toBe('Working');
+		planned.onEvent({ event: 'turn_complete', turn: 2, usage });
 		expect(describeJob(planned)).toMatchObject({
 			category: 'input',
 			statusLabel: 'Plan ready',
-			detail: '2 steps waiting for review.'
+			detail: '1 step waiting for review.',
+			planDone: 1,
+			planTotal: 2
+		});
+		planned.onEvent({ event: 'mode_changed', work_mode: 'edit', approvals: 'ask' });
+		expect(describeJob(planned).statusLabel).toBe('Ready');
+	});
+
+	it.each([
+		{ label: 'no checklist', checklist: '', fresh: false, total: 0 },
+		{ label: 'a stale checklist', checklist: '[ ] earlier step', fresh: false, total: 1 },
+		{ label: 'a finished checklist', checklist: '[x] finished step', fresh: true, total: 1 }
+	])('shows generic review with $label', ({ checklist, fresh, total }) => {
+		const planned = makeSession(2);
+		planned.onEvent({ event: 'mode_changed', work_mode: 'plan', approvals: 'ask' });
+		if (checklist && !fresh) planned.onEvent({ event: 'plan', checklist });
+		planned.onEvent({ event: 'turn_started', turn: 1 });
+		if (fresh) planned.onEvent({ event: 'plan', checklist });
+		planned.onEvent({ event: 'plan_submitted', turn: 1 });
+		planned.onEvent({
+			event: 'turn_complete', turn: 1, usage: { prompt_tokens: 100, completion_tokens: 20 }
+		});
+		expect(describeJob(planned)).toMatchObject({
+			category: 'input',
+			statusLabel: 'Plan ready',
+			detail: 'Plan ready for review.',
+			planTotal: total
 		});
 	});
 

@@ -416,13 +416,16 @@ function classifyJob(
 		};
 	}
 
-	if (session.workMode === 'plan' && ctx.planTotal > 0) {
+	if (session.planReviewReady) {
+		const steps = session.planReviewSteps?.length ?? 0;
 		return {
 			...base,
 			category: 'input',
 			statusLabel: 'Plan ready',
 			compactStatus: 'plan ready',
-			detail: `${ctx.planTotal} step${ctx.planTotal === 1 ? '' : 's'} waiting for review.`,
+			detail: steps > 0
+				? `${steps} step${steps === 1 ? '' : 's'} waiting for review.`
+				: 'Plan ready for review.',
 			actionLabel: 'Review plan',
 			actionTarget: 'workspace'
 		};

@@ -2,6 +2,10 @@
 
 Milestones are ordered by dependency and value. Each has **exit criteria** that must pass on **Linux, macOS and Windows** in CI before moving on. Dates are left out on purpose; scope is what's fixed.
 
+## Explicit plan review — 2026-11-29
+
+- Plan mode now offers review in the TUI and both desktop clients only for an explicitly submitted plan. Ordinary answers stay in Plan mode without a review prompt, even if an earlier checklist is still visible. Both prose and checklist plans work, and planner evals only auto-accept a submission.
+
 ## Desktop polish, TUI parity & standalone build fix — 2026-11-28
 
 - Fixed horizontal overflow in both desktop sidebar tabs, removed duplicate rows for the open job, and labeled distinct same-title jobs. Separated the progress wake and dots from the duck in both plan views. Added a numbered Inline / Side by side dialog for each file's recorded edits, and fixed rendering of replayed chat with punctuated Markdown fence names, repeated list entries, or stray dividers.

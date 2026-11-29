@@ -24,7 +24,7 @@ fn main() -> iced::Result {
         .font(assets::FONT_BITTER_ITALIC)
         .font(assets::FONT_SPLINE_MONO)
         .window(window::Settings {
-            size: Size::new(1360.0, 860.0),
+            size: Size::new(1480.0, 900.0),
             min_size: Some(Size::new(720.0, 480.0)),
             icon: assets::window_icon(),
             ..window::Settings::default()

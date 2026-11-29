@@ -922,18 +922,21 @@ impl App {
     /// Keys for the plan review bar. Returns whether it used the key; typing goes on to
     /// the input, and Enter with text sends it as the revision.
     pub(super) fn on_review_key(&mut self, key: KeyEvent) -> bool {
-        let Some(selected) = self.review else {
+        if self.review.is_none() {
+            return false;
+        }
+        let choices = self.review_choices();
+        let Some(review) = &mut self.review else {
             return false;
         };
-        let choices = self.review_choices();
         let typing = !self.input.is_empty();
         let pick = match key.code {
             KeyCode::Up if key.modifiers.is_empty() => {
-                self.review = Some(selected.saturating_sub(1));
+                review.selected = review.selected.saturating_sub(1);
                 return true;
             }
             KeyCode::Down if key.modifiers.is_empty() => {
-                self.review = Some((selected + 1).min(choices.len() - 1));
+                review.selected = (review.selected + 1).min(choices.len() - 1);
                 return true;
             }
             KeyCode::Char(c @ '1'..='9') if !typing && key.modifiers.is_empty() => {
@@ -943,7 +946,7 @@ impl App {
                 }
                 i
             }
-            KeyCode::Enter if !typing => selected,
+            KeyCode::Enter if !typing => review.selected,
             KeyCode::Esc if !typing => choices.len() - 1,
             _ => return false,
         };

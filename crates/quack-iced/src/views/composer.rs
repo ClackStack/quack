@@ -20,6 +20,8 @@ use crate::session::SessionState;
 use crate::theme::{self, NoticeTone, Tokens};
 use crate::widgets::{TipPosition, double_rule, status_dot, tip};
 
+pub const COMPOSER_EDITOR_ID: &str = "quack-composer-editor";
+
 pub fn view<'a>(
     session: &'a SessionState,
     forms: &'a UiForms,
@@ -31,31 +33,35 @@ pub fn view<'a>(
     let disabled = session.closed || session.starting || session.trust.is_some();
     let can_send = !disabled && !busy && session.current_model.is_some();
 
-    let mut stack_col = column![].spacing(8).width(Fill);
+    // Group all conditional above-composer banners into a single always-present
+    // slot so appearing/disappearing banners never shift `composer_card`'s child
+    // index and drop `text_editor` focus during iced's positional `Tree::diff`.
+    let mut top_banners = column![].spacing(8).width(Fill);
+    let mut has_banners = false;
 
-    // Plan-ready acceptance bar when Plan mode finishes a turn.
-    if session.plan_review_ready && session.work_mode == WorkMode::Plan && !busy {
+    // Plan-ready acceptance bar after an explicit submission finishes.
+    if session.plan_review.is_some() && session.work_mode == WorkMode::Plan && !busy {
         let bar = container(
             row![
                 status_dot(t.duck, 8.0),
                 text("Plan ready for review.")
                     .font(fonts::PROSE_SEMIBOLD)
-                    .size(13.5)
+                    .size(15)
                     .color(t.duck_ink)
                     .width(Fill),
-                button(text("Accept plan").font(fonts::UI_SEMIBOLD).size(12.5))
+                button(text("Accept plan").font(fonts::UI_SEMIBOLD).size(14))
                     .padding([5, 12])
                     .style(theme::btn_primary)
                     .on_press(Message::AcceptPlan(false)),
                 button(
                     text("Accept & clear context")
                         .font(fonts::UI_MEDIUM)
-                        .size(12)
+                        .size(13.5)
                 )
                 .padding([5, 10])
                 .style(theme::btn_default)
                 .on_press(Message::AcceptPlan(true)),
-                button(text("Return to Edit").font(fonts::UI_MEDIUM).size(12))
+                button(text("Return to Edit").font(fonts::UI_MEDIUM).size(13.5))
                     .padding([5, 10])
                     .style(theme::btn_ghost)
                     .on_press(Message::ExitPlanMode),
@@ -66,18 +72,15 @@ pub fn view<'a>(
         .padding([8, 12])
         .width(Fill)
         .style(theme::notice_box(NoticeTone::Warn));
-        stack_col = stack_col.push(bar);
+        top_banners = top_banners.push(bar);
+        has_banners = true;
     }
 
     // Action error strip (recoverable IPC / command errors).
     if let Some(err) = &session.action_error {
         let bar = container(
             row![
-                text(err)
-                    .font(fonts::UI)
-                    .size(12.5)
-                    .color(t.fail)
-                    .width(Fill),
+                text(err).font(fonts::UI).size(14).color(t.fail).width(Fill),
                 button(icons::close(12.0, Some(t.fail)))
                     .padding([3, 6])
                     .style(theme::btn_ghost)
@@ -89,13 +92,89 @@ pub fn view<'a>(
         .padding([7, 12])
         .width(Fill)
         .style(theme::notice_box(NoticeTone::Error));
-        stack_col = stack_col.push(bar);
+        top_banners = top_banners.push(bar);
+        has_banners = true;
     }
 
     // Inline slash-command, `@file#symbol`, or `@file` suggestion bar.
     let draft_text = session.draft.text();
     if let Some(suggestions) = build_suggestions(&draft_text, session, t) {
-        stack_col = stack_col.push(suggestions);
+        top_banners = top_banners.push(suggestions);
+        has_banners = true;
+    }
+
+    // Inline approvals selector popup (when opened from the Approvals pill).
+    if forms.approvals_picker_open {
+        let mut strip = row![
+            text("Approvals:")
+                .font(fonts::UI_SEMIBOLD)
+                .size(13.5)
+                .color(t.ink_2),
+            tip(
+                button(text("Ask").font(fonts::UI_MEDIUM).size(13.5))
+                    .padding([4, 10])
+                    .style(theme::btn_pill(session.approvals == ApprovalPolicy::Ask))
+                    .on_press(Message::SetApprovalPolicy(ApprovalPolicy::Ask)),
+                "Ask before unapproved edits and commands",
+                TipPosition::Top,
+            ),
+            tip(
+                button(text("Allow").font(fonts::UI_MEDIUM).size(13.5))
+                    .padding([4, 10])
+                    .style(theme::btn_pill(session.approvals == ApprovalPolicy::Allow))
+                    .on_press(Message::SetApprovalPolicy(ApprovalPolicy::Allow)),
+                "Auto-approve eligible edits and commands inside the OS sandbox",
+                TipPosition::Top,
+            ),
+            tip(
+                button(text("YOLO").font(fonts::UI_SEMIBOLD).size(13.5))
+                    .padding([4, 10])
+                    .style(if session.approvals == ApprovalPolicy::Yolo {
+                        theme::btn_pill_tone(NoticeTone::Error)
+                    } else {
+                        theme::btn_pill_tone(NoticeTone::Info)
+                    })
+                    .on_press(Message::SetApprovalPolicy(ApprovalPolicy::Yolo)),
+                "Auto-approve edits and commands without the OS sandbox (Plan & deny rules still apply)",
+                TipPosition::Top,
+            ),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center);
+
+        if matches!(
+            session.approvals,
+            ApprovalPolicy::AutoEdit | ApprovalPolicy::ReadOnly
+        ) {
+            let active_policy = session.approvals;
+            strip = strip.push(
+                button(
+                    text(active_policy.label())
+                        .font(fonts::UI_MEDIUM)
+                        .size(13.5),
+                )
+                .padding([4, 10])
+                .style(theme::btn_pill(true))
+                .on_press(Message::SetApprovalPolicy(active_policy)),
+            );
+        }
+
+        top_banners = top_banners.push(
+            container(
+                column![
+                    strip.wrap(),
+                    text("Plan mode and deny rules still hold; YOLO runs commands without the OS sandbox.")
+                        .font(fonts::UI)
+                        .size(12.5)
+                        .color(t.ink_3),
+                ]
+                .spacing(6),
+            )
+            .padding([8, 12])
+            .width(Fill)
+            .style(theme::raised_card),
+        );
+        has_banners = true;
     }
 
     // Inline thinking-level selector popup (when opened from the thinking pill).
@@ -103,9 +182,9 @@ pub fn view<'a>(
         let mut strip = row![
             text("Thinking effort:")
                 .font(fonts::UI_SEMIBOLD)
-                .size(12)
+                .size(13.5)
                 .color(t.ink_2),
-            button(text("Default").font(fonts::UI_MEDIUM).size(12))
+            button(text("Default").font(fonts::UI_MEDIUM).size(13.5))
                 .padding([4, 10])
                 .style(theme::btn_pill(session.reasoning_effort.is_none()))
                 .on_press(Message::SetReasoningEffort(None)),
@@ -116,19 +195,20 @@ pub fn view<'a>(
         for level in &session.reasoning_efforts {
             let active = session.reasoning_effort.as_deref() == Some(level.as_str());
             strip = strip.push(
-                button(text(level).font(fonts::UI_MEDIUM).size(12))
+                button(text(level).font(fonts::UI_MEDIUM).size(13.5))
                     .padding([4, 10])
                     .style(theme::btn_pill(active))
                     .on_press(Message::SetReasoningEffort(Some(level.clone()))),
             );
         }
 
-        stack_col = stack_col.push(
+        top_banners = top_banners.push(
             container(strip.wrap())
                 .padding([8, 12])
                 .width(Fill)
                 .style(theme::raised_card),
         );
+        has_banners = true;
     }
 
     // Attached files / images chips row.
@@ -152,7 +232,8 @@ pub fn view<'a>(
                 t,
             ));
         }
-        stack_col = stack_col.push(chips.wrap());
+        top_banners = top_banners.push(chips.wrap());
+        has_banners = true;
     }
 
     // Raised paper composer card containing Bitter text_editor + circular Send/Stop button.
@@ -166,10 +247,15 @@ pub fn view<'a>(
         "Write field notes, ask a question, or type / for commands, @file#symbol for references… (Enter sends, Shift+Enter newline)"
     };
 
+    let keep_focus_on_esc = busy
+        || forms.approvals_picker_open
+        || forms.thinking_picker_open
+        || forms.inline_rewind_item.is_some();
     let editor = text_editor(&session.draft)
+        .id(COMPOSER_EDITOR_ID)
         .placeholder(placeholder)
         .font(fonts::PROSE)
-        .size(15)
+        .size(16.5)
         .padding([6, 8])
         .height(Length::Fixed(72.0))
         .on_action(Message::DraftAction)
@@ -179,6 +265,8 @@ pub fn view<'a>(
                 Some(text_editor::Binding::Enter) if !modifiers.shift() && !modifiers.alt() => {
                     Some(text_editor::Binding::Custom(Message::SubmitPrompt))
                 }
+                // Let Esc interrupt an active turn or close inline pickers without dropping focus.
+                Some(text_editor::Binding::Unfocus) if keep_focus_on_esc => None,
                 binding => binding,
             }
         })
@@ -211,7 +299,7 @@ pub fn view<'a>(
             row![
                 text(format_duration_ms(elapsed_ms))
                     .font(fonts::MONO)
-                    .size(11.5)
+                    .size(13)
                     .color(t.ink_3),
                 stop_btn,
             ]
@@ -254,11 +342,18 @@ pub fn view<'a>(
     .width(Fill)
     .style(theme::raised_card);
 
-    stack_col = stack_col.push(composer_card);
-
     // Per-session control strip right underneath the composer card (matching TUI & DESIGN.md).
     let controls = control_strip(session, disabled, busy, t);
-    stack_col = stack_col.push(controls);
+
+    let top_slot = container(top_banners).width(Fill).padding(Padding {
+        bottom: if has_banners { 8.0 } else { 0.0 },
+        ..Padding::ZERO
+    });
+    let composer_slot = container(composer_card).width(Fill).padding(Padding {
+        bottom: 8.0,
+        ..Padding::ZERO
+    });
+    let stack_col = column![top_slot, composer_slot, controls].width(Fill);
 
     let inner = center_x(
         container(stack_col)
@@ -300,17 +395,35 @@ fn control_strip<'a>(
         WorkMode::Plan => "Mode: Plan",
     };
 
-    let next_approval = match session.approvals {
-        ApprovalPolicy::Ask => ApprovalPolicy::Allow,
-        _ => ApprovalPolicy::Ask,
+    let approval_label = match session.approvals {
+        ApprovalPolicy::Yolo => "Approvals: YOLO".to_owned(),
+        other if session.sandbox_off => format!("Approvals: {} · no sandbox", other.label()),
+        other => format!("Approvals: {}", other.label()),
     };
-    let approval_label = format!("Approvals: {}", session.approvals.label());
 
     let model_label = session.current_model.as_deref().unwrap_or("Choose model…");
 
+    let approvals_btn: Element<'a, Message> = match session.approvals {
+        ApprovalPolicy::Yolo => button(text(approval_label).font(fonts::UI_SEMIBOLD).size(13.5))
+            .padding([4, 11])
+            .style(theme::btn_pill_tone(NoticeTone::Error))
+            .on_press_maybe((!disabled).then_some(Message::ToggleApprovalsPicker))
+            .into(),
+        ApprovalPolicy::Ask => button(text(approval_label).font(fonts::UI_MEDIUM).size(13.5))
+            .padding([4, 11])
+            .style(theme::btn_pill(false))
+            .on_press_maybe((!disabled).then_some(Message::ToggleApprovalsPicker))
+            .into(),
+        _ => button(text(approval_label).font(fonts::UI_MEDIUM).size(13.5))
+            .padding([4, 11])
+            .style(theme::btn_pill(true))
+            .on_press_maybe((!disabled).then_some(Message::ToggleApprovalsPicker))
+            .into(),
+    };
+
     let mut left_controls = row![
         tip(
-            button(text(mode_label).font(fonts::UI_MEDIUM).size(12))
+            button(text(mode_label).font(fonts::UI_MEDIUM).size(13.5))
                 .padding([4, 11])
                 .style(theme::btn_pill(session.work_mode == WorkMode::Plan))
                 .on_press_maybe((!disabled).then_some(Message::SetWorkMode(next_work))),
@@ -318,11 +431,8 @@ fn control_strip<'a>(
             TipPosition::Top,
         ),
         tip(
-            button(text(approval_label).font(fonts::UI_MEDIUM).size(12))
-                .padding([4, 11])
-                .style(theme::btn_pill(session.approvals != ApprovalPolicy::Ask))
-                .on_press_maybe((!disabled).then_some(Message::SetApprovalPolicy(next_approval))),
-            "Toggle Ask / Allow approvals (Ctrl+Y)",
+            approvals_btn,
+            "Choose approval policy: Ask, Allow, or YOLO (Ctrl+Y toggles Ask/Allow)",
             TipPosition::Top,
         ),
         tip(
@@ -340,7 +450,7 @@ fn control_strip<'a>(
                     ),
                     text(model_label)
                         .font(fonts::MONO)
-                        .size(11.5)
+                        .size(13)
                         .wrapping(text::Wrapping::None),
                 ]
                 .spacing(6)
@@ -362,7 +472,7 @@ fn control_strip<'a>(
                 button(
                     text(format!("small: {}", short_model_name(small)))
                         .font(fonts::MONO)
-                        .size(10.5),
+                        .size(12),
                 )
                 .padding([3, 8])
                 .style(theme::btn_ghost)
@@ -376,7 +486,7 @@ fn control_strip<'a>(
                 button(
                     text(format!("planner: {}", short_model_name(planner)))
                         .font(fonts::MONO)
-                        .size(10.5),
+                        .size(12),
                 )
                 .padding([3, 8])
                 .style(theme::btn_ghost)
@@ -393,7 +503,7 @@ fn control_strip<'a>(
             None => "Thinking: default".to_owned(),
         };
         left_controls = left_controls.push(tip(
-            button(text(effort_label).font(fonts::UI_MEDIUM).size(12))
+            button(text(effort_label).font(fonts::UI_MEDIUM).size(13.5))
                 .padding([4, 10])
                 .style(theme::btn_pill(session.reasoning_effort.is_some()))
                 .on_press_maybe((!disabled).then_some(Message::ToggleThinkingPicker)),
@@ -417,7 +527,7 @@ fn control_strip<'a>(
     };
 
     let right_chip = tip(
-        button(text(ctx_label).font(fonts::MONO).size(11.5))
+        button(text(ctx_label).font(fonts::MONO).size(13))
             .padding([4, 10])
             .style(theme::btn_pill(ctx_near))
             .on_press_maybe((!disabled).then_some(Message::OpenModal(ModalKind::Context))),
@@ -461,7 +571,10 @@ fn build_suggestions<'a>(
                 "Review & import compatible skills/commands folders",
             ),
             ("sandbox", "Toggle OS sandbox for this session"),
-            ("yolo", "Auto-approve all tool calls for this session"),
+            (
+                "yolo",
+                "Toggle YOLO mode (auto-approve without the OS sandbox; `/yolo off` restores)",
+            ),
             ("doctor", "Run environment checks"),
             ("diagnostics", "Show LSP diagnostics"),
             ("tasks", "Inspect sub-agent runs"),
@@ -500,7 +613,7 @@ fn build_suggestions<'a>(
         for (cmd, desc) in matches.into_iter().take(8) {
             let insert = cmd.clone();
             list = list.push(tip(
-                button(text(cmd).font(fonts::MONO).size(11.5).color(t.sky_ink))
+                button(text(cmd).font(fonts::MONO).size(13).color(t.sky_ink))
                     .padding([4, 9])
                     .style(theme::btn_default)
                     .on_press(Message::InsertSlash(insert)),
@@ -547,9 +660,9 @@ fn build_suggestions<'a>(
                             row![
                                 text(format!("#{}", sym.name))
                                     .font(fonts::MONO_MEDIUM)
-                                    .size(11.5)
+                                    .size(13)
                                     .color(t.sky_ink),
-                                text(&sym.kind).font(fonts::MONO).size(10).color(t.ink_3),
+                                text(&sym.kind).font(fonts::MONO).size(11.5).color(t.ink_3),
                             ]
                             .spacing(5)
                             .align_y(Alignment::Center),
@@ -593,7 +706,7 @@ fn build_suggestions<'a>(
                     button(
                         text(format!("@{f}"))
                             .font(fonts::MONO)
-                            .size(11.5)
+                            .size(13)
                             .color(t.sky_ink),
                     )
                     .padding([4, 9])
@@ -617,7 +730,7 @@ fn build_suggestions<'a>(
 fn attachment_chip<'a>(label: String, on_remove: Message, t: Tokens) -> Element<'a, Message> {
     container(
         row![
-            text(label).font(fonts::MONO).size(11.5).color(t.sky_ink),
+            text(label).font(fonts::MONO).size(13).color(t.sky_ink),
             button(icons::close(11.0, Some(t.ink_3)))
                 .padding(2)
                 .style(theme::btn_ghost)

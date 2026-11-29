@@ -321,73 +321,95 @@ describe('work mode and approvals', () => {
 		expect(session.workMode).toBe('edit');
 		expect(session.approvals).toBe('read-only');
 	});
-	it('only marks planReviewReady for unfinished follow-up plans, not finished or executed ones', async () => {
+	it('requires an explicit submission and matching completion, independently of checklist progress', async () => {
 		const { session } = fixture();
 		const usage = { prompt_tokens: 10, completion_tokens: 5 };
 		session.onEvent({ event: 'mode_changed', work_mode: 'plan', approvals: 'ask' });
 
-		// Initial planning turn with pending steps opens review.
 		session.onEvent({ event: 'turn_started', turn: 1 });
-		session.onEvent({ event: 'plan', checklist: '[ ] step 1\n[ ] step 2' });
+		session.onEvent({ event: 'assistant_delta', text: 'I read the current docs.' });
 		session.onEvent({ event: 'turn_complete', turn: 1, usage });
-		expect(session.planReviewReady).toBe(true);
-
-		// Accepting and executing the plan to completion clears review.
-		await session.acceptPlan();
 		expect(session.planReviewReady).toBe(false);
-		session.onEvent({ event: 'mode_changed', work_mode: 'edit', approvals: 'ask' });
+
 		session.onEvent({ event: 'turn_started', turn: 2 });
-		session.onEvent({ event: 'plan', checklist: '[x] step 1\n[x] step 2' });
+		session.onEvent({ event: 'plan', checklist: '[ ] step 1\n[ ] step 2' });
+		session.onEvent({ event: 'plan_submitted', turn: 1 });
 		session.onEvent({ event: 'turn_complete', turn: 2, usage });
 		expect(session.planReviewReady).toBe(false);
 
-		// Switching back to Plan mode with a finished plan does not show review.
-		session.onEvent({ event: 'mode_changed', work_mode: 'plan', approvals: 'ask' });
-		expect(session.planReviewReady).toBe(false);
-
-		// Follow-up check turn with no new pending steps does not show review.
 		session.onEvent({ event: 'turn_started', turn: 3 });
+		session.onEvent({ event: 'plan', checklist: '[x] step 1\n[ ] step 2' });
+		session.onEvent({ event: 'plan_submitted', turn: 3 });
+		session.onEvent({ event: 'mode_changed', work_mode: 'plan', approvals: 'allow' });
+		expect(session.planReviewReady).toBe(false);
+		session.onEvent({ event: 'turn_complete', turn: 2, usage });
+		expect(session.planReviewReady).toBe(false);
 		session.onEvent({ event: 'turn_complete', turn: 3, usage });
-		expect(session.planReviewReady).toBe(false);
-
-		// Explicitly clearing the plan in a planning turn does not show review.
-		session.onEvent({ event: 'turn_started', turn: 4 });
-		session.onEvent({ event: 'plan', checklist: '' });
-		session.onEvent({ event: 'turn_complete', turn: 4, usage });
-		expect(session.planReviewReady).toBe(false);
-
-		// Creating a follow-up plan in Plan mode opens review again.
-		session.onEvent({ event: 'turn_started', turn: 5 });
-		session.onEvent({ event: 'plan', checklist: '[ ] follow-up step' });
-		session.onEvent({ event: 'turn_complete', turn: 5, usage });
 		expect(session.planReviewReady).toBe(true);
+		expect(session.planReviewSteps).toEqual([{ state: ' ', text: 'step 2' }]);
+		expect(session.plan).toBe('[x] step 1\n[ ] step 2');
 
-		// Manual /compact in Plan mode does not reopen review after submitting/dismissing.
-		session.onEvent({ event: 'turn_started', turn: 6 });
-		session.onEvent({ event: 'compacting', reason: '/compact' });
-		session.onEvent({ event: 'turn_complete', turn: 6, usage });
+		await session.acceptPlan();
 		expect(session.planReviewReady).toBe(false);
 	});
-	it('does not reopen planReviewReady when switching to plan mid-edit turn with stale steps', async () => {
+	it('reviews prose without using a stale checklist and clears review on revision', async () => {
 		const { session } = fixture();
 		const usage = { prompt_tokens: 10, completion_tokens: 5 };
-		session.onEvent({ event: 'mode_changed', work_mode: 'plan', approvals: 'allow' });
+		session.onEvent({ event: 'startup_complete' });
+		session.onEvent({ event: 'mode_changed', work_mode: 'plan', approvals: 'ask' });
+		session.onEvent({ event: 'plan', checklist: '[ ] earlier step' });
 		session.onEvent({ event: 'turn_started', turn: 1 });
-		session.onEvent({ event: 'plan', checklist: '[ ] edit file\n[ ] run tests' });
+		session.onEvent({ event: 'assistant_rewrite', text: 'Update the docs, then run the checks.' });
+		session.onEvent({ event: 'plan_submitted', turn: 1 });
 		session.onEvent({ event: 'turn_complete', turn: 1, usage });
 		expect(session.planReviewReady).toBe(true);
+		expect(session.planReviewSteps).toEqual([]);
+		expect(session.lastAssistantText).toBe('Update the docs, then run the checks.');
+		expect(session.plan).toBe('[ ] earlier step');
 
-		await session.acceptPlan();
-		session.onEvent({ event: 'mode_changed', work_mode: 'edit', approvals: 'allow' });
+		session.onEvent({ event: 'plan', checklist: '' });
+		expect(session.planReviewReady).toBe(true);
+		expect(await session.submit('Revise the plan to include the README.')).toBe(true);
+		expect(session.planReviewReady).toBe(false);
+	});
+	it('ignores submissions from Edit and compact turns and discards them on a work mode change', () => {
+		const { session } = fixture();
+		const usage = { prompt_tokens: 10, completion_tokens: 5 };
+
+		session.onEvent({ event: 'turn_started', turn: 1 });
+		session.onEvent({ event: 'mode_changed', work_mode: 'plan', approvals: 'ask' });
+		session.onEvent({ event: 'plan_submitted', turn: 1 });
+		session.onEvent({ event: 'turn_complete', turn: 1, usage });
+		expect(session.planReviewReady).toBe(false);
+
 		session.onEvent({ event: 'turn_started', turn: 2 });
-		session.onEvent({ event: 'plan', checklist: '[x] edit file\n[~] run tests' });
-		session.onEvent({ event: 'mode_changed', work_mode: 'plan', approvals: 'allow' });
+		session.onEvent({ event: 'plan_submitted', turn: 2 });
+		session.onEvent({ event: 'mode_changed', work_mode: 'edit', approvals: 'ask' });
+		session.onEvent({ event: 'mode_changed', work_mode: 'plan', approvals: 'ask' });
 		session.onEvent({ event: 'turn_complete', turn: 2, usage });
 		expect(session.planReviewReady).toBe(false);
 
-		// Even a subsequent Plan turn that leaves the stale checklist unchanged stays false.
 		session.onEvent({ event: 'turn_started', turn: 3 });
+		session.onEvent({ event: 'compacting', reason: '/compact' });
+		session.onEvent({ event: 'plan_submitted', turn: 3 });
 		session.onEvent({ event: 'turn_complete', turn: 3, usage });
+		expect(session.planReviewReady).toBe(false);
+	});
+	it('discards an unfinished submission on abort or resume', () => {
+		const { session } = fixture();
+		const usage = { prompt_tokens: 10, completion_tokens: 5 };
+		session.onEvent({ event: 'mode_changed', work_mode: 'plan', approvals: 'ask' });
+
+		session.onEvent({ event: 'turn_started', turn: 1 });
+		session.onEvent({ event: 'plan_submitted', turn: 1 });
+		session.onEvent({ event: 'turn_aborted', turn: 1, reason: 'Stopped' });
+		session.onEvent({ event: 'turn_complete', turn: 1, usage });
+		expect(session.planReviewReady).toBe(false);
+
+		session.onEvent({ event: 'turn_started', turn: 2 });
+		session.onEvent({ event: 'plan_submitted', turn: 2 });
+		session.onEvent({ event: 'session_resumed', session: { ...sessionInfo, id: 'resumed' }, items: [] });
+		session.onEvent({ event: 'turn_complete', turn: 2, usage });
 		expect(session.planReviewReady).toBe(false);
 	});
 });

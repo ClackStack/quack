@@ -100,6 +100,7 @@ pub enum PaletteAction {
     UndoLast,
     ToggleWorkMode,
     ToggleApprovalPolicy,
+    ToggleYolo,
     ToggleSandbox,
     CycleTheme,
     CycleReasoning,
@@ -198,7 +199,8 @@ pub struct UiForms {
     pub inline_rewind_item: Option<u64>,
     pub compat_banner_dismissed: bool,
 
-    // Thinking level quick popover toggle
+    // Composer quick popover toggles
+    pub approvals_picker_open: bool,
     pub thinking_picker_open: bool,
 }
 
@@ -259,6 +261,7 @@ pub enum Message {
     SelectTab(TabId),
     CloseTab(TabId),
     ReopenTab(TabId),
+    ToggleProjectCollapsed(TabId),
     SetRailTab(RailTab),
     ToggleLeftRail,
     ToggleContextRail,
@@ -296,7 +299,9 @@ pub enum Message {
     },
     InsertSlash(String),
     SetWorkMode(WorkMode),
+    ToggleApprovalsPicker,
     SetApprovalPolicy(ApprovalPolicy),
+    ToggleYolo(Option<bool>),
     ToggleSandbox,
     ToggleThinkingPicker,
     SetReasoningEffort(Option<String>),
@@ -306,6 +311,7 @@ pub enum Message {
 
     // Transcript & markdown
     Markdown(markdown::Interaction),
+    CodeHighlighted(u64, Option<markdown::HighlightedLines>),
     CopyText(String, String),
     ToggleTool(u64),
     ToggleReasoning(u64),

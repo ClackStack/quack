@@ -1871,8 +1871,8 @@ mod tests {
 
     #[test]
     fn question_and_plan_review_bars() {
-        use crate::app::PlanState;
-        use quack_protocol::{CallId, Question, QuestionOption, TurnId, Usage};
+        use crate::app::{PlanReview, PlanState};
+        use quack_protocol::{CallId, Question, QuestionOption};
         let mut app = started_app();
         app.on_engine(Event::Questions {
             call_id: CallId("q1".into()),
@@ -1917,15 +1917,9 @@ mod tests {
             (PlanState::Pending, "wire the login command".into()),
             (PlanState::Pending, "test it against the mock server".into()),
         ];
-        app.on_engine(Event::TurnComplete {
-            turn: TurnId(1),
-            usage: Usage {
-                prompt_tokens: 1,
-                completion_tokens: 1,
-                cached_prompt_tokens: None,
-                cache_write_tokens: None,
-                reasoning_tokens: None,
-            },
+        app.review = Some(PlanReview {
+            selected: 0,
+            steps: app.plan.clone(),
         });
         let s = render(&app, 100, 30);
         assert!(
@@ -1936,7 +1930,7 @@ mod tests {
     }
 
     #[test]
-    fn plan_review_bar_displays_only_unfinished_followup_steps() {
+    fn plan_review_bar_shows_only_unfinished_steps_updated_this_turn() {
         use quack_protocol::{TurnId, Usage};
         let mut app = started_app();
         app.on_engine(Event::ModeChanged {
@@ -1948,6 +1942,7 @@ mod tests {
             checklist: "[x] old finished step\n[ ] follow-up step one\n[ ] follow-up step two"
                 .into(),
         });
+        app.on_engine(Event::PlanSubmitted { turn: TurnId(1) });
         app.on_engine(Event::TurnComplete {
             turn: TurnId(1),
             usage: Usage::default(),
@@ -1962,16 +1957,19 @@ mod tests {
         assert!(!s.contains("old finished step"), "{s}");
 
         app.on_engine(Event::TurnStarted { turn: TurnId(2) });
-        app.on_engine(Event::Plan {
-            checklist: "[x] old finished step\n[x] follow-up step one\n[x] follow-up step two"
-                .into(),
+        app.on_engine(Event::AssistantDelta {
+            text: "Instead, add an option to disable caching.".into(),
         });
+        app.on_engine(Event::PlanSubmitted { turn: TurnId(2) });
         app.on_engine(Event::TurnComplete {
             turn: TurnId(2),
             usage: Usage::default(),
         });
         let s = render(&app, 100, 30);
-        assert!(!s.contains("Ready to carry out this plan?"), "{s}");
+        let (_, after_title) = s.split_once("Ready to carry out this plan?").expect(&s);
+        let (review_bar, progress) = after_title.split_once("esc keep planning").expect(&s);
+        assert!(!review_bar.contains("follow-up step"), "{s}");
+        assert!(progress.contains("follow-up step one"), "{s}");
     }
 
     #[test]

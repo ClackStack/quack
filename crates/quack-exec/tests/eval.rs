@@ -190,11 +190,37 @@ async fn runs_checks_and_reports() {
 
 #[tokio::test]
 async fn a_planner_plans_and_the_model_carries_it_out() {
+    let r =
+        planner_eval("<proposed_plan>\n1. Change six to seven in a.txt.\n</proposed_plan>").await;
+    assert!(r.passed, "{r:?}");
+    assert_eq!(
+        (r.steps, r.tool_calls),
+        (4, 2),
+        "one planning step, three to carry it out"
+    );
+    assert_eq!(
+        r.model, "mock/tiny",
+        "the result names the model that did the work"
+    );
+}
+
+#[tokio::test]
+async fn a_planner_answer_does_not_start_implementation() {
+    let r = planner_eval("You can change six to seven in a.txt.").await;
+    assert!(!r.passed, "the file was not edited: {r:?}");
+    assert_eq!((r.steps, r.tool_calls), (1, 0), "only the planner replied");
+    assert!(
+        r.error.is_none(),
+        "the ordinary reply was not an error: {r:?}"
+    );
+}
+
+async fn planner_eval(reply: &str) -> quack_exec::eval::RunResult {
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(body_string_contains(r#""model":"big""#))
         .respond_with(sse(
-            json!({"choices":[{"delta":{"content":"1. Change six to seven in a.txt."},"finish_reason":"stop"}]}),
+            json!({"choices":[{"delta":{"content":reply},"finish_reason":"stop"}]}),
         ))
         .mount(&server)
         .await;
@@ -257,17 +283,7 @@ async fn a_planner_plans_and_the_model_carries_it_out() {
         env,
     };
     let tasks = load_tasks(&suite, &[]).expect("tasks");
-    let r = run_task(&tasks[0], &opts, 0).await;
-    assert!(r.passed, "{r:?}");
-    assert_eq!(
-        (r.steps, r.tool_calls),
-        (4, 2),
-        "one planning step, three to carry it out"
-    );
-    assert_eq!(
-        r.model, "mock/tiny",
-        "the result names the model that did the work"
-    );
+    run_task(&tasks[0], &opts, 0).await
 }
 
 #[tokio::test]

@@ -35,7 +35,7 @@ pub fn view<'a>(
                 },
                 text(format!("Theme: {}", theme_pref.label()))
                     .font(fonts::UI_MEDIUM)
-                    .size(12),
+                    .size(13.5),
             ]
             .spacing(6)
             .align_y(Alignment::Center),
@@ -63,7 +63,7 @@ pub fn view<'a>(
         pond,
         text("A terminal coding agent,\nin a window.")
             .font(fonts::PROSE_SEMIBOLD)
-            .size(28)
+            .size(30)
             .line_height(1.18)
             .color(t.ink)
             .center(),
@@ -71,7 +71,7 @@ pub fn view<'a>(
             "Open a folder to start a session. The engine runs locally; quack only talks to providers you configured."
         )
         .font(fonts::PROSE)
-        .size(15)
+        .size(16.5)
         .line_height(1.55)
         .color(t.ink_2)
         .width(Length::Fixed(480.0))
@@ -82,7 +82,7 @@ pub fn view<'a>(
                     icons::folder_plus(15.0, Some(t.duck_deep_ink)),
                     text(if opening { "Opening…" } else { "Open Folder…" })
                         .font(fonts::UI_SEMIBOLD)
-                        .size(13.5),
+                        .size(15),
                 ]
                 .spacing(8)
                 .align_y(Alignment::Center),
@@ -95,13 +95,13 @@ pub fn view<'a>(
         row![
             text_input("…or enter a workspace path", manual_path)
                 .font(fonts::MONO)
-                .size(13)
+                .size(14.5)
                 .padding([8, 12])
                 .width(Length::Fixed(330.0))
                 .style(theme::field_input)
                 .on_input(Message::ManualPathChanged)
                 .on_submit(Message::OpenManualPath),
-            button(text("Open").font(fonts::UI_SEMIBOLD).size(13))
+            button(text("Open").font(fonts::UI_SEMIBOLD).size(14.5))
                 .padding([8, 14])
                 .style(theme::btn_default)
                 .on_press_maybe(
@@ -118,7 +118,7 @@ pub fn view<'a>(
 
     if let Some(err) = open_error {
         content = content.push(
-            container(text(err).font(fonts::UI).size(13).color(t.fail))
+            container(text(err).font(fonts::UI).size(14.5).color(t.fail))
                 .padding([10, 14])
                 .max_width(520)
                 .style(theme::notice_box(NoticeTone::Error)),
@@ -136,8 +136,11 @@ pub fn view<'a>(
                     row![
                         icons::folder(15.0, Some(t.sky_ink)),
                         column![
-                            text(name).font(fonts::PROSE_SEMIBOLD).size(14).color(t.ink),
-                            text(short).font(fonts::MONO).size(12).color(t.ink_3),
+                            text(name)
+                                .font(fonts::PROSE_SEMIBOLD)
+                                .size(15.5)
+                                .color(t.ink),
+                            text(short).font(fonts::MONO).size(13.5).color(t.ink_3),
                         ]
                         .spacing(2)
                         .width(Fill),
@@ -159,12 +162,12 @@ pub fn view<'a>(
         let recent_section = column![
             text("RECENT FOLDERS")
                 .font(fonts::UI_SEMIBOLD)
-                .size(11)
+                .size(12.5)
                 .color(t.ink_3),
             list,
             text("Reopening a folder resumes its most recent session.")
                 .font(fonts::PROSE_ITALIC)
-                .size(13)
+                .size(14.5)
                 .color(t.ink_3),
         ]
         .spacing(10)

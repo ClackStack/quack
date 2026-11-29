@@ -583,6 +583,11 @@ pub enum Event {
         /// The limit reached; continuing grants as many model calls again.
         limit: u32,
     },
+    /// The model explicitly submitted a plan for review. Precedes `TurnComplete` for
+    /// this turn; checklist progress alone (`Plan`) does not signal a submission.
+    PlanSubmitted {
+        turn: TurnId,
+    },
     TurnComplete {
         turn: TurnId,
         usage: Usage,

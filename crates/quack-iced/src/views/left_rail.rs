@@ -1,8 +1,10 @@
 //! Full-height Pond Left Rail: brand head, `[ Projects | Jobs ]` tab switcher,
 //! open project cards containing their jobs, and urgency-ordered Jobs triage view.
 
+use std::collections::HashSet;
+
 use iced::widget::{button, column, container, image, row, scrollable, space, stack, text};
-use iced::{Alignment, Color, Element, Fill, Length, Theme};
+use iced::{Alignment, Color, Element, Fill, Length, Padding, Theme};
 use quack_gui::{RecentFolder, TabId};
 use quack_protocol::ExportFormat;
 
@@ -26,6 +28,7 @@ pub fn view<'a>(
     active: &'a SessionState,
     sessions: &'a [SessionState],
     recent: &'a [RecentFolder],
+    collapsed_projects: &'a HashSet<TabId>,
     rail_tab: RailTab,
     opening: bool,
     river_phase: f32,
@@ -46,10 +49,13 @@ pub fn view<'a>(
             .height(Length::Fixed(27.0)),
         text("quack")
             .font(fonts::PROSE_BOLD)
-            .size(19)
+            .size(21)
             .color(t.cloth_ink),
         space::horizontal(),
-        text(version).font(fonts::MONO).size(11).color(t.cloth_mut),
+        text(version)
+            .font(fonts::MONO)
+            .size(12.5)
+            .color(t.cloth_mut),
     ]
     .spacing(9)
     .align_y(Alignment::Center);
@@ -57,7 +63,7 @@ pub fn view<'a>(
     // Two-way [ Projects | Jobs ] tab switcher.
     let projects_tab = button(
         row![
-            text("Projects").font(fonts::UI_SEMIBOLD).size(12.5),
+            text("Projects").font(fonts::UI_SEMIBOLD).size(14),
             badge(
                 sessions.len().to_string(),
                 t.cloth_deep,
@@ -94,7 +100,7 @@ pub fn view<'a>(
 
     let jobs_tab = button(
         row![
-            text("Jobs").font(fonts::UI_SEMIBOLD).size(12.5),
+            text("Jobs").font(fonts::UI_SEMIBOLD).size(14),
             badge(
                 jobs_count_display.to_string(),
                 jobs_badge_bg,
@@ -117,7 +123,9 @@ pub fn view<'a>(
         .style(theme::pond_tabs_track);
 
     let panel_body: Element<'a, Message> = match rail_tab {
-        RailTab::Projects => projects_panel(active, sessions, recent, opening, t),
+        RailTab::Projects => {
+            projects_panel(active, sessions, recent, collapsed_projects, opening, t)
+        }
         RailTab::Jobs => jobs_panel(active.tab, sessions, river_phase, t),
     };
 
@@ -125,14 +133,23 @@ pub fn view<'a>(
         brand,
         tab_bar,
         scrollable(panel_body)
+            .width(Fill)
             .height(Fill)
+            .direction(scrollable::Direction::Vertical(
+                scrollable::Scrollbar::new()
+                    .width(6)
+                    .scroller_width(6)
+                    .spacing(4),
+            ))
             .style(theme::scrollable_pond),
     ]
     .spacing(12)
-    .padding([16, 12]);
+    .padding([16, 12])
+    .width(Fill)
+    .height(Fill);
 
     container(stack![pond_ripple(t), content])
-        .width(Length::Fixed(304.0))
+        .width(Length::Fixed(356.0))
         .height(Fill)
         .style(theme::pond_rail)
         .into()
@@ -142,6 +159,7 @@ fn projects_panel<'a>(
     active: &'a SessionState,
     sessions: &'a [SessionState],
     recent: &'a [RecentFolder],
+    collapsed_projects: &'a HashSet<TabId>,
     opening: bool,
     t: Tokens,
 ) -> Element<'a, Message> {
@@ -156,7 +174,7 @@ fn projects_panel<'a>(
                     "Open a project…"
                 })
                 .font(fonts::UI_SEMIBOLD)
-                .size(12.5)
+                .size(14)
                 .color(t.cloth_ink),
             ]
             .spacing(8)
@@ -178,7 +196,10 @@ fn projects_panel<'a>(
         let short = shorten_home(&session.cwd);
 
         if is_active {
-            col = col.push(active_project_card(session, &name, &short, &summary, t));
+            let collapsed = collapsed_projects.contains(&session.tab);
+            col = col.push(active_project_card(
+                session, &name, &short, &summary, collapsed, t,
+            ));
         } else {
             let dot_col = category_color(summary.category, t);
             let tab_id = session.tab;
@@ -188,22 +209,26 @@ fn projects_panel<'a>(
                         button(
                             column![
                                 row![
-                                    status_dot(dot_col, 7.0),
+                                    aligned_dot(dot_col, 7.0, 6.0),
                                     text(name)
                                         .font(fonts::PROSE_SEMIBOLD)
-                                        .size(13.5)
+                                        .size(15)
                                         .color(t.cloth_ink)
-                                        .wrapping(text::Wrapping::None),
+                                        .width(Fill)
+                                        .wrapping(text::Wrapping::WordOrGlyph),
                                 ]
                                 .spacing(7)
-                                .align_y(Alignment::Center),
+                                .width(Fill)
+                                .align_y(Alignment::Start),
                                 text(format!("{short} · {}", summary.compact_status))
                                     .font(fonts::MONO)
-                                    .size(11)
+                                    .size(12.5)
                                     .color(t.cloth_mut)
-                                    .wrapping(text::Wrapping::None),
+                                    .width(Fill)
+                                    .wrapping(text::Wrapping::WordOrGlyph),
                             ]
-                            .spacing(3),
+                            .spacing(3)
+                            .width(Fill),
                         )
                         .width(Fill)
                         .padding([8, 9])
@@ -214,8 +239,10 @@ fn projects_panel<'a>(
                             .style(theme::btn_pond_row(false))
                             .on_press(Message::CloseTab(tab_id)),
                     ]
+                    .width(Fill)
                     .align_y(Alignment::Center),
                 )
+                .width(Fill)
                 .style(theme::pond_card),
             );
         }
@@ -242,20 +269,23 @@ fn projects_panel<'a>(
                         column![
                             text(name)
                                 .font(fonts::PROSE_SEMIBOLD)
-                                .size(13)
+                                .size(14.5)
                                 .color(t.cloth_dim)
-                                .wrapping(text::Wrapping::None),
+                                .width(Fill)
+                                .wrapping(text::Wrapping::WordOrGlyph),
                             text(short)
                                 .font(fonts::MONO)
-                                .size(10.5)
+                                .size(12)
                                 .color(t.cloth_mut)
-                                .wrapping(text::Wrapping::None),
+                                .width(Fill)
+                                .wrapping(text::Wrapping::WordOrGlyph),
                         ]
                         .spacing(2)
                         .width(Fill),
                         icons::chevron_right(12.0, Some(t.cloth_mut)),
                     ]
                     .spacing(7)
+                    .width(Fill)
                     .align_y(Alignment::Center),
                 )
                 .width(Fill)
@@ -277,6 +307,7 @@ fn active_project_card<'a>(
     name: &str,
     short: &str,
     summary: &crate::domain::JobSummary,
+    collapsed: bool,
     t: Tokens,
 ) -> Element<'a, Message> {
     let disabled = !session.can_interact();
@@ -286,45 +317,80 @@ fn active_project_card<'a>(
         &session.title,
     );
 
+    let chevron = if collapsed {
+        icons::chevron_right(13.0, Some(t.cloth_mut))
+    } else {
+        icons::chevron_down(13.0, Some(t.cloth_mut))
+    };
+    let subtitle = if collapsed {
+        format!("{short} · {}", summary.compact_status)
+    } else {
+        short.to_owned()
+    };
+
     let head = row![
-        column![
+        button(
             row![
-                status_dot(t.duck, 7.0),
-                text(name.to_owned())
-                    .font(fonts::PROSE_SEMIBOLD)
-                    .size(14)
-                    .color(t.cloth_ink)
-                    .wrapping(text::Wrapping::None),
+                chevron,
+                column![
+                    row![
+                        aligned_dot(t.duck, 7.0, 6.0),
+                        text(name.to_owned())
+                            .font(fonts::PROSE_SEMIBOLD)
+                            .size(15.5)
+                            .color(t.cloth_ink)
+                            .width(Fill)
+                            .wrapping(text::Wrapping::WordOrGlyph),
+                    ]
+                    .spacing(7)
+                    .width(Fill)
+                    .align_y(Alignment::Start),
+                    text(subtitle)
+                        .font(fonts::MONO)
+                        .size(12.5)
+                        .color(t.cloth_mut)
+                        .width(Fill)
+                        .wrapping(text::Wrapping::WordOrGlyph),
+                ]
+                .spacing(2)
+                .width(Fill),
             ]
-            .spacing(7)
+            .spacing(6)
+            .width(Fill)
             .align_y(Alignment::Center),
-            text(short.to_owned())
-                .font(fonts::MONO)
-                .size(11)
-                .color(t.cloth_mut)
-                .wrapping(text::Wrapping::None),
-        ]
-        .spacing(2)
-        .width(Fill),
+        )
+        .width(Fill)
+        .padding([4, 4])
+        .style(theme::btn_pond_row(false))
+        .on_press(Message::ToggleProjectCollapsed(session.tab)),
         button(icons::close(12.0, Some(t.cloth_mut)))
             .padding([5, 6])
             .style(theme::btn_pond_row(false))
             .on_press(Message::CloseTab(session.tab)),
     ]
+    .width(Fill)
     .align_y(Alignment::Center);
 
+    if collapsed {
+        return container(head)
+            .padding([6, 8])
+            .width(Fill)
+            .style(theme::pond_card)
+            .into();
+    }
+
     let job_actions = row![
-        button(text("New job").font(fonts::UI_MEDIUM).size(11))
+        button(text("New job").font(fonts::UI_MEDIUM).size(12.5))
             .padding([3, 7])
             .style(theme::btn_pond_mini)
             .on_press_maybe((!disabled).then_some(Message::NewJob)),
-        button(text("Branch").font(fonts::UI_MEDIUM).size(11))
+        button(text("Branch").font(fonts::UI_MEDIUM).size(12.5))
             .padding([3, 7])
             .style(theme::btn_pond_mini)
             .on_press_maybe(
                 (!disabled && !session.items.is_empty()).then_some(Message::ForkSession)
             ),
-        button(text("Worktree").font(fonts::UI_MEDIUM).size(11))
+        button(text("Worktree").font(fonts::UI_MEDIUM).size(12.5))
             .padding([3, 7])
             .style(theme::btn_pond_mini)
             .on_press_maybe((!disabled).then_some(Message::ForkWorktree)),
@@ -350,21 +416,26 @@ fn active_project_card<'a>(
     let live_job = container(
         column![
             row![
-                status_dot(live_dot, 7.0),
+                aligned_dot(live_dot, 7.0, 5.5),
                 text(live_title)
                     .font(fonts::PROSE_SEMIBOLD)
-                    .size(13)
+                    .size(14.5)
                     .color(t.cloth_ink)
-                    .wrapping(text::Wrapping::None),
+                    .width(Fill)
+                    .wrapping(text::Wrapping::WordOrGlyph),
             ]
             .spacing(6)
-            .align_y(Alignment::Center),
+            .width(Fill)
+            .align_y(Alignment::Start),
             text(summary.status_label)
                 .font(fonts::MONO)
-                .size(11)
-                .color(live_dot),
+                .size(12.5)
+                .color(live_dot)
+                .width(Fill)
+                .wrapping(text::Wrapping::WordOrGlyph),
         ]
-        .spacing(3),
+        .spacing(3)
+        .width(Fill),
     )
     .padding([8, 10])
     .width(Fill)
@@ -375,26 +446,28 @@ fn active_project_card<'a>(
         job_actions,
         live_job,
     ]
-    .spacing(7);
+    .spacing(7)
+    .width(Fill);
 
     if !session.items.is_empty() {
         jobs_col = jobs_col.push(
             row![
                 text("Field notes")
                     .font(fonts::UI)
-                    .size(11)
+                    .size(12.5)
                     .color(t.cloth_mut),
                 space::horizontal(),
-                button(text("MD").font(fonts::MONO).size(10.5))
+                button(text("MD").font(fonts::MONO).size(12))
                     .padding([2, 6])
                     .style(theme::btn_pond_mini)
                     .on_press(Message::ExportSession(ExportFormat::Markdown)),
-                button(text("JSON").font(fonts::MONO).size(10.5))
+                button(text("JSON").font(fonts::MONO).size(12))
                     .padding([2, 6])
                     .style(theme::btn_pond_mini)
                     .on_press(Message::ExportSession(ExportFormat::Json)),
             ]
             .spacing(4)
+            .width(Fill)
             .align_y(Alignment::Center),
         );
     }
@@ -411,12 +484,19 @@ fn active_project_card<'a>(
                 column![
                     text(label)
                         .font(fonts::PROSE)
-                        .size(12.5)
+                        .size(14)
                         .color(t.cloth_dim)
-                        .wrapping(text::Wrapping::None),
-                    text(meta).font(fonts::MONO).size(10.5).color(t.cloth_mut),
+                        .width(Fill)
+                        .wrapping(text::Wrapping::WordOrGlyph),
+                    text(meta)
+                        .font(fonts::MONO)
+                        .size(12)
+                        .color(t.cloth_mut)
+                        .width(Fill)
+                        .wrapping(text::Wrapping::WordOrGlyph),
                 ]
-                .spacing(2),
+                .spacing(2)
+                .width(Fill),
             )
             .width(Fill)
             .padding([6, 8])
@@ -425,11 +505,15 @@ fn active_project_card<'a>(
         );
     }
 
-    container(column![head, hairline(t.pond_border()), jobs_col,].spacing(10))
-        .padding([10, 10])
-        .width(Fill)
-        .style(theme::pond_card)
-        .into()
+    container(
+        column![head, hairline(t.pond_border()), jobs_col]
+            .spacing(10)
+            .width(Fill),
+    )
+    .padding([10, 10])
+    .width(Fill)
+    .style(theme::pond_card)
+    .into()
 }
 
 fn jobs_panel<'a>(
@@ -447,7 +531,7 @@ fn jobs_panel<'a>(
         col = col.push(
             text("No open workspace jobs.")
                 .font(fonts::PROSE_ITALIC)
-                .size(13)
+                .size(14.5)
                 .color(t.cloth_mut),
         );
         return col.into();
@@ -470,24 +554,33 @@ fn jobs_panel<'a>(
 
         let mut card_col = column![
             row![
-                status_dot(dot_col, 7.0),
+                aligned_dot(dot_col, 7.0, 6.0),
                 text(job.title)
                     .font(fonts::PROSE_SEMIBOLD)
-                    .size(13.5)
+                    .size(15)
                     .color(t.cloth_ink)
-                    .wrapping(text::Wrapping::None)
+                    .wrapping(text::Wrapping::WordOrGlyph)
                     .width(Fill),
                 badge(job.status_label, t.cloth_deep, dot_col, dot_col, false,),
             ]
             .spacing(6)
-            .align_y(Alignment::Center),
+            .width(Fill)
+            .align_y(Alignment::Start),
             text(meta_parts.join(" · "))
                 .font(fonts::MONO)
-                .size(10.5)
-                .color(t.cloth_mut),
-            text(job.detail).font(fonts::UI).size(12).color(t.cloth_dim),
+                .size(12)
+                .color(t.cloth_mut)
+                .width(Fill)
+                .wrapping(text::Wrapping::WordOrGlyph),
+            text(job.detail)
+                .font(fonts::UI)
+                .size(13.5)
+                .color(t.cloth_dim)
+                .width(Fill)
+                .wrapping(text::Wrapping::WordOrGlyph),
         ]
-        .spacing(5);
+        .spacing(5)
+        .width(Fill);
 
         if job.plan_total > 0 {
             let paddling = sessions
@@ -505,7 +598,7 @@ fn jobs_panel<'a>(
         }
 
         let mut actions = row![
-            button(text(job.action_label).font(fonts::UI_SEMIBOLD).size(11.5))
+            button(text(job.action_label).font(fonts::UI_SEMIBOLD).size(13))
                 .padding([4, 9])
                 .style(if job.category == JobCategory::Input {
                     theme::btn_primary
@@ -515,11 +608,12 @@ fn jobs_panel<'a>(
                 .on_press(Message::SelectTab(job.tab)),
         ]
         .spacing(5)
+        .width(Fill)
         .align_y(Alignment::Center);
 
         if job.can_interrupt {
             actions = actions.push(
-                button(text("Stop").font(fonts::UI_MEDIUM).size(11))
+                button(text("Stop").font(fonts::UI_MEDIUM).size(12.5))
                     .padding([4, 8])
                     .style(theme::btn_pond_mini)
                     .on_press(Message::InterruptTab(job.tab)),
@@ -527,7 +621,7 @@ fn jobs_panel<'a>(
         }
         if job.can_dismiss_issue {
             actions = actions.push(
-                button(text("Dismiss").font(fonts::UI_MEDIUM).size(11))
+                button(text("Dismiss").font(fonts::UI_MEDIUM).size(12.5))
                     .padding([4, 8])
                     .style(theme::btn_pond_mini)
                     .on_press(Message::DismissIssue(job.tab)),
@@ -535,7 +629,7 @@ fn jobs_panel<'a>(
         }
         if job.can_reopen {
             actions = actions.push(
-                button(text("Reopen").font(fonts::UI_MEDIUM).size(11))
+                button(text("Reopen").font(fonts::UI_MEDIUM).size(12.5))
                     .padding([4, 8])
                     .style(theme::btn_pond_mini)
                     .on_press(Message::ReopenTab(job.tab)),
@@ -543,7 +637,7 @@ fn jobs_panel<'a>(
         }
         actions = actions.push(space::horizontal());
         actions = actions.push(
-            button(text("Close").font(fonts::UI).size(11))
+            button(text("Close").font(fonts::UI).size(12.5))
                 .padding([4, 7])
                 .style(theme::btn_pond_mini)
                 .on_press(Message::CloseTab(job.tab)),
@@ -568,6 +662,15 @@ fn jobs_panel<'a>(
     }
 
     col.into()
+}
+
+fn aligned_dot<'a>(color: Color, size: f32, top: f32) -> Element<'a, Message> {
+    container(status_dot(color, size))
+        .padding(Padding {
+            top,
+            ..Padding::ZERO
+        })
+        .into()
 }
 
 fn category_color(category: JobCategory, t: Tokens) -> Color {

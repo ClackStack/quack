@@ -1,10 +1,10 @@
-//! Collapsible 296px Pond Right Context Rail mirroring `ContextRail.svelte`:
+//! Collapsible 344px Pond Right Context Rail mirroring `ContextRail.svelte`:
 //! Context gauge + segments, Plan river + circled field-mark checklist,
 //! Modified files + diff + undo, Usage metrics + sparkline, Sub-agents, LSP,
 //! Loaded/Available Skills, and Memory.
 
 use iced::widget::{button, column, container, row, scrollable, space, stack, text};
-use iced::{Alignment, Element, Fill, Length, Theme};
+use iced::{Alignment, Color, Element, Fill, Length, Padding, Theme};
 use quack_protocol::LspServerState;
 
 use crate::assets::fonts;
@@ -39,7 +39,7 @@ pub fn view<'a>(
     let pct_el: Element<'a, Message> = match metrics {
         Some((fill, _, near, _, _)) => text(format!("{}%", (fill * 100.0).round() as u32))
             .font(fonts::MONO_BOLD)
-            .size(11.5)
+            .size(13)
             .color(if near { t.duck } else { t.cloth_dim })
             .into(),
         None => space::horizontal().width(0).into(),
@@ -60,8 +60,10 @@ pub fn view<'a>(
                         compact_tokens(u64::from(base))
                     ))
                     .font(fonts::MONO)
-                    .size(11)
-                    .color(t.cloth_dim),
+                    .size(12.5)
+                    .color(t.cloth_dim)
+                    .width(Fill)
+                    .wrapping(text::Wrapping::WordOrGlyph),
                 ]
                 .spacing(5)
                 .width(Fill),
@@ -80,32 +82,37 @@ pub fn view<'a>(
                         row![
                             text(&seg.name)
                                 .font(fonts::UI_MEDIUM)
-                                .size(11.5)
+                                .size(13)
                                 .color(t.cloth_dim)
-                                .width(Fill),
+                                .width(Fill)
+                                .wrapping(text::Wrapping::WordOrGlyph),
                             text(compact_tokens(u64::from(seg.tokens)))
                                 .font(fonts::MONO)
-                                .size(11)
+                                .size(12.5)
                                 .color(t.cloth_ink),
                         ]
-                        .align_y(Alignment::Center),
+                        .spacing(6)
+                        .width(Fill)
+                        .align_y(Alignment::Start),
                     );
                 }
             } else {
                 seg_col = seg_col.push(
                     text("Reading context segments…")
                         .font(fonts::PROSE_ITALIC)
-                        .size(11.5)
-                        .color(t.cloth_mut),
+                        .size(13)
+                        .color(t.cloth_mut)
+                        .width(Fill)
+                        .wrapping(text::Wrapping::WordOrGlyph),
                 );
             }
             seg_col = seg_col.push(
                 row![
-                    button(text("Compact now").font(fonts::UI_MEDIUM).size(11))
+                    button(text("Compact now").font(fonts::UI_MEDIUM).size(12.5))
                         .padding([4, 9])
                         .style(theme::btn_pond_mini)
                         .on_press_maybe((!disabled).then_some(Message::CompactContext)),
-                    button(text("Inspect…").font(fonts::UI_MEDIUM).size(11))
+                    button(text("Inspect…").font(fonts::UI_MEDIUM).size(12.5))
                         .padding([4, 9])
                         .style(theme::btn_pond_mini)
                         .on_press(Message::OpenModal(ModalKind::Context)),
@@ -123,8 +130,10 @@ pub fn view<'a>(
         ctx_sec = ctx_sec.push(
             text("no context yet — send a message")
                 .font(fonts::PROSE_ITALIC)
-                .size(12)
-                .color(t.cloth_mut),
+                .size(13.5)
+                .color(t.cloth_mut)
+                .width(Fill)
+                .wrapping(text::Wrapping::WordOrGlyph),
         );
     }
 
@@ -153,8 +162,10 @@ pub fn view<'a>(
         ctx_sec = ctx_sec.push(
             text(parts.join(" · "))
                 .font(fonts::MONO)
-                .size(11)
-                .color(t.cloth_mut),
+                .size(12.5)
+                .color(t.cloth_mut)
+                .width(Fill)
+                .wrapping(text::Wrapping::WordOrGlyph),
         );
     }
 
@@ -167,14 +178,22 @@ pub fn view<'a>(
             row![
                 text("profile")
                     .font(fonts::MONO)
-                    .size(10.5)
+                    .size(12)
                     .color(t.cloth_mut),
                 space::horizontal(),
-                button(text(profile).font(fonts::MONO).size(11).color(t.cloth_dim))
-                    .padding([2, 6])
-                    .style(theme::btn_pond_mini)
-                    .on_press(Message::OpenModal(ModalKind::Profiles)),
+                button(
+                    text(profile)
+                        .font(fonts::MONO)
+                        .size(12.5)
+                        .color(t.cloth_dim)
+                        .wrapping(text::Wrapping::WordOrGlyph),
+                )
+                .padding([2, 6])
+                .style(theme::btn_pond_mini)
+                .on_press(Message::OpenModal(ModalKind::Profiles)),
             ]
+            .spacing(6)
+            .width(Fill)
             .align_y(Alignment::Center),
         );
     }
@@ -190,16 +209,27 @@ pub fn view<'a>(
                 kicker("PLAN", t.cloth_mut),
                 text(format!("{}/{}", plan.done, plan.total))
                     .font(fonts::MONO)
-                    .size(11)
+                    .size(12.5)
                     .color(if plan.complete {
                         t.cloth_ok
                     } else {
                         t.cloth_dim
                     }),
+                if plan.complete {
+                    Element::from(crate::widgets::badge(
+                        "Complete",
+                        t.cloth_deep,
+                        t.cloth_ok,
+                        t.cloth_ok,
+                        false,
+                    ))
+                } else {
+                    Element::from(space::horizontal().width(0))
+                },
                 space::horizontal(),
                 text(format!("{}%", plan.percent))
                     .font(fonts::MONO_BOLD)
-                    .size(11)
+                    .size(12.5)
                     .color(if plan.complete {
                         t.cloth_ok
                     } else {
@@ -240,14 +270,16 @@ pub fn view<'a>(
                 ),
             };
             let mut step_row = row![
-                field_mark(mark_label, ring, fill_col, fg, 16.0),
+                field_mark(mark_label, ring, fill_col, fg, 18.0),
                 text(step.text)
                     .font(fonts::UI)
-                    .size(12)
+                    .size(13.5)
                     .color(text_col)
-                    .width(Fill),
+                    .width(Fill)
+                    .wrapping(text::Wrapping::WordOrGlyph),
             ]
             .spacing(7)
+            .width(Fill)
             .align_y(Alignment::Start);
 
             if step.state == PlanStepState::Doing {
@@ -255,7 +287,7 @@ pub fn view<'a>(
                     container(
                         text("now")
                             .font(fonts::MONO_BOLD)
-                            .size(10)
+                            .size(11.5)
                             .color(t.duck_deep_ink),
                     )
                     .padding([1, 5])
@@ -285,10 +317,10 @@ pub fn view<'a>(
                 kicker("FILES", t.cloth_mut),
                 text(session.edited_files.len().to_string())
                     .font(fonts::MONO)
-                    .size(11)
+                    .size(12.5)
                     .color(t.cloth_dim),
                 space::horizontal(),
-                button(text("Undo last").font(fonts::UI_MEDIUM).size(11))
+                button(text("Undo last").font(fonts::UI_MEDIUM).size(12.5))
                     .padding([2, 7])
                     .style(theme::btn_pond_mini)
                     .on_press_maybe((!disabled).then_some(Message::UndoLastEdit)),
@@ -308,21 +340,22 @@ pub fn view<'a>(
                         row![
                             text(&file.path)
                                 .font(fonts::MONO)
-                                .size(11.5)
+                                .size(13)
                                 .color(t.cloth_ink)
                                 .width(Fill)
-                                .wrapping(text::Wrapping::None),
+                                .wrapping(text::Wrapping::WordOrGlyph),
                             text(format!("+{}", file.adds))
                                 .font(fonts::MONO)
-                                .size(11)
+                                .size(12.5)
                                 .color(t.cloth_ok),
                             text(format!("−{}", file.dels))
                                 .font(fonts::MONO)
-                                .size(11)
+                                .size(12.5)
                                 .color(t.cloth_fail),
                         ]
                         .spacing(5)
-                        .align_y(Alignment::Center),
+                        .width(Fill)
+                        .align_y(Alignment::Start),
                     )
                     .width(Fill)
                     .padding([5, 7])
@@ -338,7 +371,8 @@ pub fn view<'a>(
                         ),
                 ]
                 .spacing(2)
-                .align_y(Alignment::Center),
+                .width(Fill)
+                .align_y(Alignment::Start),
             );
         }
         sections = sections.push(hairline(t.pond_border()));
@@ -353,7 +387,7 @@ pub fn view<'a>(
             row![
                 kicker("USAGE", t.cloth_mut),
                 space::horizontal(),
-                button(text("Details").font(fonts::UI_MEDIUM).size(11))
+                button(text("Details").font(fonts::UI_MEDIUM).size(12.5))
                     .padding([2, 7])
                     .style(theme::btn_pond_mini)
                     .on_press(Message::OpenModal(ModalKind::Stats)),
@@ -396,22 +430,41 @@ pub fn view<'a>(
         let details = compute_spark_details(&stats.history, 24);
         if details.len() > 1 {
             let bars = details.iter().map(|d| d.geometry).collect();
-            let readout = match forms.rail_spark_hover.and_then(|idx| details.get(idx)) {
-                Some(d) => {
-                    let mut parts = vec![
-                        format!("#{}", d.index),
-                        format!("{} tok", compact_tokens(u64::from(d.total_tokens))),
-                    ];
-                    if let Some(pct) = d.cache_hit_pct {
-                        parts.push(format!("{pct}% cached"));
+            let footer: Element<'a, Message> =
+                match forms.rail_spark_hover.and_then(|idx| details.get(idx)) {
+                    Some(d) => {
+                        let mut parts = vec![
+                            format!("#{}", d.index),
+                            format!("{} tok", compact_tokens(u64::from(d.total_tokens))),
+                        ];
+                        if let Some(pct) = d.cache_hit_pct {
+                            parts.push(format!("{pct}% cached"));
+                        }
+                        if let Some(tps) = d.tokens_per_sec {
+                            parts.push(format!("{tps:.0} t/s"));
+                        }
+                        text(parts.join(" · "))
+                            .font(fonts::MONO)
+                            .size(12.5)
+                            .color(t.cloth_ink)
+                            .width(Fill)
+                            .wrapping(text::Wrapping::WordOrGlyph)
+                            .into()
                     }
-                    if let Some(tps) = d.tokens_per_sec {
-                        parts.push(format!("{tps:.0} t/s"));
-                    }
-                    parts.join(" · ")
-                }
-                None => "cached · fresh · output (hover bar)".to_owned(),
-            };
+                    None => row![
+                        status_dot(t.sky, 6.0),
+                        text("cached").font(fonts::MONO).size(12).color(t.cloth_mut),
+                        space::horizontal().width(6),
+                        status_dot(t.duck, 6.0),
+                        text("fresh").font(fonts::MONO).size(12).color(t.cloth_mut),
+                        space::horizontal().width(6),
+                        status_dot(t.cloth_ok, 6.0),
+                        text("out").font(fonts::MONO).size(12).color(t.cloth_mut),
+                    ]
+                    .spacing(4)
+                    .align_y(Alignment::Center)
+                    .into(),
+                };
             usage_sec = usage_sec.push(
                 container(
                     column![
@@ -423,15 +476,10 @@ pub fn view<'a>(
                             t,
                             Message::HoverRailSpark,
                         ),
-                        text(readout).font(fonts::MONO).size(10).color(
-                            if forms.rail_spark_hover.is_some() {
-                                t.cloth_ink
-                            } else {
-                                t.cloth_mut
-                            }
-                        ),
+                        footer,
                     ]
-                    .spacing(4),
+                    .spacing(4)
+                    .width(Fill),
                 )
                 .padding([4, 2])
                 .width(Fill),
@@ -451,10 +499,10 @@ pub fn view<'a>(
                 kicker("SUB-AGENTS", t.cloth_mut),
                 text(session.agents.len().to_string())
                     .font(fonts::MONO)
-                    .size(11)
+                    .size(12.5)
                     .color(t.cloth_dim),
                 space::horizontal(),
-                button(text("Inspect").font(fonts::UI_MEDIUM).size(11))
+                button(text("Inspect").font(fonts::UI_MEDIUM).size(12.5))
                     .padding([2, 7])
                     .style(theme::btn_pond_mini)
                     .on_press(Message::OpenModal(ModalKind::Tasks)),
@@ -475,26 +523,30 @@ pub fn view<'a>(
                 container(
                     column![
                         row![
-                            status_dot(dot, 6.0),
+                            aligned_dot(dot, 6.0, 5.5),
                             text(&run.agent)
                                 .font(fonts::PROSE_SEMIBOLD)
-                                .size(12.5)
-                                .color(t.cloth_ink),
-                            space::horizontal(),
+                                .size(14)
+                                .color(t.cloth_ink)
+                                .width(Fill)
+                                .wrapping(text::Wrapping::WordOrGlyph),
                             text(format!("{} calls", run.tool_calls))
                                 .font(fonts::MONO)
-                                .size(10.5)
+                                .size(12)
                                 .color(t.cloth_mut),
                         ]
                         .spacing(6)
-                        .align_y(Alignment::Center),
+                        .width(Fill)
+                        .align_y(Alignment::Start),
                         text(&run.description)
                             .font(fonts::UI)
-                            .size(11.5)
+                            .size(13)
                             .color(t.cloth_dim)
-                            .wrapping(text::Wrapping::None),
+                            .width(Fill)
+                            .wrapping(text::Wrapping::WordOrGlyph),
                     ]
-                    .spacing(3),
+                    .spacing(3)
+                    .width(Fill),
                 )
                 .padding([6, 8])
                 .width(Fill)
@@ -518,7 +570,7 @@ pub fn view<'a>(
             row![
                 kicker("LSP", t.cloth_mut),
                 space::horizontal(),
-                button(text("Diagnostics").font(fonts::UI_MEDIUM).size(11))
+                button(text("Diagnostics").font(fonts::UI_MEDIUM).size(12.5))
                     .padding([2, 7])
                     .style(theme::btn_pond_mini)
                     .on_press(Message::OpenModal(ModalKind::Diagnostics)),
@@ -537,19 +589,21 @@ pub fn view<'a>(
             };
             lsp_sec = lsp_sec.push(
                 row![
-                    status_dot(dot, 6.0),
+                    aligned_dot(dot, 6.0, 5.5),
                     text(&srv.id)
                         .font(fonts::MONO)
-                        .size(11.5)
+                        .size(13)
                         .color(t.cloth_ink)
-                        .width(Fill),
+                        .width(Fill)
+                        .wrapping(text::Wrapping::WordOrGlyph),
                     text(srv.state.label())
                         .font(fonts::MONO)
-                        .size(10.5)
+                        .size(12)
                         .color(t.cloth_mut),
                 ]
                 .spacing(6)
-                .align_y(Alignment::Center),
+                .width(Fill)
+                .align_y(Alignment::Start),
             );
         }
         sections = sections.push(hairline(t.pond_border()));
@@ -572,7 +626,7 @@ pub fn view<'a>(
                 session.skills.len()
             ))
             .font(fonts::MONO)
-            .size(11)
+            .size(12.5)
             .color(t.cloth_dim),
             space::horizontal(),
         ]
@@ -581,7 +635,7 @@ pub fn view<'a>(
 
         if !session.compat_folders.is_empty() {
             sk_head = sk_head.push(
-                button(text("Import").font(fonts::UI_MEDIUM).size(11))
+                button(text("Import").font(fonts::UI_MEDIUM).size(12.5))
                     .padding([2, 7])
                     .style(theme::btn_pond_mini)
                     .on_press(Message::OpenModal(ModalKind::Compat)),
@@ -596,7 +650,7 @@ pub fn view<'a>(
                         "All"
                     })
                     .font(fonts::UI_MEDIUM)
-                    .size(11),
+                    .size(12.5),
                 )
                 .padding([2, 7])
                 .style(theme::btn_pond_mini)
@@ -609,11 +663,17 @@ pub fn view<'a>(
         for loaded in &session.loaded_skills {
             sk_sec = sk_sec.push(
                 row![
-                    status_dot(t.cloth_ok, 6.0),
-                    text(loaded).font(fonts::MONO).size(11.5).color(t.cloth_ink),
+                    aligned_dot(t.cloth_ok, 6.0, 5.5),
+                    text(loaded)
+                        .font(fonts::MONO)
+                        .size(13)
+                        .color(t.cloth_ink)
+                        .width(Fill)
+                        .wrapping(text::Wrapping::WordOrGlyph),
                 ]
                 .spacing(6)
-                .align_y(Alignment::Center),
+                .width(Fill)
+                .align_y(Alignment::Start),
             );
         }
 
@@ -626,11 +686,18 @@ pub fn view<'a>(
             {
                 let cmd = format!("/{}", sk.name);
                 sk_sec = sk_sec.push(
-                    button(text(&sk.name).font(fonts::MONO).size(11).color(t.cloth_dim))
-                        .width(Fill)
-                        .padding([3, 6])
-                        .style(theme::btn_pond_row(false))
-                        .on_press(Message::InsertSlash(cmd)),
+                    button(
+                        text(&sk.name)
+                            .font(fonts::MONO)
+                            .size(12.5)
+                            .color(t.cloth_dim)
+                            .width(Fill)
+                            .wrapping(text::Wrapping::WordOrGlyph),
+                    )
+                    .width(Fill)
+                    .padding([3, 6])
+                    .style(theme::btn_pond_row(false))
+                    .on_press(Message::InsertSlash(cmd)),
                 );
             }
         }
@@ -646,10 +713,10 @@ pub fn view<'a>(
             kicker("MEMORY", t.cloth_mut),
             text(session.memory_notes.len().to_string())
                 .font(fonts::MONO)
-                .size(11)
+                .size(12.5)
                 .color(t.cloth_dim),
             space::horizontal(),
-            button(text("Manage").font(fonts::UI_MEDIUM).size(11))
+            button(text("Manage").font(fonts::UI_MEDIUM).size(12.5))
                 .padding([2, 7])
                 .style(theme::btn_pond_mini)
                 .on_press(Message::OpenModal(ModalKind::Memory)),
@@ -664,8 +731,10 @@ pub fn view<'a>(
         mem_sec = mem_sec.push(
             text("No saved notes yet.")
                 .font(fonts::PROSE_ITALIC)
-                .size(11.5)
-                .color(t.cloth_mut),
+                .size(13)
+                .color(t.cloth_mut)
+                .width(Fill)
+                .wrapping(text::Wrapping::WordOrGlyph),
         );
     } else {
         for note in session.memory_notes.iter().take(4) {
@@ -673,17 +742,18 @@ pub fn view<'a>(
                 row![
                     text(&note.name)
                         .font(fonts::UI)
-                        .size(11.5)
+                        .size(13)
                         .color(t.cloth_dim)
                         .width(Fill)
-                        .wrapping(text::Wrapping::None),
+                        .wrapping(text::Wrapping::WordOrGlyph),
                     text(&note.scope)
                         .font(fonts::MONO)
-                        .size(10)
+                        .size(11.5)
                         .color(t.cloth_mut),
                 ]
                 .spacing(6)
-                .align_y(Alignment::Center),
+                .width(Fill)
+                .align_y(Alignment::Start),
             );
         }
     }
@@ -693,23 +763,36 @@ pub fn view<'a>(
     container(stack![
         pond_ripple(t),
         scrollable(container(sections).padding([16, 14]).width(Fill))
+            .width(Fill)
             .height(Fill)
+            .direction(scrollable::Direction::Vertical(
+                scrollable::Scrollbar::new()
+                    .width(6)
+                    .scroller_width(6)
+                    .spacing(4),
+            ))
             .style(theme::scrollable_pond),
     ])
-    .width(Length::Fixed(296.0))
+    .width(Length::Fixed(344.0))
     .height(Fill)
     .style(theme::pond_rail)
     .into()
 }
 
+fn aligned_dot<'a>(color: Color, size: f32, top: f32) -> Element<'a, Message> {
+    container(status_dot(color, size))
+        .padding(Padding {
+            top,
+            ..Padding::ZERO
+        })
+        .into()
+}
+
 fn kv_row<'a>(k: &'a str, v: String, t: Tokens) -> Element<'a, Message> {
     row![
-        text(k).font(fonts::MONO).size(11).color(t.cloth_mut),
+        text(k).font(fonts::MONO).size(12.5).color(t.cloth_mut),
         space::horizontal(),
-        text(v)
-            .font(fonts::MONO_MEDIUM)
-            .size(11.5)
-            .color(t.cloth_ink),
+        text(v).font(fonts::MONO_MEDIUM).size(13).color(t.cloth_ink),
     ]
     .align_y(Alignment::Center)
     .width(Fill)

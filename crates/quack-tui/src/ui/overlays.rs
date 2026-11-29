@@ -531,8 +531,8 @@ impl Choices<'_> {
     }
 }
 
-/// Numbered choices above the input: the model's questions (`ask_user`), or the plan
-/// review once a plan-mode turn ends. The input stays live for typed answers.
+/// Numbered choices above the input: the model's questions (`ask_user`), or the review
+/// of a submitted plan. The input stays live for typed answers.
 pub(super) fn choices(app: &App, width: usize) -> Option<Choices<'_>> {
     if app.approval.is_some() {
         return None;
@@ -617,11 +617,10 @@ pub(super) fn choices(app: &App, width: usize) -> Option<Choices<'_>> {
             keys,
         )
     } else {
-        let selected = app.review?;
-        let body: Vec<Line<'_>> = app
-            .plan
+        let review = app.review.as_ref()?;
+        let body: Vec<Line<'_>> = review
+            .steps
             .iter()
-            .filter(|(state, _)| *state != PlanState::Done)
             .map(|(state, text)| {
                 let (mark, style) = plan_mark(app, *state);
                 Line::from(vec![
@@ -638,7 +637,7 @@ pub(super) fn choices(app: &App, width: usize) -> Option<Choices<'_>> {
         (
             " Ready to carry out this plan? ".to_owned(),
             body,
-            selected,
+            review.selected,
             None,
             keys,
         )

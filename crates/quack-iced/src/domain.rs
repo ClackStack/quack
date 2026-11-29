@@ -1002,17 +1002,40 @@ pub fn describe_job(session: &SessionState) -> JobSummary {
             false,
             false,
         )
-    } else if session.work_mode == quack_protocol::WorkMode::Plan && plan.total > 0 {
+    } else if let Some(review) = &session.plan_review
+        && session.work_mode == quack_protocol::WorkMode::Plan
+    {
+        let detail = match review.unfinished_steps {
+            0 => "Read the submitted plan in the conversation.".to_owned(),
+            1 => "1 step waiting for review.".to_owned(),
+            n => format!("{n} steps waiting for review."),
+        };
         (
             JobCategory::Input,
             "Plan ready",
             "plan ready",
-            format!(
-                "{} step{} waiting for review.",
-                plan.total,
-                if plan.total == 1 { "" } else { "s" }
-            ),
+            detail,
             "Review plan",
+            false,
+            false,
+            false,
+            false,
+        )
+    } else if plan.complete {
+        let detail = if !latest_assistant.is_empty() {
+            format!(
+                "Plan complete ({}/{}) · {latest_assistant}",
+                plan.done, plan.total
+            )
+        } else {
+            format!("All {} plan steps complete.", plan.total)
+        };
+        (
+            JobCategory::Ready,
+            "Plan complete",
+            "plan complete",
+            detail,
+            "Open",
             false,
             false,
             false,

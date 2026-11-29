@@ -650,7 +650,7 @@ always?: Array<string>, } | { "event": "questions", call_id: CallId, questions: 
 /**
  * The limit reached; continuing grants as many model calls again.
  */
-limit: number, } | { "event": "turn_complete", turn: TurnId, usage: Usage, } | { "event": "turn_aborted", turn: TurnId, reason: string, } | { "event": "context_update", used: number, budget: number, window?: number, cache_hit_tokens?: number,
+limit: number, } | { "event": "plan_submitted", turn: TurnId, } | { "event": "turn_complete", turn: TurnId, usage: Usage, } | { "event": "turn_aborted", turn: TurnId, reason: string, } | { "event": "context_update", used: number, budget: number, window?: number, cache_hit_tokens?: number,
 /**
  * Session-wide prompt cache hit percentage (`cached / prompt`, 0..=100), when any
  * request in this session has reported cached prompt tokens.

@@ -408,7 +408,14 @@ impl Asking {
     }
 }
 
-/// What the plan review bar offers once a plan-mode turn ends.
+#[derive(Debug)]
+pub(super) struct PlanTurn {
+    pub(super) id: TurnId,
+    pub(super) submitted: bool,
+    pub(super) checklist_updated: bool,
+}
+
+/// What the plan review bar offers once a plan is submitted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ReviewChoice {
     Accept,

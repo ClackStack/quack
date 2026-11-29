@@ -1,7 +1,7 @@
 //! Top-level Elm Architecture (`QuackApp`) driving multi-workspace sessions,
 //! Field Guide themes, decision-focus plates, responsive rails, and modals.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -10,8 +10,8 @@ use iced::widget::{
     text_editor,
 };
 use iced::{
-    Alignment, Background, Border, Color, Element, Fill, Subscription, Task, Theme, clipboard,
-    keyboard, system, time, window,
+    Alignment, Background, Border, Color, Element, Fill, Length, Subscription, Task, Theme,
+    clipboard, keyboard, system, time, window,
 };
 use quack_core::Resume;
 use quack_gui::{OpenError, RecentFolder, SavedTab, TabId};
@@ -29,9 +29,10 @@ use crate::domain::{
 use crate::messages::{
     MemoryEditorTab, MemoryField, Message, ModalKind, PaletteAction, RailTab, UiForms,
 };
-use crate::session::SessionState;
+use crate::session::{SessionState, TranscriptItem};
 use crate::theme::{self, ThemePreference, Tokens};
 use crate::views;
+use crate::widgets::markdown::{CodeHighlights, HighlightJob, highlight_to_lines};
 
 /// Root application state for the native `iced` desktop client.
 #[derive(Debug)]
@@ -40,9 +41,12 @@ pub struct QuackApp {
     sessions: Vec<SessionState>,
     active_tab: Option<TabId>,
     recent: Vec<RecentFolder>,
+    highlights: CodeHighlights,
 
     // Navigation & responsive layout
     rail_tab: RailTab,
+    collapsed_projects: HashSet<TabId>,
+    closing_tabs: HashSet<TabId>,
     window_width: f32,
     left_drawer_open: bool,
     context_rail_collapsed: bool,
@@ -73,8 +77,11 @@ impl QuackApp {
             sessions: Vec::new(),
             active_tab: None,
             recent: Vec::new(),
+            highlights: CodeHighlights::new(),
             rail_tab: RailTab::Projects,
-            window_width: 1360.0,
+            collapsed_projects: HashSet::new(),
+            closing_tabs: HashSet::new(),
+            window_width: 1480.0,
             left_drawer_open: false,
             context_rail_collapsed: false,
             context_drawer_open: false,
@@ -168,14 +175,19 @@ impl QuackApp {
             }
 
             Message::WindowResized(size) => {
+                let had_drawer = self.left_drawer_open || self.context_drawer_open;
                 self.window_width = size.width;
-                if size.width > 900.0 {
+                if size.width > 960.0 {
                     self.left_drawer_open = false;
                 }
-                if size.width > 1080.0 {
+                if size.width > 1180.0 {
                     self.context_drawer_open = false;
                 }
-                Task::none()
+                if had_drawer && !self.left_drawer_open && !self.context_drawer_open {
+                    self.focus_composer_if_ready()
+                } else {
+                    Task::none()
+                }
             }
 
             Message::WindowCloseRequested(id) => {
@@ -284,14 +296,17 @@ impl QuackApp {
                     self.active_tab = Some(tab);
                     self.active_modal = None;
                     self.forms.renaming_title = false;
+                    self.forms.approvals_picker_open = false;
                     self.forms.thinking_picker_open = false;
                     self.left_drawer_open = false;
                     self.persist_open_tabs();
                 }
-                snap_transcript_end()
+                Task::batch([snap_transcript_end(), self.focus_composer_if_ready()])
             }
 
             Message::CloseTab(tab) => {
+                self.closing_tabs.insert(tab);
+                self.collapsed_projects.remove(&tab);
                 if let Some(handle) = &self.bridge {
                     handle.close_tab(tab);
                 }
@@ -301,7 +316,7 @@ impl QuackApp {
                     self.active_modal = None;
                 }
                 self.persist_open_tabs();
-                Task::none()
+                self.focus_composer_if_ready()
             }
 
             Message::ReopenTab(tab) => {
@@ -310,6 +325,8 @@ impl QuackApp {
                     .iter()
                     .find(|s| s.tab == tab)
                     .map(|s| s.cwd.clone());
+                self.closing_tabs.insert(tab);
+                self.collapsed_projects.remove(&tab);
                 if let Some(handle) = &self.bridge {
                     handle.close_tab(tab);
                 }
@@ -321,6 +338,13 @@ impl QuackApp {
                 }
             }
 
+            Message::ToggleProjectCollapsed(tab) => {
+                if !self.collapsed_projects.remove(&tab) {
+                    self.collapsed_projects.insert(tab);
+                }
+                Task::none()
+            }
+
             Message::SetRailTab(tab) => {
                 self.rail_tab = tab;
                 Task::none()
@@ -330,8 +354,10 @@ impl QuackApp {
                 self.left_drawer_open = !self.left_drawer_open;
                 if self.left_drawer_open {
                     self.context_drawer_open = false;
+                    unfocus_widgets()
+                } else {
+                    self.focus_composer_if_ready()
                 }
-                Task::none()
             }
 
             Message::ToggleContextRail => {
@@ -339,11 +365,12 @@ impl QuackApp {
                     self.context_drawer_open = !self.context_drawer_open;
                     if self.context_drawer_open {
                         self.left_drawer_open = false;
+                        return unfocus_widgets();
                     }
                 } else {
                     self.context_rail_collapsed = !self.context_rail_collapsed;
                 }
-                Task::none()
+                self.focus_composer_if_ready()
             }
 
             // Header & Session actions
@@ -351,6 +378,10 @@ impl QuackApp {
                 if let Some(s) = self.active_session() {
                     self.forms.rename_draft = s.title.clone();
                     self.forms.renaming_title = true;
+                    return Task::batch([
+                        operation::focus(views::header::HEADER_RENAME_ID),
+                        operation::select_all(views::header::HEADER_RENAME_ID),
+                    ]);
                 }
                 Task::none()
             }
@@ -364,11 +395,11 @@ impl QuackApp {
                 if !next.is_empty() {
                     self.send_active_op(Op::SetTitle { title: next });
                 }
-                Task::none()
+                self.focus_composer_if_ready()
             }
             Message::CancelRename => {
                 self.forms.renaming_title = false;
-                Task::none()
+                self.focus_composer_if_ready()
             }
 
             Message::NewJob => {
@@ -377,19 +408,19 @@ impl QuackApp {
                 }
                 self.send_active_op(Op::NewSession);
                 self.send_active_op(Op::ListSessions);
-                Task::none()
+                self.focus_composer_if_ready()
             }
             Message::ResumeSession(id) => {
                 if let Some(s) = self.active_session_mut() {
                     s.switching = true;
                 }
                 self.send_active_op(Op::ResumeSession { id });
-                Task::none()
+                self.focus_composer_if_ready()
             }
             Message::ForkSession => {
                 self.send_active_op(Op::ForkSession);
                 self.send_active_op(Op::ListSessions);
-                Task::none()
+                self.focus_composer_if_ready()
             }
             Message::ForkWorktree => {
                 self.send_active_op(Op::ForkWorktree { name: None });
@@ -398,9 +429,8 @@ impl QuackApp {
             Message::TryAnotherModel => {
                 self.send_active_op(Op::ForkSession);
                 self.send_active_op(Op::ListSessions);
-                self.open_modal(ModalKind::Models);
                 self.show_toast("Forked job — choose another model".to_owned());
-                Task::none()
+                self.open_modal(ModalKind::Models)
             }
             Message::RefreshSessions => {
                 self.send_active_op(Op::ListSessions);
@@ -414,7 +444,7 @@ impl QuackApp {
                 if let Some(s) = self.active_session_mut() {
                     s.action_error = None;
                 }
-                Task::none()
+                self.focus_composer_if_ready()
             }
             Message::DismissIssue(tab) => {
                 if let Some(s) = self.sessions.iter_mut().find(|s| s.tab == tab) {
@@ -463,7 +493,7 @@ impl QuackApp {
 
             Message::InterruptTurn => {
                 self.send_active_op(Op::Interrupt);
-                Task::none()
+                self.focus_composer_if_ready()
             }
 
             Message::InterruptTab(tab) => {
@@ -475,7 +505,7 @@ impl QuackApp {
                 if let Some(s) = self.active_session_mut() {
                     s.step_history(up);
                 }
-                Task::none()
+                self.focus_composer_if_ready()
             }
 
             Message::PickAttachment => Task::perform(
@@ -511,9 +541,9 @@ impl QuackApp {
                         }
                     }
                 }
-                Task::none()
+                self.focus_composer_if_ready()
             }
-            Message::AttachmentPicked(None) => Task::none(),
+            Message::AttachmentPicked(None) => self.focus_composer_if_ready(),
 
             Message::RemoveAttachedFile(idx) => {
                 if let Some(s) = self.active_session_mut()
@@ -521,7 +551,7 @@ impl QuackApp {
                 {
                     s.attached_files.remove(idx);
                 }
-                Task::none()
+                self.focus_composer_if_ready()
             }
 
             Message::RemoveAttachedImage(idx) => {
@@ -530,7 +560,7 @@ impl QuackApp {
                 {
                     s.attached_images.remove(idx);
                 }
-                Task::none()
+                self.focus_composer_if_ready()
             }
 
             Message::InsertMention(path) => {
@@ -541,12 +571,12 @@ impl QuackApp {
                     } else {
                         format!("{current}@{path} ")
                     };
-                    s.draft = text_editor::Content::with_text(&next);
+                    s.set_draft_text(&next);
                     if !s.attached_files.contains(&path) {
                         s.attached_files.push(path);
                     }
                 }
-                Task::none()
+                self.focus_composer_if_ready()
             }
 
             Message::InsertSymbolMention { path, symbol } => {
@@ -557,28 +587,63 @@ impl QuackApp {
                     } else {
                         format!("{current}@{path}#{symbol} ")
                     };
-                    s.draft = text_editor::Content::with_text(&next);
+                    s.set_draft_text(&next);
                     if !s.attached_files.contains(&path) {
                         s.attached_files.push(path);
                     }
                 }
-                Task::none()
+                self.focus_composer_if_ready()
             }
 
             Message::InsertSlash(cmd) => {
                 if let Some(s) = self.active_session_mut() {
-                    s.draft = text_editor::Content::with_text(&format!("{cmd} "));
+                    s.set_draft_text(&format!("{cmd} "));
                 }
-                Task::none()
+                self.focus_composer_if_ready()
             }
 
             Message::SetWorkMode(mode) => {
                 self.send_active_op(Op::SetWorkMode { mode });
-                Task::none()
+                self.focus_composer_if_ready()
+            }
+            Message::ToggleApprovalsPicker => {
+                self.forms.approvals_picker_open = !self.forms.approvals_picker_open;
+                if self.forms.approvals_picker_open {
+                    self.forms.thinking_picker_open = false;
+                }
+                self.focus_composer_if_ready()
             }
             Message::SetApprovalPolicy(policy) => {
+                self.forms.approvals_picker_open = false;
+                if let Some(s) = self.active_session_mut() {
+                    if policy == ApprovalPolicy::Yolo {
+                        if s.approvals != ApprovalPolicy::Yolo {
+                            s.pre_yolo_approvals = Some(s.approvals);
+                        }
+                    } else {
+                        s.pre_yolo_approvals = None;
+                    }
+                }
                 self.send_active_op(Op::SetApprovalPolicy { policy });
-                Task::none()
+                self.focus_composer_if_ready()
+            }
+            Message::ToggleYolo(explicit) => {
+                self.forms.approvals_picker_open = false;
+                let target = if let Some(s) = self.active_session_mut() {
+                    let enable = explicit.unwrap_or(s.approvals != ApprovalPolicy::Yolo);
+                    if enable {
+                        if s.approvals != ApprovalPolicy::Yolo {
+                            s.pre_yolo_approvals = Some(s.approvals);
+                        }
+                        ApprovalPolicy::Yolo
+                    } else {
+                        s.pre_yolo_approvals.take().unwrap_or(ApprovalPolicy::Ask)
+                    }
+                } else {
+                    return Task::none();
+                };
+                self.send_active_op(Op::SetApprovalPolicy { policy: target });
+                self.focus_composer_if_ready()
             }
             Message::ToggleSandbox => {
                 let off = self.active_session().is_some_and(|s| !s.sandbox_off);
@@ -587,12 +652,15 @@ impl QuackApp {
             }
             Message::ToggleThinkingPicker => {
                 self.forms.thinking_picker_open = !self.forms.thinking_picker_open;
-                Task::none()
+                if self.forms.thinking_picker_open {
+                    self.forms.approvals_picker_open = false;
+                }
+                self.focus_composer_if_ready()
             }
             Message::SetReasoningEffort(effort) => {
                 self.forms.thinking_picker_open = false;
                 self.send_active_op(Op::SetReasoningEffort { effort });
-                Task::none()
+                self.focus_composer_if_ready()
             }
             Message::CycleShowReasoning => {
                 if let Some(s) = self.active_session_mut() {
@@ -604,22 +672,22 @@ impl QuackApp {
             }
             Message::AcceptPlan(clear_context) => {
                 if let Some(s) = self.active_session_mut() {
-                    s.plan_review_ready = false;
+                    s.plan_review = None;
                 }
                 self.send_active_op(Op::AcceptPlan {
                     mode: String::new(),
                     clear_context,
                 });
-                Task::none()
+                self.focus_composer_if_ready()
             }
             Message::ExitPlanMode => {
                 if let Some(s) = self.active_session_mut() {
-                    s.plan_review_ready = false;
+                    s.plan_review = None;
                 }
                 self.send_active_op(Op::SetWorkMode {
                     mode: WorkMode::Edit,
                 });
-                Task::none()
+                self.focus_composer_if_ready()
             }
 
             // Transcript & markdown
@@ -635,6 +703,10 @@ impl QuackApp {
                     clipboard::write(code)
                 }
             },
+            Message::CodeHighlighted(key, lines) => {
+                self.highlights.finish(key, lines);
+                Task::none()
+            }
             Message::CopyText(text, label) => {
                 self.show_toast(label);
                 clipboard::write(text)
@@ -667,14 +739,14 @@ impl QuackApp {
                     .map(|f| f.edits.len().saturating_sub(1))
                     .unwrap_or(0);
                 self.active_modal = Some(ModalKind::Diff { path });
-                Task::none()
+                unfocus_widgets()
             }
             Message::OpenTaskRunForCall(call_id) => {
                 self.forms.tasks_selected = self
                     .active_session()
                     .and_then(|s| s.find_agent_for_call(&call_id).map(|(idx, _)| idx));
                 self.active_modal = Some(ModalKind::Tasks);
-                Task::none()
+                unfocus_widgets()
             }
             Message::UndoLastEdit => {
                 self.send_active_op(Op::Undo {
@@ -702,7 +774,11 @@ impl QuackApp {
             Message::DenyApproval => self.answer_approval(ApprovalDecision::Deny),
             Message::ToggleApprovalFeedback => {
                 self.forms.approval_feedback_open = !self.forms.approval_feedback_open;
-                Task::none()
+                if self.forms.approval_feedback_open {
+                    operation::focus(views::plates::APPROVAL_FEEDBACK_ID)
+                } else {
+                    Task::none()
+                }
             }
             Message::ApprovalFeedbackChanged(val) => {
                 self.forms.approval_feedback = val;
@@ -767,7 +843,7 @@ impl QuackApp {
                         stop_asking,
                     });
                 }
-                Task::none()
+                self.focus_composer_if_ready()
             }
             Message::ContinueStepLimit(proceed) => {
                 let prompt = self.active_session_mut().and_then(|s| s.step_limit.take());
@@ -777,7 +853,7 @@ impl QuackApp {
                         proceed,
                     });
                 }
-                Task::none()
+                self.focus_composer_if_ready()
             }
             Message::TrustProject(decision) => {
                 self.send_active_op(Op::TrustProject { decision });
@@ -794,8 +870,10 @@ impl QuackApp {
                     self.send_active_op(Op::ListServices);
                     self.send_active_op(Op::ListModels);
                     self.send_active_op(Op::ListProviderConnections);
+                    unfocus_widgets()
+                } else {
+                    self.focus_composer_if_ready()
                 }
-                Task::none()
             }
             Message::DetectServers => {
                 if let Some(s) = self.active_session_mut() {
@@ -973,15 +1051,12 @@ impl QuackApp {
                 self.send_active_op(Op::GetContext);
                 Task::none()
             }
-            Message::OpenModal(modal) => {
-                self.open_modal(modal);
-                Task::none()
-            }
+            Message::OpenModal(modal) => self.open_modal(modal),
             Message::CloseModal => {
                 self.active_modal = None;
                 self.forms.stats_spark_hover = None;
                 self.forms.memory_confirm_delete = false;
-                Task::none()
+                self.focus_composer_if_ready()
             }
             Message::ModelSearchChanged(val) => {
                 self.forms.model_search = val;
@@ -997,7 +1072,7 @@ impl QuackApp {
                     model: ModelId::from(model),
                 });
                 self.active_modal = None;
-                Task::none()
+                self.focus_composer_if_ready()
             }
             Message::SaveModelRole { key, value, scope } => {
                 self.send_active_op(Op::SaveSetting {
@@ -1026,7 +1101,8 @@ impl QuackApp {
             Message::RunPaletteAction(action) => {
                 self.active_modal = None;
                 self.forms.palette_query.clear();
-                self.execute_palette_action(action)
+                let task = self.execute_palette_action(action);
+                Task::batch([task, self.focus_composer_if_ready()])
             }
             Message::SetEgressTab(tab) => {
                 self.forms.egress_tab = tab;
@@ -1106,11 +1182,15 @@ impl QuackApp {
                 Task::none()
             }
             Message::SetMemoryEditorTab(tab) => {
+                self.forms.memory_editor_tab = tab;
                 if tab == MemoryEditorTab::Preview {
                     self.forms.memory_preview =
                         crate::widgets::markdown::Markdown::parse(&self.forms.memory_body.text());
+                    let jobs = self
+                        .highlights
+                        .scan_markdown(&self.forms.memory_preview, false);
+                    return self.spawn_highlight_jobs(jobs);
                 }
-                self.forms.memory_editor_tab = tab;
                 Task::none()
             }
             Message::MemorySelect(idx) => {
@@ -1400,7 +1480,7 @@ impl QuackApp {
                     files,
                     force: false,
                 });
-                Task::none()
+                self.focus_composer_if_ready()
             }
             Message::ImportCompat { kind, path, save } => {
                 if let Some(s) = self.active_session_mut() {
@@ -1412,7 +1492,7 @@ impl QuackApp {
             Message::InitInstructions => {
                 self.active_modal = None;
                 self.send_active_op(Op::InitInstructions);
-                Task::none()
+                self.focus_composer_if_ready()
             }
             Message::RunDoctor => {
                 self.send_active_op(Op::RunDoctor);
@@ -1442,8 +1522,8 @@ impl QuackApp {
             );
         };
 
-        let compact_left = self.window_width <= 900.0;
-        let compact_right = self.window_width <= 1080.0;
+        let compact_left = self.window_width <= 960.0;
+        let compact_right = self.window_width <= 1180.0;
         let show_right_slot = active.trust.is_none() && !active.setup_open;
         let right_open_desktop = show_right_slot && !compact_right && !self.context_rail_collapsed;
         let right_open_any = show_right_slot
@@ -1472,23 +1552,24 @@ impl QuackApp {
             views::plates::setup_panel(active, &self.forms, &theme)
         } else {
             let chat_pane = column![
-                views::transcript::view(active, &self.forms, self.now, &theme),
+                views::transcript::view(active, &self.forms, &self.highlights, self.now, &theme),
                 views::composer::view(active, &self.forms, self.now, &theme),
             ]
             .width(Fill)
             .height(Fill);
 
+            // Keep `chat_pane` at child index 0 of a stable `Row` so toggling or
+            // collapsing the context rail never recreates the composer `TextEditor`.
+            let mut surface = row![chat_pane].width(Fill).height(Fill);
             if right_open_desktop {
-                row![
-                    chat_pane,
-                    views::context_rail::view(active, &self.forms, self.river_phase, &theme),
-                ]
-                .width(Fill)
-                .height(Fill)
-                .into()
-            } else {
-                chat_pane.into()
+                surface = surface.push(views::context_rail::view(
+                    active,
+                    &self.forms,
+                    self.river_phase,
+                    &theme,
+                ));
             }
+            surface.into()
         };
 
         let workspace_pane = container(column![header, main_surface].width(Fill).height(Fill))
@@ -1496,25 +1577,26 @@ impl QuackApp {
             .height(Fill)
             .style(theme::paper);
 
-        let base_layout: Element<'_, Message> = if compact_left {
-            workspace_pane.into()
+        // Keep `workspace_pane` at child index 1 of a stable `Row` so resizing
+        // across `compact_left` never drops composer or header input focus.
+        let left_slot: Element<'_, Message> = if compact_left {
+            container(column![]).height(Fill).into()
         } else {
-            row![
-                views::left_rail::view(
-                    active,
-                    &self.sessions,
-                    &self.recent,
-                    self.rail_tab,
-                    self.opening,
-                    self.river_phase,
-                    &theme,
-                ),
-                workspace_pane,
-            ]
+            views::left_rail::view(
+                active,
+                &self.sessions,
+                &self.recent,
+                &self.collapsed_projects,
+                self.rail_tab,
+                self.opening,
+                self.river_phase,
+                &theme,
+            )
+        };
+        let base_layout: Element<'_, Message> = row![left_slot, workspace_pane]
             .width(Fill)
             .height(Fill)
-            .into()
-        };
+            .into();
 
         let mut layers = stack![base_layout];
 
@@ -1528,6 +1610,7 @@ impl QuackApp {
                                 active,
                                 &self.sessions,
                                 &self.recent,
+                                &self.collapsed_projects,
                                 self.rail_tab,
                                 self.opening,
                                 self.river_phase,
@@ -1595,13 +1678,17 @@ impl QuackApp {
                         container(plate)
                             .width(Fill)
                             .align_x(Alignment::Center)
-                            .padding([36, 16]),
+                            .padding([16, 20]),
                     )
-                    .height(Fill)
-                    .width(Fill),
+                    .width(Fill)
+                    .height(Length::Shrink)
+                    .style(theme::scrollable_paper),
                 )
                 .width(Fill)
                 .height(Fill)
+                .align_x(Alignment::Center)
+                .align_y(Alignment::Center)
+                .padding([20, 16])
                 .style(move |_th: &Theme| container::Style {
                     background: Some(Background::Color(Color {
                         a: if t.is_dark { 0.56 } else { 0.36 },
@@ -1619,6 +1706,7 @@ impl QuackApp {
                 modal,
                 active,
                 &self.forms,
+                &self.highlights,
                 self.theme_pref,
                 self.ui_scale,
                 &theme,
@@ -1631,7 +1719,7 @@ impl QuackApp {
                 container(
                     text(msg)
                         .font(fonts::UI_SEMIBOLD)
-                        .size(12.5)
+                        .size(14)
                         .color(t.cloth_ink),
                 )
                 .padding([7, 14])
@@ -1672,8 +1760,56 @@ impl QuackApp {
         self.sessions.iter_mut().find(|s| s.tab == tab)
     }
 
+    fn composer_accepts_focus(&self) -> bool {
+        if self.active_modal.is_some()
+            || self.forms.renaming_title
+            || self.left_drawer_open
+            || self.context_drawer_open
+        {
+            return false;
+        }
+        let Some(session) = self.active_session() else {
+            return false;
+        };
+        !session.closed
+            && !session.starting
+            && !session.setup_open
+            && session.trust.is_none()
+            && !session.awaiting_decision()
+    }
+
+    fn focus_composer_if_ready(&self) -> Task<Message> {
+        if self.composer_accepts_focus() {
+            focus_composer()
+        } else {
+            Task::none()
+        }
+    }
+
     fn show_toast(&mut self, message: String) {
         self.toast = Some((message, Instant::now() + Duration::from_secs(2)));
+    }
+
+    fn spawn_highlight_jobs(&self, jobs: Vec<HighlightJob>) -> Task<Message> {
+        if jobs.is_empty() {
+            return Task::none();
+        }
+        let grammars = self.highlights.grammars();
+        Task::batch(jobs.into_iter().map(move |job| {
+            let grammars = grammars.clone();
+            let key = job.key;
+            Task::perform(
+                async move {
+                    tokio::task::spawn_blocking(move || {
+                        highlight_to_lines(&grammars, job.lang, &job.code)
+                    })
+                    .await
+                    .ok()
+                    .flatten()
+                },
+                move |lines| Message::CodeHighlighted(key, lines),
+            )
+        }))
     }
 
     fn open_workspace(&mut self, cwd: PathBuf, resume: Resume, focus: bool) -> Task<Message> {
@@ -1750,7 +1886,11 @@ impl QuackApp {
                 }
                 self.persist_open_tabs();
                 self.refresh_tab_inspectors(tab);
-                Task::none()
+                if self.active_tab == Some(tab) {
+                    self.focus_composer_if_ready()
+                } else {
+                    Task::none()
+                }
             }
             BridgeEvent::TabOpenFailed { cwd, error } => {
                 self.opening = false;
@@ -1758,6 +1898,7 @@ impl QuackApp {
                     OpenError::AlreadyOpen { tab } => {
                         self.active_tab = Some(tab);
                         self.open_error = None;
+                        self.focus_composer_if_ready()
                     }
                     other => {
                         let msg = format!("{cwd}: {other}");
@@ -1765,26 +1906,61 @@ impl QuackApp {
                             s.action_error = Some(msg.clone());
                         }
                         self.open_error = Some(msg);
+                        Task::none()
                     }
                 }
-                Task::none()
             }
             BridgeEvent::TabMessage(msg) => {
                 let tab = msg.tab;
+                if self.closing_tabs.contains(&tab) {
+                    if matches!(msg.payload, quack_gui::Payload::Closed { .. }) {
+                        self.closing_tabs.remove(&tab);
+                    }
+                    return Task::none();
+                }
                 if !self.sessions.iter().any(|s| s.tab == tab) {
-                    self.sessions.push(SessionState::new(tab, String::new()));
-                    if self.active_tab.is_none() {
-                        self.active_tab = Some(tab);
+                    if let quack_gui::Payload::Info { info } = &msg.payload {
+                        self.sessions.push(SessionState::new(tab, info.cwd.clone()));
+                        if self.active_tab.is_none() {
+                            self.active_tab = Some(tab);
+                        }
+                    } else {
+                        return Task::none();
                     }
                 }
                 let is_active = self.active_tab == Some(tab);
-                let outcome = {
+                let (
+                    was_awaiting,
+                    was_setup_open,
+                    was_trust,
+                    was_starting,
+                    outcome,
+                    now_awaiting,
+                    now_setup_open,
+                    now_trust,
+                    now_starting,
+                ) = {
                     let session = self
                         .sessions
                         .iter_mut()
                         .find(|s| s.tab == tab)
                         .expect("session created above");
-                    session.apply_payload(msg.payload)
+                    let was_awaiting = session.awaiting_decision();
+                    let was_setup_open = session.setup_open;
+                    let was_trust = session.trust.is_some();
+                    let was_starting = session.starting;
+                    let outcome = session.apply_payload(msg.payload);
+                    (
+                        was_awaiting,
+                        was_setup_open,
+                        was_trust,
+                        was_starting,
+                        outcome,
+                        session.awaiting_decision(),
+                        session.setup_open,
+                        session.trust.is_some(),
+                        session.starting,
+                    )
                 };
 
                 let mut tasks = Vec::new();
@@ -1816,8 +1992,39 @@ impl QuackApp {
                         )
                     }));
                 }
-                if is_active && outcome.scroll_to_end {
-                    tasks.push(snap_transcript_end());
+                if outcome.markdown_changed
+                    && let Some(session) = self.sessions.iter().find(|s| s.tab == tab)
+                {
+                    let mut jobs = Vec::new();
+                    for item in &session.items {
+                        if let TranscriptItem::Assistant {
+                            markdown,
+                            streaming,
+                            ..
+                        } = item
+                        {
+                            jobs.extend(self.highlights.scan_markdown(markdown, *streaming));
+                        }
+                    }
+                    tasks.push(self.spawn_highlight_jobs(jobs));
+                }
+                if is_active {
+                    if outcome.scroll_to_end {
+                        tasks.push(snap_transcript_end());
+                    }
+                    if (!was_awaiting && now_awaiting)
+                        || (!was_trust && now_trust)
+                        || (!was_setup_open && now_setup_open)
+                    {
+                        tasks.push(unfocus_widgets());
+                    } else if (was_awaiting && !now_awaiting)
+                        || (was_setup_open && !now_setup_open)
+                        || (was_trust && !now_trust)
+                        || (was_starting && !now_starting)
+                        || outcome.focus_composer
+                    {
+                        tasks.push(self.focus_composer_if_ready());
+                    }
                 }
                 Task::batch(tasks)
             }
@@ -1865,45 +2072,57 @@ impl QuackApp {
         }
     }
 
-    fn open_modal(&mut self, modal: ModalKind) {
-        match &modal {
+    fn open_modal(&mut self, modal: ModalKind) -> Task<Message> {
+        let focus_task = match &modal {
             ModalKind::Models => {
                 self.forms.model_search.clear();
                 self.send_active_op(Op::ListModels);
+                operation::focus(views::modals::MODELS_SEARCH_ID)
             }
             ModalKind::Context => {
                 self.send_active_op(Op::GetContext);
+                unfocus_widgets()
             }
             ModalKind::Egress => {
                 self.send_active_op(Op::ListEgress);
+                unfocus_widgets()
             }
             ModalKind::Stats => {
                 self.send_active_op(Op::GetStats);
+                unfocus_widgets()
             }
             ModalKind::Palette => {
                 self.forms.palette_query.clear();
+                operation::focus(views::modals::PALETTE_SEARCH_ID)
             }
             ModalKind::Memory => {
                 self.send_active_op(Op::ListMemory);
+                unfocus_widgets()
             }
             ModalKind::Settings => {
                 self.send_active_op(Op::ListMcp);
+                unfocus_widgets()
             }
             ModalKind::Diagnostics => {
                 self.send_active_op(Op::ListLsp);
                 self.send_active_op(Op::ListLspDiagnostics { server_id: None });
+                unfocus_widgets()
             }
             ModalKind::Doctor => {
                 self.send_active_op(Op::RunDoctor);
+                unfocus_widgets()
             }
             ModalKind::Instructions => {
                 self.send_active_op(Op::ListInstructions);
+                unfocus_widgets()
             }
             ModalKind::Profiles => {
                 self.send_active_op(Op::ListProfiles);
+                unfocus_widgets()
             }
             ModalKind::Rewind => {
                 self.send_active_op(Op::ListRewindPoints);
+                unfocus_widgets()
             }
             ModalKind::Tasks => {
                 if self.forms.tasks_selected.is_none()
@@ -1912,10 +2131,12 @@ impl QuackApp {
                 {
                     self.forms.tasks_selected = Some(s.agents.len() - 1);
                 }
+                unfocus_widgets()
             }
-            ModalKind::Diff { .. } | ModalKind::Compat => {}
-        }
+            ModalKind::Diff { .. } | ModalKind::Compat => unfocus_widgets(),
+        };
         self.active_modal = Some(modal);
+        focus_task
     }
 
     fn answer_approval(&mut self, decision: ApprovalDecision) -> Task<Message> {
@@ -1927,7 +2148,7 @@ impl QuackApp {
                 decision,
             });
         }
-        Task::none()
+        self.focus_composer_if_ready()
     }
 
     fn submit_active_prompt(&mut self) -> Task<Message> {
@@ -1956,7 +2177,7 @@ impl QuackApp {
                 s.draft = text_editor::Content::new();
                 s.history_cursor = None;
             }
-            return task;
+            return Task::batch([task, self.focus_composer_if_ready()]);
         }
 
         let Some(session) = self.active_session_mut() else {
@@ -1964,7 +2185,7 @@ impl QuackApp {
         };
         if session.current_model.is_none() {
             session.setup_open = true;
-            return Task::none();
+            return unfocus_widgets();
         }
 
         let files = std::mem::take(&mut session.attached_files);
@@ -1991,7 +2212,7 @@ impl QuackApp {
             items,
             overrides: TurnOverrides::default(),
         });
-        snap_transcript_end()
+        Task::batch([snap_transcript_end(), self.focus_composer_if_ready()])
     }
 
     fn try_handle_slash_command(&mut self, input: &str) -> Option<Task<Message>> {
@@ -1999,69 +2220,32 @@ impl QuackApp {
         let cmd = parts.next()?.trim().to_ascii_lowercase();
         let arg = parts.next().map(str::trim).unwrap_or("");
         match cmd.as_str() {
-            "/models" | "/model" => {
-                self.open_modal(ModalKind::Models);
-                Some(Task::none())
-            }
-            "/context" => {
-                self.open_modal(ModalKind::Context);
-                Some(Task::none())
-            }
+            "/models" | "/model" => Some(self.open_modal(ModalKind::Models)),
+            "/context" => Some(self.open_modal(ModalKind::Context)),
             "/compact" => {
                 let focus = (!arg.is_empty()).then(|| arg.to_owned());
                 self.send_active_op(Op::Compact { focus });
                 Some(Task::none())
             }
-            "/stats" => {
-                self.open_modal(ModalKind::Stats);
-                Some(Task::none())
-            }
-            "/egress" => {
-                self.open_modal(ModalKind::Egress);
-                Some(Task::none())
-            }
-            "/memory" => {
-                self.open_modal(ModalKind::Memory);
-                Some(Task::none())
-            }
-            "/settings" => {
-                self.open_modal(ModalKind::Settings);
-                Some(Task::none())
-            }
-            "/doctor" => {
-                self.open_modal(ModalKind::Doctor);
-                Some(Task::none())
-            }
-            "/diagnostics" | "/lsp" => {
-                self.open_modal(ModalKind::Diagnostics);
-                Some(Task::none())
-            }
-            "/tasks" => {
-                self.open_modal(ModalKind::Tasks);
-                Some(Task::none())
-            }
-            "/profiles" => {
-                self.open_modal(ModalKind::Profiles);
-                Some(Task::none())
-            }
-            "/instructions" => {
-                self.open_modal(ModalKind::Instructions);
-                Some(Task::none())
-            }
-            "/rewind" => {
-                self.open_modal(ModalKind::Rewind);
-                Some(Task::none())
-            }
-            "/compat" => {
-                self.open_modal(ModalKind::Compat);
-                Some(Task::none())
-            }
+            "/stats" => Some(self.open_modal(ModalKind::Stats)),
+            "/egress" => Some(self.open_modal(ModalKind::Egress)),
+            "/memory" => Some(self.open_modal(ModalKind::Memory)),
+            "/settings" => Some(self.open_modal(ModalKind::Settings)),
+            "/doctor" => Some(self.open_modal(ModalKind::Doctor)),
+            "/diagnostics" | "/lsp" => Some(self.open_modal(ModalKind::Diagnostics)),
+            "/tasks" => Some(self.open_modal(ModalKind::Tasks)),
+            "/profiles" => Some(self.open_modal(ModalKind::Profiles)),
+            "/instructions" => Some(self.open_modal(ModalKind::Instructions)),
+            "/rewind" => Some(self.open_modal(ModalKind::Rewind)),
+            "/compat" => Some(self.open_modal(ModalKind::Compat)),
             "/sandbox" => Some(self.update(Message::ToggleSandbox)),
             "/yolo" => {
-                self.send_active_op(Op::SetApprovalPolicy {
-                    policy: ApprovalPolicy::Yolo,
-                });
-                Some(Task::none())
+                let explicit = match arg.to_ascii_lowercase().as_str() {
+                    "on" => Some(true),
+                    "off" => Some(false),
+                    _ => None,
+                };
+                Some(self.update(Message::ToggleYolo(explicit)))
             }
             "/copy" => {
                 let last = self
@@ -2098,13 +2282,14 @@ impl QuackApp {
                 Some(Task::none())
             }
             "/permissions" => {
-                let policy = match arg {
-                    "allow" => ApprovalPolicy::Allow,
+                let policy = match arg.to_ascii_lowercase().as_str() {
+                    "allow" | "full-auto" => ApprovalPolicy::Allow,
                     "yolo" => ApprovalPolicy::Yolo,
+                    "auto-edit" => ApprovalPolicy::AutoEdit,
+                    "read-only" => ApprovalPolicy::ReadOnly,
                     _ => ApprovalPolicy::Ask,
                 };
-                self.send_active_op(Op::SetApprovalPolicy { policy });
-                Some(Task::none())
+                Some(self.update(Message::SetApprovalPolicy(policy)))
             }
             "/new" => {
                 self.send_active_op(Op::NewSession);
@@ -2161,20 +2346,14 @@ impl QuackApp {
                 }
                 Some(Task::none())
             }
-            "/help" => {
-                self.open_modal(ModalKind::Palette);
-                Some(Task::none())
-            }
+            "/help" => Some(self.open_modal(ModalKind::Palette)),
             _ => None,
         }
     }
 
     fn execute_palette_action(&mut self, action: PaletteAction) -> Task<Message> {
         match action {
-            PaletteAction::OpenModal(m) => {
-                self.open_modal(m);
-                Task::none()
-            }
+            PaletteAction::OpenModal(m) => self.open_modal(m),
             PaletteAction::OpenSetup => self.update(Message::ToggleSetup(true)),
             PaletteAction::NewJob => self.update(Message::NewJob),
             PaletteAction::ForkSession => self.update(Message::ForkSession),
@@ -2196,6 +2375,7 @@ impl QuackApp {
                 };
                 self.update(Message::SetApprovalPolicy(next))
             }
+            PaletteAction::ToggleYolo => self.update(Message::ToggleYolo(None)),
             PaletteAction::ToggleSandbox => self.update(Message::ToggleSandbox),
             PaletteAction::CycleTheme => self.update(Message::CycleTheme),
             PaletteAction::CycleReasoning => self.update(Message::CycleShowReasoning),
@@ -2259,8 +2439,9 @@ impl QuackApp {
             if self.active_session().is_some_and(|s| s.trust.is_none()) {
                 if self.active_modal == Some(ModalKind::Palette) {
                     self.active_modal = None;
+                    return self.focus_composer_if_ready();
                 } else {
-                    self.open_modal(ModalKind::Palette);
+                    return self.open_modal(ModalKind::Palette);
                 }
             }
             return Task::none();
@@ -2294,7 +2475,7 @@ impl QuackApp {
                     ApprovalPolicy::Ask => ApprovalPolicy::Allow,
                     _ => ApprovalPolicy::Ask,
                 };
-                self.send_active_op(Op::SetApprovalPolicy { policy: next });
+                return self.update(Message::SetApprovalPolicy(next));
             }
             return Task::none();
         }
@@ -2343,27 +2524,32 @@ impl QuackApp {
             if self.forms.renaming_title {
                 self.forms.renaming_title = false;
                 self.last_esc_at = None;
-                return Task::none();
+                return self.focus_composer_if_ready();
             }
             if self.active_modal.is_some() {
                 self.active_modal = None;
                 self.last_esc_at = None;
-                return Task::none();
+                return self.focus_composer_if_ready();
+            }
+            if self.forms.approvals_picker_open {
+                self.forms.approvals_picker_open = false;
+                self.last_esc_at = None;
+                return self.focus_composer_if_ready();
             }
             if self.forms.thinking_picker_open {
                 self.forms.thinking_picker_open = false;
                 self.last_esc_at = None;
-                return Task::none();
+                return self.focus_composer_if_ready();
             }
             if self.forms.inline_rewind_item.is_some() {
                 self.forms.inline_rewind_item = None;
                 self.last_esc_at = None;
-                return Task::none();
+                return self.focus_composer_if_ready();
             }
             if self.active_session().is_some_and(SessionState::is_busy) {
                 self.send_active_op(Op::Interrupt);
                 self.last_esc_at = None;
-                return Task::none();
+                return self.focus_composer_if_ready();
             }
             let now = Instant::now();
             if let Some(prev) = self.last_esc_at
@@ -2374,7 +2560,7 @@ impl QuackApp {
                     .active_session()
                     .is_some_and(|s| s.trust.is_none() && !s.items.is_empty())
                 {
-                    self.open_modal(ModalKind::Rewind);
+                    return self.open_modal(ModalKind::Rewind);
                 }
                 return Task::none();
             }
@@ -2390,4 +2576,673 @@ fn snap_transcript_end() -> Task<Message> {
         views::transcript::TRANSCRIPT_SCROLL_ID,
         scrollable::RelativeOffset::END,
     )
+}
+
+fn focus_composer() -> Task<Message> {
+    operation::focus(views::composer::COMPOSER_EDITOR_ID)
+}
+
+fn unfocus_widgets() -> Task<Message> {
+    iced::advanced::widget::operate(iced::advanced::widget::operation::focusable::unfocus::<()>())
+        .discard()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iced::advanced::text::Renderer as TextRenderer;
+    use iced::advanced::text::highlighter::PlainText;
+    use iced::advanced::widget::operation::Focusable;
+    use iced::advanced::widget::tree::{Tag, Tree};
+    use iced::widget::text_input;
+    use quack_gui::{Payload, TabMessage, WorkspaceSymbol};
+    use quack_protocol::{
+        ApprovalRequest, CallId, DetectedServer, Event, ModelInfo, ProviderModels, Question,
+        ServiceInfo, SessionId, SessionInfo, ToolCallInfo, ToolResultSummary, TurnId, Usage,
+    };
+
+    type TextInputState = text_input::State<<iced::Renderer as TextRenderer>::Paragraph>;
+
+    fn find_editor_state(tree: &mut Tree) -> Option<&mut text_editor::State<PlainText>> {
+        if tree.tag == Tag::of::<text_editor::State<PlainText>>() {
+            return Some(tree.state.downcast_mut::<text_editor::State<PlainText>>());
+        }
+        for child in &mut tree.children {
+            if let Some(found) = find_editor_state(child) {
+                return Some(found);
+            }
+        }
+        None
+    }
+
+    fn collect_text_inputs<'a>(tree: &'a mut Tree, out: &mut Vec<&'a mut TextInputState>) {
+        if tree.tag == Tag::of::<TextInputState>() {
+            out.push(tree.state.downcast_mut::<TextInputState>());
+        }
+        for child in &mut tree.children {
+            collect_text_inputs(child, out);
+        }
+    }
+
+    fn is_editor_focused(tree: &mut Tree) -> bool {
+        find_editor_state(tree).is_some_and(|s| s.is_focused())
+    }
+
+    fn focus_editor(tree: &mut Tree) {
+        find_editor_state(tree)
+            .expect("composer TextEditor must exist in tree")
+            .focus();
+    }
+
+    fn app_with_ready_session() -> QuackApp {
+        let (mut app, _) = QuackApp::boot();
+        let _ = app.update(Message::Bridge(BridgeEvent::TabOpened {
+            tab: 1,
+            cwd: "/tmp/demo".into(),
+            focus: true,
+        }));
+        let _ = app.update(Message::Bridge(BridgeEvent::TabMessage(TabMessage {
+            tab: 1,
+            payload: Payload::Event {
+                event: Box::new(Event::SessionConfigured {
+                    session: Box::new(SessionInfo {
+                        id: SessionId::from("s1"),
+                        cwd: "/tmp/demo".into(),
+                        model: Some("mock/tiny".into()),
+                        profile: "generic".into(),
+                        reasoning_effort: None,
+                        reasoning_efforts: vec!["low".into(), "high".into()],
+                    }),
+                }),
+            },
+        })));
+        let _ = app.update(Message::Bridge(BridgeEvent::TabMessage(TabMessage {
+            tab: 1,
+            payload: Payload::Event {
+                event: Box::new(Event::StartupComplete),
+            },
+        })));
+        app
+    }
+
+    fn send_event(app: &mut QuackApp, event: Event) {
+        let _ = app.update(Message::Bridge(BridgeEvent::TabMessage(TabMessage {
+            tab: 1,
+            payload: Payload::Event {
+                event: Box::new(event),
+            },
+        })));
+    }
+
+    fn assert_focus_survives(label: &str, app: &mut QuackApp, tree: &mut Tree) {
+        tree.diff(app.view().as_widget());
+        assert!(
+            is_editor_focused(tree),
+            "composer TextEditor lost focus after: {label}"
+        );
+    }
+
+    #[test]
+    fn composer_keeps_focus_across_responses_banners_and_layout_changes() {
+        let mut app = app_with_ready_session();
+        let mut tree = Tree::new(app.view().as_widget());
+        focus_editor(&mut tree);
+        assert!(is_editor_focused(&mut tree));
+
+        // 1. Typing while a full streaming response arrives (empty transcript -> populated).
+        let _ = app.update(Message::DraftAction(text_editor::Action::Edit(
+            text_editor::Edit::Insert('h'),
+        )));
+        assert_focus_survives("typing plain char", &mut app, &mut tree);
+
+        let stream_events: Vec<(&str, Event)> = vec![
+            ("TurnStarted", Event::TurnStarted { turn: TurnId(1) }),
+            (
+                "TurnQueued",
+                Event::TurnQueued {
+                    waiting_for: "lock".into(),
+                },
+            ),
+            (
+                "ReasoningDelta1",
+                Event::ReasoningDelta {
+                    text: "think".into(),
+                },
+            ),
+            (
+                "ReasoningDelta2",
+                Event::ReasoningDelta {
+                    text: " more".into(),
+                },
+            ),
+            (
+                "AssistantDelta1",
+                Event::AssistantDelta {
+                    text: "Hello ".into(),
+                },
+            ),
+            (
+                "AssistantDelta2",
+                Event::AssistantDelta {
+                    text: "```rust\nfn main() {}\n```".into(),
+                },
+            ),
+            (
+                "AssistantRewrite",
+                Event::AssistantRewrite {
+                    text: "Hello world!".into(),
+                },
+            ),
+            (
+                "ToolCallBegin",
+                Event::ToolCallBegin {
+                    call: ToolCallInfo {
+                        call_id: CallId::from("c1"),
+                        name: "edit".into(),
+                        summary: "edit foo.rs".into(),
+                    },
+                },
+            ),
+            (
+                "ToolCallOutputDelta",
+                Event::ToolCallOutputDelta {
+                    call_id: CallId::from("c1"),
+                    chunk: "ok".into(),
+                },
+            ),
+            (
+                "ToolCallEnd",
+                Event::ToolCallEnd {
+                    call_id: CallId::from("c1"),
+                    result: ToolResultSummary {
+                        ok: true,
+                        summary: "edited".into(),
+                        detail: Some("--- a/x.rs\n+++ b/x.rs\n@@ -1 +1 @@\n-a\n+b\n".into()),
+                    },
+                },
+            ),
+            (
+                "ContextUpdate",
+                Event::ContextUpdate {
+                    used: 500,
+                    budget: 1000,
+                    window: Some(2000),
+                    cache_hit_percent: Some(50),
+                    threshold: Some(800),
+                    cache_hit_tokens: None,
+                },
+            ),
+            (
+                "Speed",
+                Event::Speed {
+                    ttft_ms: 120,
+                    tokens_per_sec: Some(42.0),
+                },
+            ),
+            (
+                "SessionTitle",
+                Event::SessionTitle {
+                    title: Some("Demo".into()),
+                },
+            ),
+            (
+                "Plan",
+                Event::Plan {
+                    checklist: "[~] Step 1\n[ ] Step 2".into(),
+                },
+            ),
+            (
+                "Diagnostics",
+                Event::Diagnostics {
+                    errors: 1,
+                    warnings: 2,
+                },
+            ),
+            (
+                "Notice",
+                Event::Notice {
+                    message: "note".into(),
+                },
+            ),
+            (
+                "Warning",
+                Event::Warning {
+                    message: "warn".into(),
+                },
+            ),
+            (
+                "TurnComplete",
+                Event::TurnComplete {
+                    turn: TurnId(1),
+                    usage: Usage {
+                        prompt_tokens: 100,
+                        completion_tokens: 20,
+                        cached_prompt_tokens: Some(50),
+                        ..Usage::default()
+                    },
+                },
+            ),
+            (
+                "Stats",
+                Event::Stats {
+                    report: Box::new(quack_protocol::StatsReport::default()),
+                },
+            ),
+            (
+                "SessionList",
+                Event::SessionList {
+                    sessions: Vec::new(),
+                },
+            ),
+            (
+                "ModelCatalog",
+                Event::ModelCatalog {
+                    providers: Vec::new(),
+                    current: Some("mock/tiny".into()),
+                },
+            ),
+        ];
+
+        for (label, ev) in stream_events {
+            send_event(&mut app, ev);
+            assert_focus_survives(label, &mut app, &mut tree);
+        }
+
+        // 2. Plan mode turn completing shows the plan-ready banner, then AcceptPlan hides it.
+        app.active_session_mut().expect("session").work_mode = WorkMode::Plan;
+        send_event(&mut app, Event::TurnStarted { turn: TurnId(2) });
+        assert_focus_survives("plan TurnStarted", &mut app, &mut tree);
+        send_event(&mut app, Event::PlanSubmitted { turn: TurnId(2) });
+        send_event(
+            &mut app,
+            Event::TurnComplete {
+                turn: TurnId(2),
+                usage: Usage::default(),
+            },
+        );
+        assert_focus_survives("plan TurnComplete banner appears", &mut app, &mut tree);
+        let _ = app.update(Message::AcceptPlan(false));
+        assert_focus_survives("plan banner disappears", &mut app, &mut tree);
+
+        // 3. Slash command suggestions appearing and disappearing as user types.
+        app.active_session_mut()
+            .expect("session")
+            .set_draft_text("");
+        let _ = app.update(Message::DraftAction(text_editor::Action::Edit(
+            text_editor::Edit::Insert('/'),
+        )));
+        assert_focus_survives("slash suggestion bar appears", &mut app, &mut tree);
+        let _ = app.update(Message::DraftAction(text_editor::Action::Edit(
+            text_editor::Edit::Insert(' '),
+        )));
+        assert_focus_survives("slash suggestion bar disappears", &mut app, &mut tree);
+
+        // 4. Async `@file` and `@file#symbol` suggestion arrivals while typing.
+        app.active_session_mut()
+            .expect("session")
+            .set_draft_text("check @src/main.rs");
+        assert_focus_survives("typing @file before FilesListed", &mut app, &mut tree);
+        let _ = app.update(Message::Bridge(BridgeEvent::FilesListed {
+            tab: 1,
+            files: vec!["src/main.rs".into()],
+        }));
+        assert_focus_survives(
+            "FilesListed arrives while typing @file",
+            &mut app,
+            &mut tree,
+        );
+        app.active_session_mut()
+            .expect("session")
+            .set_draft_text("check @src/main.rs#ma");
+        let _ = app.update(Message::Bridge(BridgeEvent::SymbolsListed {
+            tab: 1,
+            path: "src/main.rs".into(),
+            symbols: vec![WorkspaceSymbol {
+                name: "main".into(),
+                kind: "fn".into(),
+                start: 1,
+                end: 10,
+                signature: "fn main()".into(),
+            }],
+        }));
+        assert_focus_survives(
+            "SymbolsListed arrives while typing @file#symbol",
+            &mut app,
+            &mut tree,
+        );
+        let _ = app.update(Message::DraftAction(text_editor::Action::Edit(
+            text_editor::Edit::Insert(' '),
+        )));
+        assert_focus_survives("@mention suggestion bar disappears", &mut app, &mut tree);
+
+        // 5. Action error banner, thinking picker, and attachment chips appearing/disappearing.
+        let _ = app.update(Message::Bridge(BridgeEvent::OpError {
+            tab: 1,
+            message: "temporary failure".into(),
+        }));
+        assert_focus_survives("OpError banner appears", &mut app, &mut tree);
+        let _ = app.update(Message::DismissActionError);
+        assert_focus_survives("OpError banner dismissed", &mut app, &mut tree);
+
+        let _ = app.update(Message::ToggleApprovalsPicker);
+        assert_focus_survives("approvals picker opens", &mut app, &mut tree);
+        let _ = app.update(Message::ToggleThinkingPicker);
+        assert!(!app.forms.approvals_picker_open);
+        assert_focus_survives("thinking picker opens", &mut app, &mut tree);
+        let _ = app.update(Message::ToggleThinkingPicker);
+        assert_focus_survives("thinking picker closes", &mut app, &mut tree);
+
+        let _ = app.update(Message::AttachmentPicked(Some(PathBuf::from(
+            "/tmp/demo/a.rs",
+        ))));
+        assert_focus_survives("attachment chip appears", &mut app, &mut tree);
+        let _ = app.update(Message::RemoveAttachedFile(0));
+        assert_focus_survives("attachment chip removed", &mut app, &mut tree);
+
+        // 6. Context rail toggles and window resizes across 1180px and 960px breakpoints.
+        let _ = app.update(Message::ToggleContextRail);
+        assert_focus_survives("context rail collapsed", &mut app, &mut tree);
+        let _ = app.update(Message::ToggleContextRail);
+        assert_focus_survives("context rail expanded", &mut app, &mut tree);
+
+        let _ = app.update(Message::WindowResized(iced::Size::new(1100.0, 800.0)));
+        assert_focus_survives("resized below 1180px", &mut app, &mut tree);
+        let _ = app.update(Message::WindowResized(iced::Size::new(900.0, 800.0)));
+        assert_focus_survives("resized below 960px", &mut app, &mut tree);
+        let _ = app.update(Message::WindowResized(iced::Size::new(1480.0, 900.0)));
+        assert_focus_survives("resized back to 1480px", &mut app, &mut tree);
+
+        // 7. Toast overlay shown and expired.
+        let _ = app.update(Message::CycleTheme);
+        assert_focus_survives("toast shown", &mut app, &mut tree);
+        let _ = app.update(Message::Tick(Instant::now() + Duration::from_secs(5)));
+        assert_focus_survives("toast expired", &mut app, &mut tree);
+    }
+
+    #[test]
+    fn composer_focus_eligibility_respects_overlays_and_gates() {
+        let mut app = app_with_ready_session();
+        assert!(app.composer_accepts_focus());
+
+        // Busy streaming still allows typing in the composer.
+        send_event(&mut app, Event::TurnStarted { turn: TurnId(1) });
+        assert!(app.composer_accepts_focus());
+
+        // Decision plates block composer focus.
+        send_event(
+            &mut app,
+            Event::ApprovalRequest {
+                call_id: CallId::from("c1"),
+                request: ApprovalRequest::Tool {
+                    name: "shell".into(),
+                    arguments: "ls".into(),
+                },
+                always: vec![],
+            },
+        );
+        assert!(!app.composer_accepts_focus());
+        let _ = app.update(Message::ApproveOnce);
+        assert!(app.composer_accepts_focus());
+
+        send_event(
+            &mut app,
+            Event::Questions {
+                call_id: CallId::from("q1"),
+                questions: vec![Question {
+                    header: "Confirm".into(),
+                    question: "Proceed?".into(),
+                    options: vec![],
+                    recommended: None,
+                }],
+            },
+        );
+        assert!(!app.composer_accepts_focus());
+        let _ = app.update(Message::SubmitQuestions(false));
+        assert!(app.composer_accepts_focus());
+
+        // Modals, inline rename, setup panel, and narrow drawers block composer focus.
+        let _ = app.update(Message::OpenModal(ModalKind::Palette));
+        assert!(!app.composer_accepts_focus());
+        let _ = app.update(Message::CloseModal);
+        assert!(app.composer_accepts_focus());
+
+        let _ = app.update(Message::StartRename);
+        assert!(!app.composer_accepts_focus());
+        let _ = app.update(Message::CancelRename);
+        assert!(app.composer_accepts_focus());
+
+        let _ = app.update(Message::ToggleSetup(true));
+        assert!(!app.composer_accepts_focus());
+        let _ = app.update(Message::ToggleSetup(false));
+        assert!(app.composer_accepts_focus());
+    }
+
+    #[test]
+    fn draft_helpers_move_cursor_to_end() {
+        let mut app = app_with_ready_session();
+        {
+            let s = app.active_session_mut().expect("session");
+            s.input_history = vec!["first line\nsecond line".into()];
+            s.set_draft_text("check @src");
+        }
+
+        let _ = app.update(Message::InsertMention("src/app.rs".into()));
+        let s = app.active_session().expect("session");
+        assert_eq!(s.draft.text(), "check @src/app.rs ");
+        assert_eq!(s.draft.cursor().position.column, "check @src/app.rs ".len());
+
+        let _ = app.update(Message::InsertSlash("/compact".into()));
+        let s = app.active_session().expect("session");
+        assert_eq!(s.draft.text(), "/compact ");
+        assert_eq!(s.draft.cursor().position.column, "/compact ".len());
+
+        let _ = app.update(Message::HistoryStep(true));
+        let s = app.active_session().expect("session");
+        assert_eq!(s.draft.text(), "first line\nsecond line");
+        assert_eq!(s.draft.cursor().position.line, 1);
+        assert_eq!(s.draft.cursor().position.column, "second line".len());
+    }
+
+    #[test]
+    fn secondary_text_inputs_keep_focus_across_dynamic_updates() {
+        // 1. Header rename input survives compact_left resize and incoming title/diagnostic events.
+        let mut app = app_with_ready_session();
+        let _ = app.update(Message::StartRename);
+        let mut tree = Tree::new(app.view().as_widget());
+        {
+            let mut inputs = Vec::new();
+            collect_text_inputs(&mut tree, &mut inputs);
+            assert_eq!(inputs.len(), 1);
+            inputs[0].focus();
+        }
+        let _ = app.update(Message::WindowResized(iced::Size::new(900.0, 800.0)));
+        send_event(
+            &mut app,
+            Event::Diagnostics {
+                errors: 2,
+                warnings: 1,
+            },
+        );
+        tree.diff(app.view().as_widget());
+        {
+            let mut inputs = Vec::new();
+            collect_text_inputs(&mut tree, &mut inputs);
+            assert!(
+                inputs.first().is_some_and(|s| s.is_focused()),
+                "header rename text_input lost focus on resize"
+            );
+        }
+
+        // 2. Approval plate feedback input survives toggling "Always allow…".
+        let mut app = app_with_ready_session();
+        send_event(
+            &mut app,
+            Event::ApprovalRequest {
+                call_id: CallId::from("c1"),
+                request: ApprovalRequest::Tool {
+                    name: "shell".into(),
+                    arguments: "cargo test".into(),
+                },
+                always: vec!["shell:cargo test".into()],
+            },
+        );
+        let _ = app.update(Message::ToggleApprovalFeedback);
+        let mut tree = Tree::new(app.view().as_widget());
+        {
+            let mut inputs = Vec::new();
+            collect_text_inputs(&mut tree, &mut inputs);
+            assert_eq!(inputs.len(), 1);
+            inputs[0].focus();
+        }
+        let _ = app.update(Message::ToggleApprovalSave);
+        tree.diff(app.view().as_widget());
+        {
+            let mut inputs = Vec::new();
+            collect_text_inputs(&mut tree, &mut inputs);
+            assert!(
+                inputs.first().is_some_and(|s| s.is_focused()),
+                "approval feedback text_input lost focus when toggling Always allow"
+            );
+        }
+
+        // 3. Setup panel custom URL input survives ModelCatalog, Services, ServersDetected, and SignInResult.
+        let mut app = app_with_ready_session();
+        let _ = app.update(Message::ToggleSetup(true));
+        let mut tree = Tree::new(app.view().as_widget());
+        {
+            let mut inputs = Vec::new();
+            collect_text_inputs(&mut tree, &mut inputs);
+            assert_eq!(inputs.len(), 2, "custom url + custom key inputs");
+            inputs[0].focus();
+        }
+        send_event(
+            &mut app,
+            Event::ModelCatalog {
+                providers: vec![ProviderModels {
+                    id: "local".into(),
+                    available: true,
+                    note: String::new(),
+                    models: vec![ModelInfo {
+                        id: "llama".into(),
+                        alias: None,
+                        context_window: None,
+                        price: None,
+                        reasoning_efforts: vec![],
+                    }],
+                    bundled: false,
+                    key: None,
+                }],
+                current: Some("local/llama".into()),
+            },
+        );
+        send_event(
+            &mut app,
+            Event::ServersDetected {
+                servers: vec![DetectedServer {
+                    id: "ollama".into(),
+                    name: "Ollama".into(),
+                    base_url: "http://127.0.0.1:11434/v1".into(),
+                    api: Some("openai-chat".into()),
+                    configured: None,
+                    models: vec![],
+                    note: String::new(),
+                }],
+            },
+        );
+        send_event(
+            &mut app,
+            Event::Services {
+                services: vec![ServiceInfo {
+                    id: "svc".into(),
+                    name: "Hosted".into(),
+                    group: "hosted".into(),
+                    base_url: "https://example.test/v1".into(),
+                    env: Some("SVC_KEY".into()),
+                    ready: false,
+                    subscription: false,
+                    key: None,
+                }],
+            },
+        );
+        tree.diff(app.view().as_widget());
+        {
+            let mut inputs = Vec::new();
+            collect_text_inputs(&mut tree, &mut inputs);
+            // Index 0 is the newly added service API key input; index 1 is custom_url!
+            assert_eq!(inputs.len(), 3);
+            assert!(
+                inputs[1].is_focused(),
+                "setup custom_url text_input lost focus when catalog/services arrived"
+            );
+            // Now focus the service API key input (index 0) and verify SignInResult error preserves it.
+            inputs[0].focus();
+        }
+        send_event(
+            &mut app,
+            Event::SignInResult {
+                id: "svc".into(),
+                error: Some("cancelled".into()),
+            },
+        );
+        tree.diff(app.view().as_widget());
+        {
+            let mut inputs = Vec::new();
+            collect_text_inputs(&mut tree, &mut inputs);
+            assert!(
+                inputs[0].is_focused(),
+                "setup service API key text_input lost focus when sign_in_error appeared"
+            );
+        }
+    }
+
+    #[test]
+    fn approvals_picker_and_yolo_toggle_preserve_focus_and_restore_previous_policy() {
+        let mut app = app_with_ready_session();
+        send_event(
+            &mut app,
+            Event::ModeChanged {
+                work_mode: WorkMode::Edit,
+                approvals: ApprovalPolicy::Allow,
+            },
+        );
+        let mut tree = Tree::new(app.view().as_widget());
+        focus_editor(&mut tree);
+
+        // Open Approvals picker, pick YOLO -> closes picker, records Allow, keeps focus.
+        let _ = app.update(Message::ToggleApprovalsPicker);
+        assert!(app.forms.approvals_picker_open);
+        assert_focus_survives("approvals picker opened", &mut app, &mut tree);
+
+        let _ = app.update(Message::SetApprovalPolicy(ApprovalPolicy::Yolo));
+        assert!(!app.forms.approvals_picker_open);
+        assert_eq!(
+            app.active_session().expect("session").pre_yolo_approvals,
+            Some(ApprovalPolicy::Allow)
+        );
+        send_event(
+            &mut app,
+            Event::ModeChanged {
+                work_mode: WorkMode::Edit,
+                approvals: ApprovalPolicy::Yolo,
+            },
+        );
+        assert_focus_survives("switched to YOLO", &mut app, &mut tree);
+
+        // Toggling YOLO off restores the pre-YOLO policy and clears saved state.
+        let _ = app.update(Message::ToggleYolo(None));
+        assert_eq!(
+            app.active_session().expect("session").pre_yolo_approvals,
+            None
+        );
+
+        // Escape dismisses an open Approvals picker without losing focus.
+        let _ = app.update(Message::ToggleApprovalsPicker);
+        assert!(app.forms.approvals_picker_open);
+        let _ = app.update(Message::KeyPressed(
+            keyboard::Key::Named(keyboard::key::Named::Escape),
+            keyboard::Modifiers::empty(),
+        ));
+        assert!(!app.forms.approvals_picker_open);
+        assert_focus_survives("Escape dismissed approvals picker", &mut app, &mut tree);
+    }
 }

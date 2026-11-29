@@ -22,6 +22,7 @@ mod mcp_ask;
 mod mentions;
 mod models;
 mod nudge;
+mod plan_reply;
 mod sandbox;
 pub mod secrets;
 mod session;

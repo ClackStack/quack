@@ -9,6 +9,7 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
 use common::{turn, workspace};
+use quack_core::protocol::{Event, Op, ReplayItem, WorkMode};
 use quack_core::{Engine, Resume};
 use serde_json::{Value, json};
 use wiremock::matchers::{method, path};
@@ -93,6 +94,7 @@ async fn signed_thinking_and_the_plan_stay_in_an_append_only_history() {
     let server = MockServer::start().await;
     let plan =
         json!({"items":[{"text":"read","status":"in_progress"},{"text":"fix","status":"pending"}]});
+    let submitted = "<proposed_plan>\nFix the issue and run the tests.\n</proposed_plan>";
     Mock::given(method("POST"))
         .and(path("/v1/messages"))
         .respond_with(Script(Mutex::new(VecDeque::from([
@@ -106,7 +108,7 @@ async fn signed_thinking_and_the_plan_stay_in_an_append_only_history() {
             reply(
                 &[
                     json!({"type":"thinking","thinking":"","signature":"S2"}),
-                    json!({"type":"text","text":"Done."}),
+                    json!({"type":"text","text":submitted}),
                 ],
                 "end_turn",
             ),
@@ -128,11 +130,28 @@ async fn signed_thinking_and_the_plan_stay_in_an_append_only_history() {
         Engine::spawn_with(Arc::new(loaded), resume)
     };
     let mut live = spawn(Resume::New);
-    turn(&mut live, "go").await;
+    live.submit(Op::SetWorkMode {
+        mode: WorkMode::Plan,
+    })
+    .await;
+    let events = turn(&mut live, "go").await;
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, Event::PlanSubmitted { .. }))
+    );
     turn(&mut live, "again").await;
     live.shutdown().await;
     let mut resumed = spawn(Resume::Latest);
-    turn(&mut resumed, "third").await;
+    let events = turn(&mut resumed, "third").await;
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, Event::SessionResumed { items, .. }
+                if items.iter().any(|item| matches!(item, ReplayItem::Assistant { text }
+                    if text == "Fix the issue and run the tests."))
+            ))
+    );
     resumed.shutdown().await;
 
     let bodies: Vec<Value> = server
@@ -168,4 +187,5 @@ async fn signed_thinking_and_the_plan_stay_in_an_append_only_history() {
         m[2][3]["content"][0],
         json!({"type":"thinking","thinking":"","signature":"S2"})
     );
+    assert_eq!(m[2][3]["content"][1]["text"], submitted);
 }

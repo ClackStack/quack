@@ -9,7 +9,7 @@ use quack_config::hooks::HookEvent;
 use quack_config::settings::{NetworkSettings, SecretGuardMode};
 use quack_protocol::{
     ApprovalDecision, ApprovalRequest, CallId, EgressKind, EngineError, EngineErrorKind, Event,
-    Question, ToolCallInfo, ToolResultSummary, TurnId, Usage, WriteScope,
+    Question, ToolCallInfo, ToolResultSummary, TurnId, Usage, WorkMode, WriteScope,
 };
 use quack_providers::{
     ChatRequest, EgressDraft, EgressLedger, ErrorKind, FinishReason, Message, ResponseBuilder,
@@ -164,6 +164,8 @@ pub(crate) struct Prompt {
     pub images: Vec<quack_protocol::Image>,
     /// Context from `session_start` hooks, for the session's first prompt.
     pub start: Option<tokio::task::JoinHandle<Vec<String>>>,
+    /// This user turn was launched with the Plan-mode prompt.
+    pub planning: bool,
 }
 
 impl TurnCtx {
@@ -262,7 +264,11 @@ impl TurnCtx {
 
     /// Add to history and the session log together, so the log is the source of truth.
     fn push(&self, history: &mut Vec<Message>, m: Message) {
-        session::record_message(self.log.as_ref(), &m);
+        self.push_message(history, m, false);
+    }
+
+    fn push_message(&self, history: &mut Vec<Message>, m: Message, plan_submitted: bool) {
+        session::record_message(self.log.as_ref(), &m, plan_submitted);
         history.push(m);
         if !crate::secrets::should_skip_guard(&self.network, self.setup.provider.base_url())
             && let Ok(mut guard) = self.egress_guard.lock()
@@ -789,7 +795,7 @@ pub(crate) async fn run(ctx: TurnCtx, mut history: Vec<Message>, prompt: Prompt)
             }
             steps += 1;
             let estimated = crate::context::fit(&ctx, &mut history).await;
-            let (msg, usage) = match stream_step(&ctx, &history).await {
+            let (msg, usage, finish) = match stream_step(&ctx, &history).await {
                 Ok(r) => {
                     dropped = 0;
                     truncated = 0;
@@ -900,7 +906,22 @@ pub(crate) async fn run(ctx: TurnCtx, mut history: Vec<Message>, prompt: Prompt)
                 );
                 continue;
             }
-            ctx.push(&mut history, msg);
+            let proposed_plan = match &msg {
+                Message::Assistant { content, .. }
+                    if no_calls
+                        && finish == FinishReason::Stop
+                        && prompt.planning
+                        && !ctx.cancel.is_cancelled()
+                        && ctx
+                            .perms
+                            .lock()
+                            .is_ok_and(|p| p.work_mode == WorkMode::Plan) =>
+                {
+                    crate::plan_reply::submitted(content).map(str::to_owned)
+                }
+                _ => None,
+            };
+            ctx.push_message(&mut history, msg, proposed_plan.is_some());
             completed_steps += 1;
             if !reported {
                 // Servers that do not report usage still get a live context figure.
@@ -919,6 +940,10 @@ pub(crate) async fn run(ctx: TurnCtx, mut history: Vec<Message>, prompt: Prompt)
                     ctx.emit(Event::Warning {
                         message: "the model returned an empty response".into(),
                     });
+                }
+                if let Some(text) = proposed_plan {
+                    ctx.emit(Event::AssistantRewrite { text });
+                    ctx.emit(Event::PlanSubmitted { turn: ctx.turn });
                 }
                 break 'steps StepEnd::Done;
             }
@@ -1432,7 +1457,7 @@ pub(crate) fn cache_key(ctx: &TurnCtx) -> String {
 async fn stream_step(
     ctx: &TurnCtx,
     history: &[Message],
-) -> Result<(Message, Option<Usage>), StepEnd> {
+) -> Result<(Message, Option<Usage>, FinishReason), StepEnd> {
     let s = &ctx.setup;
     let (sys_override, ctx_override) = ctx.egress_overrides();
     let messages =
@@ -1520,7 +1545,7 @@ async fn stream_step(
     .await;
     ctx.record_request(b.usage.as_ref(), sent.elapsed());
     result?;
-    match &b.finish {
+    let finish = match b.finish.take() {
         None => {
             return Err(StepEnd::Dropped(format!(
                 "{}: the stream ended without a finish reason",
@@ -1535,8 +1560,8 @@ async fn stream_step(
             );
             return Err(StepEnd::Aborted("response filtered".into()));
         }
-        _ => {}
-    }
+        Some(finish) => finish,
+    };
     let tail = gate.finish();
     if !tail.is_empty() {
         ctx.emit(Event::AssistantDelta { text: tail });
@@ -1584,7 +1609,7 @@ async fn stream_step(
         }
         dedupe_ids(tool_calls, history);
     }
-    Ok((msg, usage))
+    Ok((msg, usage, finish))
 }
 
 /// Report time to first token and generation speed. Output tokens come from the server's
@@ -1882,7 +1907,7 @@ async fn run_call(ctx: &TurnCtx, call: &ToolCall, history_index: usize) -> ToolO
     if let Ok(p) = ctx.perms.lock() {
         if p.sandbox_off || p.mode == quack_config::settings::PermissionMode::Yolo {
             tctx.sandbox = quack_tools::SandboxState::Off;
-        } else if p.work_mode == quack_config::settings::WorkMode::Plan
+        } else if p.work_mode == WorkMode::Plan
             && matches!(tctx.sandbox, quack_tools::SandboxState::On(_))
         {
             tctx.sandbox =

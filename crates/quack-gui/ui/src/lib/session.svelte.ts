@@ -30,6 +30,7 @@ import type {
 	SkillInfo,
 	StatsReport,
 	ToolProbeReport,
+	TurnId,
 	WriteScope
 } from '#lib/protocol';
 import type {
@@ -41,7 +42,7 @@ import type {
 } from '#lib/transport/types';
 import { parseDiff, type FileDiff } from './diff';
 import type { HookRunEntry } from './extensions';
-import { parsePlanSteps } from './jobs';
+import { parsePlanSteps, type PlanStep } from './jobs';
 import { recordModelSpeed } from './modelStats';
 import { formatTomlStringArray, parseTomlString, type SettingsSectionId } from './settings';
 import { extractLastCodeBlock, formatTurnSummary } from './stats';
@@ -252,8 +253,8 @@ export class Session {
 		note: string | null;
 	} | null>(null);
 	plan = $state('');
-	/** True after a planning turn finishes with a plan ready to review and carry out. */
-	planReviewReady = $state(false);
+	/** Pending steps from the submitted turn, or null when no plan awaits review. */
+	planReviewSteps = $state.raw<readonly PlanStep[] | null>(null);
 	agents = $state<AgentRun[]>([]);
 	sessions = $state<SessionSummary[]>([]);
 	resumed = $state(false);
@@ -364,6 +365,12 @@ export class Session {
 	/** Transient clipboard confirmation toast (`copied 412 chars`). */
 	copyToast = $state<string | null>(null);
 
+	get planReviewReady() {
+		return (
+			this.planReviewSteps !== null && this.workMode === 'plan' && !this.streaming && !this.turnPending
+		);
+	}
+
 	get canSubmit() {
 		return (
 			!this.closed &&
@@ -396,12 +403,10 @@ export class Session {
 
 	#transport: Transport;
 	#progressSinceWarning = false;
-	#turnWorkMode: WorkMode | null = null;
+	#planTurn: { id: TurnId; submitted: boolean; checklistUpdated: boolean } | null = null;
 	#turnCompacting = false;
-	#turnPlanUpdated = false;
 	#turnToolCount = 0;
 	#turnStartIndex = 0;
-	#planStaleForReview = false;
 	#pendingForkOpenPicker = false;
 	#pendingSettingSaves = 0;
 	#reloadAfterSettingSaved = false;
@@ -630,15 +635,23 @@ export class Session {
 				this.issue = null;
 				this.actionError = null;
 				this.#progressSinceWarning = false;
-				this.planReviewReady = false;
-				this.#turnWorkMode = this.workMode;
+				this.planReviewSteps = null;
+				this.#planTurn = this.workMode === 'plan'
+					? { id: ev.turn, submitted: false, checklistUpdated: false }
+					: null;
 				this.#turnCompacting = false;
-				this.#turnPlanUpdated = false;
 				break;
 			case 'compacting':
 				if (ev.reason === '/compact') this.#turnCompacting = true;
 				break;
+			case 'plan_submitted': {
+				const active = this.#planTurn;
+				if (active && active.id === ev.turn) active.submitted = true;
+				break;
+			}
 			case 'turn_complete': {
+				const planTurn = this.#planTurn;
+				if (planTurn && planTurn.id !== ev.turn) break;
 				const durationMs =
 					this.turnStartedAt !== null ? Math.max(0, Date.now() - this.turnStartedAt) : null;
 				const toolsCount = this.#turnToolCount;
@@ -652,22 +665,14 @@ export class Session {
 				this.questions = null;
 				this.stepLimit = null;
 				this.workspaceFiles = null;
-				const startedMode = this.#turnWorkMode ?? this.workMode;
 				const compactOnly = this.#turnCompacting;
-				const planUpdated = this.#turnPlanUpdated;
-				this.#turnWorkMode = null;
 				this.#turnCompacting = false;
-				this.#turnPlanUpdated = false;
-				if (startedMode === 'edit' && !compactOnly) {
-					this.#planStaleForReview = true;
+				this.#planTurn = null;
+				if (planTurn?.submitted && this.workMode === 'plan' && !compactOnly) {
+					this.planReviewSteps = planTurn.checklistUpdated
+						? parsePlanSteps(this.plan).filter((step) => step.state !== 'x')
+						: [];
 				}
-				const steps = parsePlanSteps(this.plan);
-				const hasUnfinished = steps.some((step) => step.state !== 'x');
-				this.planReviewReady =
-					this.workMode === 'plan' &&
-					startedMode === 'plan' &&
-					!compactOnly &&
-					(steps.length > 0 ? hasUnfinished && !this.#planStaleForReview : !planUpdated);
 				if (this.issue?.kind === 'warning' && this.#progressSinceWarning) this.issue = null;
 				this.lastUsage = {
 					prompt: ev.usage.prompt_tokens,
@@ -706,6 +711,7 @@ export class Session {
 				this.stepLimit = { turn: ev.turn, limit: ev.limit };
 				break;
 			case 'turn_aborted':
+				if (this.#planTurn && this.#planTurn.id !== ev.turn) break;
 				this.turnPending = false;
 				this.turnQueued = null;
 				this.turnStartedAt = null;
@@ -715,10 +721,8 @@ export class Session {
 				this.approval = null;
 				this.questions = null;
 				this.stepLimit = null;
-				this.planReviewReady = false;
-				this.#turnWorkMode = null;
+				this.#clearPlanReview();
 				this.#turnCompacting = false;
-				this.#turnPlanUpdated = false;
 				if (this.issue?.kind !== 'error') this.issue = { kind: 'aborted', message: ev.reason };
 				this.items.push({
 					kind: 'system',
@@ -757,25 +761,15 @@ export class Session {
 					note: ev.report.note ?? null
 				};
 				break;
-			case 'plan': {
+			case 'plan':
 				this.plan = ev.checklist;
-				const steps = parsePlanSteps(ev.checklist);
-				const hasUnfinished = steps.some((step) => step.state !== 'x');
-				if (this.streaming) this.#turnPlanUpdated = true;
-				const activeMode = this.#turnWorkMode ?? this.workMode;
-				if (activeMode === 'plan' && hasUnfinished) {
-					this.#planStaleForReview = false;
-				}
-				if (!hasUnfinished) {
-					this.planReviewReady = false;
-				}
+				if (this.#planTurn) this.#planTurn.checklistUpdated = true;
 				break;
-			}
 			case 'mode_changed':
 				// Authoritative for both controls; no need to remember a previous mode.
 				this.workMode = ev.work_mode;
 				this.approvals = ev.approvals;
-				if (ev.work_mode !== 'plan') this.planReviewReady = false;
+				if (ev.work_mode !== 'plan') this.#clearPlanReview();
 				break;
 			case 'permission_mode':
 				// Legacy single-control notification: `plan` named the work mode.
@@ -783,7 +777,7 @@ export class Session {
 				else {
 					this.workMode = 'edit';
 					this.approvals = ev.mode as ApprovalPolicy;
-					this.planReviewReady = false;
+					this.#clearPlanReview();
 				}
 				break;
 			case 'sign_in_url':
@@ -1077,7 +1071,7 @@ export class Session {
 				break;
 			case 'rewound': {
 				this.#sealStreams();
-				this.planReviewReady = false;
+				this.#clearPlanReview();
 				this.rewindConflict = null;
 				this.rewindPoints = null;
 				this.rewindLoading = false;
@@ -1391,10 +1385,8 @@ export class Session {
 		this.#sealStreams();
 		this.approval = null;
 		this.questions = null;
-		this.planReviewReady = false;
-		this.#turnWorkMode = null;
+		this.#clearPlanReview();
 		this.#turnCompacting = false;
-		this.#turnPlanUpdated = false;
 		if (reason) this.items.push({ kind: 'system', id: nextId(), tone: 'error', text: reason });
 	}
 
@@ -1404,18 +1396,20 @@ export class Session {
 		this.signInError = null;
 	}
 
+	#clearPlanReview() {
+		this.planReviewSteps = null;
+		this.#planTurn = null;
+	}
+
 	#resetConversation() {
 		this.items = [];
 		this.draft = '';
 		this.plan = '';
-		this.planReviewReady = false;
+		this.#clearPlanReview();
 		this.turnStartedAt = null;
 		this.turnQueued = null;
 		this.#turnToolCount = 0;
-		this.#turnWorkMode = null;
 		this.#turnCompacting = false;
-		this.#turnPlanUpdated = false;
-		this.#planStaleForReview = false;
 		this.agents = [];
 		this.context = null;
 		this.contextReport = null;
@@ -1517,7 +1511,7 @@ export class Session {
 		if (!cleanText && files.length === 0 && images.length === 0) return false;
 		this.sending = true;
 		this.#sealStreams();
-		this.planReviewReady = false;
+		this.#clearPlanReview();
 		this.turnPending = true;
 		const id = nextId();
 		this.items.push({ kind: 'user', id, text: cleanText || text, files, images });
@@ -1638,8 +1632,7 @@ export class Session {
 		return this.#send({ op: 'set_approval_policy', policy });
 	}
 	async acceptPlan(clearContext = false) {
-		this.planReviewReady = false;
-		this.#planStaleForReview = true;
+		this.#clearPlanReview();
 		// An empty mode keeps the current approvals; the engine performs the handoff.
 		return this.#send({
 			op: 'accept_plan',

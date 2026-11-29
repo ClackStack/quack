@@ -115,7 +115,6 @@ impl App {
     /// The engine preserves approvals and performs any planner/fresh-context handoff.
     pub(super) fn accept_plan(&mut self, clear_context: bool) {
         self.review = None;
-        self.plan_stale_for_review = true;
         self.startup_dismissed = true;
         let label = if clear_context {
             "Carry out the plan above (fresh context)."
@@ -294,10 +293,7 @@ impl App {
                 self.plan.clear();
                 self.plan_expanded = false;
                 self.review = None;
-                self.turn_work_mode = None;
-                self.turn_compacting = false;
-                self.turn_plan_updated = false;
-                self.plan_stale_for_review = false;
+                self.plan_turn = None;
                 self.context = None;
                 self.growth.clear();
                 self.speed = None;

@@ -21,6 +21,7 @@ use crate::icons;
 use crate::messages::{Message, ModalKind, UiForms};
 use crate::session::{AgentRun, SessionState, ShowReasoningMode, TranscriptItem};
 use crate::theme::{self, NoticeTone, Tokens};
+use crate::widgets::markdown::CodeHighlights;
 use crate::widgets::{badge, copy_button, hairline, status_dot, v_hairline};
 
 pub const TRANSCRIPT_SCROLL_ID: &str = "quack-transcript-scroll";
@@ -28,6 +29,7 @@ pub const TRANSCRIPT_SCROLL_ID: &str = "quack-transcript-scroll";
 pub fn view<'a>(
     session: &'a SessionState,
     forms: &'a UiForms,
+    highlights: &'a CodeHighlights,
     now: Instant,
     theme: &Theme,
 ) -> Element<'a, Message> {
@@ -74,7 +76,7 @@ pub fn view<'a>(
         {
             continue;
         }
-        list = list.push(render_item(item, session, forms, now, theme, t));
+        list = list.push(render_item(item, session, forms, highlights, now, theme, t));
     }
 
     // Live activity strip at the bottom while queued or actively running.
@@ -85,7 +87,7 @@ pub fn view<'a>(
                     status_dot(t.sky, 7.0),
                     text(format!("Queued — waiting for {reason}"))
                         .font(fonts::PROSE_ITALIC)
-                        .size(13.5)
+                        .size(15)
                         .color(t.sky_ink),
                 ]
                 .spacing(8)
@@ -108,20 +110,33 @@ pub fn view<'a>(
             "Working…".to_owned()
         };
         let mut activity = row![
-            status_dot(t.duck, 7.0),
+            container(status_dot(t.duck, 7.0)).padding(Padding {
+                top: 6.0,
+                ..Padding::ZERO
+            }),
             text(activity_label)
                 .font(fonts::PROSE_ITALIC)
-                .size(13.5)
-                .color(t.ink_3),
+                .size(15)
+                .color(t.ink_3)
+                .width(Fill)
+                .wrapping(text::Wrapping::WordOrGlyph),
         ]
         .spacing(8)
-        .align_y(Alignment::Center);
+        .width(Fill)
+        .align_y(Alignment::Start);
         if elapsed_ms >= 1_000 {
             activity = activity.push(
-                text(format_duration_ms(elapsed_ms))
-                    .font(fonts::MONO)
-                    .size(11.5)
-                    .color(t.ink_3),
+                container(
+                    text(format_duration_ms(elapsed_ms))
+                        .font(fonts::MONO)
+                        .size(13)
+                        .color(t.ink_3)
+                        .wrapping(text::Wrapping::None),
+                )
+                .padding(Padding {
+                    top: 1.5,
+                    ..Padding::ZERO
+                }),
             );
         }
         list = list.push(activity);
@@ -161,10 +176,10 @@ fn render_compat_banner<'a>(session: &'a SessionState, t: Tokens) -> Element<'a,
             status_dot(t.sky, 7.0),
             text(headline)
                 .font(fonts::UI_MEDIUM)
-                .size(12.5)
+                .size(14)
                 .color(t.sky_ink)
                 .width(Fill),
-            button(text("Review & import…").font(fonts::UI_SEMIBOLD).size(11.5))
+            button(text("Review & import…").font(fonts::UI_SEMIBOLD).size(13))
                 .padding([4, 10])
                 .style(theme::btn_primary)
                 .on_press(Message::OpenModal(ModalKind::Compat)),
@@ -214,11 +229,11 @@ fn empty_state<'a>(session: &'a SessionState, t: Tokens) -> Element<'a, Message>
     let mut body = column![
         text(heading)
             .font(fonts::PROSE_SEMIBOLD)
-            .size(21)
+            .size(23)
             .color(t.ink),
         text(lead)
             .font(fonts::PROSE)
-            .size(15)
+            .size(16.5)
             .color(t.ink_2)
             .center(),
     ]
@@ -251,8 +266,8 @@ fn empty_state<'a>(session: &'a SessionState, t: Tokens) -> Element<'a, Message>
 fn hint_chip<'a>(key: &'a str, label: &'a str, t: Tokens) -> Element<'a, Message> {
     container(
         row![
-            text(key).font(fonts::MONO).size(11).color(t.sky_ink),
-            text(label).font(fonts::UI).size(11.5).color(t.ink_2),
+            text(key).font(fonts::MONO).size(12.5).color(t.sky_ink),
+            text(label).font(fonts::UI).size(13).color(t.ink_2),
         ]
         .spacing(6)
         .align_y(Alignment::Center),
@@ -266,6 +281,7 @@ fn render_item<'a>(
     item: &'a TranscriptItem,
     session: &'a SessionState,
     forms: &'a UiForms,
+    highlights: &'a CodeHighlights,
     now: Instant,
     theme: &Theme,
     t: Tokens,
@@ -278,15 +294,14 @@ fn render_item<'a>(
             images,
         } => {
             let mut inner = column![
-                text("YOU")
-                    .font(fonts::UI_SEMIBOLD)
-                    .size(10.5)
-                    .color(t.fail),
+                text("YOU").font(fonts::UI_SEMIBOLD).size(12).color(t.fail),
                 text(body)
                     .font(fonts::PROSE)
-                    .size(15)
+                    .size(16.5)
                     .line_height(1.58)
-                    .color(t.ink),
+                    .color(t.ink)
+                    .width(Fill)
+                    .wrapping(text::Wrapping::WordOrGlyph),
             ]
             .spacing(6)
             .width(Fill);
@@ -313,12 +328,12 @@ fn render_item<'a>(
                             "Restore to here…"
                         })
                         .font(fonts::UI_MEDIUM)
-                        .size(11)
+                        .size(12.5)
                     )
                     .padding([2, 7])
                     .style(theme::btn_ghost)
                     .on_press(Message::ToggleInlineRewind(*id)),
-                    button(text("Try another model").font(fonts::UI_MEDIUM).size(11))
+                    button(text("Try another model").font(fonts::UI_MEDIUM).size(12.5))
                         .padding([2, 7])
                         .style(theme::btn_ghost)
                         .on_press(Message::TryAnotherModel),
@@ -336,7 +351,7 @@ fn render_item<'a>(
                         .unwrap_or_default();
 
                     let mut rewind_btns = row![
-                        button(text("Conversation").font(fonts::UI_MEDIUM).size(11))
+                        button(text("Conversation").font(fonts::UI_MEDIUM).size(12.5))
                             .padding([3, 8])
                             .style(theme::btn_default)
                             .on_press(Message::RewindTo {
@@ -350,7 +365,7 @@ fn render_item<'a>(
 
                     if !changed_files.is_empty() {
                         rewind_btns = rewind_btns.push(
-                            button(text("Files only").font(fonts::UI_MEDIUM).size(11))
+                            button(text("Files only").font(fonts::UI_MEDIUM).size(12.5))
                                 .padding([3, 8])
                                 .style(theme::btn_default)
                                 .on_press(Message::RewindTo {
@@ -363,7 +378,7 @@ fn render_item<'a>(
                             button(
                                 text("Conversation & files")
                                     .font(fonts::UI_SEMIBOLD)
-                                    .size(11),
+                                    .size(12.5),
                             )
                             .padding([3, 9])
                             .style(theme::btn_primary)
@@ -375,7 +390,7 @@ fn render_item<'a>(
                         );
                     }
                     rewind_btns = rewind_btns.push(
-                        button(text("Cancel").font(fonts::UI).size(11))
+                        button(text("Cancel").font(fonts::UI).size(12.5))
                             .padding([3, 7])
                             .style(theme::btn_ghost)
                             .on_press(Message::ToggleInlineRewind(*id)),
@@ -390,7 +405,12 @@ fn render_item<'a>(
                     inner = inner.push(
                         container(
                             column![
-                                text(note).font(fonts::MONO).size(10.5).color(t.ink_3),
+                                text(note)
+                                    .font(fonts::MONO)
+                                    .size(12)
+                                    .color(t.ink_3)
+                                    .width(Fill)
+                                    .wrapping(text::Wrapping::WordOrGlyph),
                                 rewind_btns.wrap(),
                             ]
                             .spacing(5),
@@ -442,7 +462,7 @@ fn render_item<'a>(
             let mut byline = row![
                 text("QUACK")
                     .font(fonts::UI_SEMIBOLD)
-                    .size(10.5)
+                    .size(12)
                     .color(t.sky_ink),
             ]
             .spacing(6)
@@ -453,12 +473,12 @@ fn render_item<'a>(
                 byline = byline.push(
                     text("writing…")
                         .font(fonts::MONO)
-                        .size(11)
+                        .size(12.5)
                         .color(t.duck_ink),
                 );
             }
 
-            let rendered = markdown.view(theme).map(Message::Markdown);
+            let rendered = markdown.view(theme, highlights).map(Message::Markdown);
             let block = column![byline, rendered].spacing(6).width(Fill);
 
             let raw_copy = raw.clone();
@@ -492,10 +512,7 @@ fn render_item<'a>(
             let toggle = button(
                 row![
                     chevron,
-                    text(label)
-                        .font(fonts::UI_SEMIBOLD)
-                        .size(11.5)
-                        .color(t.ink_3),
+                    text(label).font(fonts::UI_SEMIBOLD).size(13).color(t.ink_3),
                 ]
                 .spacing(5)
                 .align_y(Alignment::Center),
@@ -510,9 +527,11 @@ fn render_item<'a>(
                     container(
                         text(thoughts)
                             .font(fonts::PROSE_ITALIC)
-                            .size(13.5)
+                            .size(15)
                             .line_height(1.5)
-                            .color(t.ink_2),
+                            .color(t.ink_2)
+                            .width(Fill)
+                            .wrapping(text::Wrapping::WordOrGlyph),
                     )
                     .padding([2, 10])
                     .width(Fill),
@@ -560,15 +579,21 @@ fn render_item<'a>(
 
         TranscriptItem::System {
             tone, text: msg, ..
-        } => container(text(msg).font(fonts::UI).size(13))
-            .padding([8, 12])
-            .width(Fill)
-            .style(theme::notice_box(*tone))
-            .into(),
+        } => container(
+            text(msg)
+                .font(fonts::UI)
+                .size(14.5)
+                .width(Fill)
+                .wrapping(text::Wrapping::WordOrGlyph),
+        )
+        .padding([8, 12])
+        .width(Fill)
+        .style(theme::notice_box(*tone))
+        .into(),
 
         TranscriptItem::Compacted { summary, .. } => row![
             hairline(t.rule_soft),
-            container(text(summary).font(fonts::MONO).size(11.5).color(t.ink_3)).padding([2, 10]),
+            container(text(summary).font(fonts::MONO).size(13).color(t.ink_3)).padding([2, 10]),
             hairline(t.rule_soft),
         ]
         .align_y(Alignment::Center)
@@ -586,16 +611,23 @@ fn render_item<'a>(
                 items.len(),
                 if items.len() == 1 { "" } else { "s" }
             );
-            container(text(label).font(fonts::MONO).size(11.5).color(t.ink_3))
-                .padding([6, 10])
-                .width(Fill)
-                .style(theme::soft_card)
-                .into()
+            container(
+                text(label)
+                    .font(fonts::MONO)
+                    .size(13)
+                    .color(t.ink_3)
+                    .width(Fill)
+                    .wrapping(text::Wrapping::WordOrGlyph),
+            )
+            .padding([6, 10])
+            .width(Fill)
+            .style(theme::soft_card)
+            .into()
         }
 
         TranscriptItem::TurnSummary { text: meta, .. } => row![
             hairline(t.rule_soft),
-            container(text(meta).font(fonts::MONO).size(11).color(t.ink_3)).padding([0, 8]),
+            container(text(meta).font(fonts::MONO).size(12.5).color(t.ink_3)).padding([0, 8]),
             hairline(t.rule_soft),
         ]
         .align_y(Alignment::Center)
@@ -634,16 +666,20 @@ fn render_tool_card<'a>(
         !output.is_empty() || detail.is_some_and(|d| !d.is_empty()) || linked_agent.is_some();
 
     let mut header_row = row![
-        status_dot(dot_col, 7.0),
+        container(status_dot(dot_col, 7.0)).padding(Padding {
+            top: 5.5,
+            ..Padding::ZERO
+        }),
         text(title_text)
             .font(fonts::MONO)
-            .size(12.5)
+            .size(14)
             .color(t.ink)
             .width(Fill)
-            .wrapping(text::Wrapping::None),
+            .wrapping(text::Wrapping::WordOrGlyph),
     ]
     .spacing(8)
-    .align_y(Alignment::Center);
+    .width(Fill)
+    .align_y(Alignment::Start);
 
     if let Some(run) = linked_agent {
         let cid = call_id.to_owned();
@@ -652,7 +688,8 @@ fn render_tool_card<'a>(
             button(
                 text(format!("Inspect ({})", run.steps.len()))
                     .font(fonts::MONO)
-                    .size(10.5),
+                    .size(12)
+                    .wrapping(text::Wrapping::None),
             )
             .padding([2, 7])
             .style(theme::btn_default)
@@ -664,19 +701,32 @@ fn render_tool_card<'a>(
         && ms >= 1_000
     {
         header_row = header_row.push(
-            text(format_duration_ms(ms))
-                .font(fonts::MONO)
-                .size(11)
-                .color(if ok.is_none() { t.duck_ink } else { t.ink_3 }),
+            container(
+                text(format_duration_ms(ms))
+                    .font(fonts::MONO)
+                    .size(12.5)
+                    .color(if ok.is_none() { t.duck_ink } else { t.ink_3 })
+                    .wrapping(text::Wrapping::None),
+            )
+            .padding(Padding {
+                top: 1.5,
+                ..Padding::ZERO
+            }),
         );
     }
 
     if has_body {
-        header_row = header_row.push(if open {
-            icons::chevron_down(13.0, Some(t.ink_3))
-        } else {
-            icons::chevron_right(13.0, Some(t.ink_3))
-        });
+        header_row = header_row.push(
+            container(if open {
+                icons::chevron_down(13.0, Some(t.ink_3))
+            } else {
+                icons::chevron_right(13.0, Some(t.ink_3))
+            })
+            .padding(Padding {
+                top: 2.5,
+                ..Padding::ZERO
+            }),
+        );
     }
 
     let head_btn = button(header_row)
@@ -701,9 +751,12 @@ fn render_tool_card<'a>(
                 container(
                     text(compact_snippet(step_preview, 130))
                         .font(fonts::MONO)
-                        .size(11)
-                        .color(t.ink_3),
+                        .size(12.5)
+                        .color(t.ink_3)
+                        .width(Fill)
+                        .wrapping(text::Wrapping::WordOrGlyph),
                 )
+                .width(Fill)
                 .padding(Padding {
                     top: 0.0,
                     right: 12.0,
@@ -737,10 +790,12 @@ fn render_tool_card<'a>(
                 container(
                     text(compact_snippet(tail, 150))
                         .font(fonts::MONO)
-                        .size(11)
+                        .size(12.5)
                         .color(t.ink_3)
-                        .wrapping(text::Wrapping::None),
+                        .width(Fill)
+                        .wrapping(text::Wrapping::WordOrGlyph),
                 )
+                .width(Fill)
                 .padding(Padding {
                     top: 0.0,
                     right: 12.0,
@@ -770,10 +825,11 @@ fn render_tool_card<'a>(
                         row![
                             text(format!("{}  +{} −{}", file.path, file.adds, file.dels))
                                 .font(fonts::MONO_MEDIUM)
-                                .size(11.5)
+                                .size(13)
                                 .color(t.sky_ink)
-                                .width(Fill),
-                            button(text("Full diff…").font(fonts::UI_MEDIUM).size(10.5))
+                                .width(Fill)
+                                .wrapping(text::Wrapping::WordOrGlyph),
+                            button(text("Full diff…").font(fonts::UI_MEDIUM).size(12))
                                 .padding([2, 7])
                                 .style(theme::btn_default)
                                 .on_press(Message::OpenDiff(open_path)),
@@ -782,8 +838,14 @@ fn render_tool_card<'a>(
                         .align_y(Alignment::Center),
                     );
                     for hunk in file.hunks {
-                        diff_col = diff_col
-                            .push(text(hunk.header).font(fonts::MONO).size(11).color(t.ink_3));
+                        diff_col = diff_col.push(
+                            text(hunk.header)
+                                .font(fonts::MONO)
+                                .size(12.5)
+                                .color(t.ink_3)
+                                .width(Fill)
+                                .wrapping(text::Wrapping::WordOrGlyph),
+                        );
                         for line in hunk.lines.into_iter().take(120) {
                             let (prefix, bg, fg) = match line.kind {
                                 DiffLineKind::Add => ("+", Some(t.add_wash()), t.ok),
@@ -792,13 +854,20 @@ fn render_tool_card<'a>(
                             };
                             let row_text = format!("{prefix}{}", line.text);
                             diff_col = diff_col.push(
-                                container(text(row_text).font(fonts::MONO).size(12).color(fg))
-                                    .width(Fill)
-                                    .padding([1, 6])
-                                    .style(move |_theme: &Theme| container::Style {
-                                        background: bg.map(Background::Color),
-                                        ..Default::default()
-                                    }),
+                                container(
+                                    text(row_text)
+                                        .font(fonts::MONO)
+                                        .size(13.5)
+                                        .color(fg)
+                                        .width(Fill)
+                                        .wrapping(text::Wrapping::WordOrGlyph),
+                                )
+                                .width(Fill)
+                                .padding([1, 6])
+                                .style(move |_theme: &Theme| container::Style {
+                                    background: bg.map(Background::Color),
+                                    ..Default::default()
+                                }),
                             );
                         }
                     }
@@ -813,9 +882,18 @@ fn render_tool_card<'a>(
                 };
                 container(
                     scrollable(
-                        container(text(preview).font(fonts::MONO).size(12).color(t.term_text))
-                            .padding([8, 10]),
+                        container(
+                            text(preview)
+                                .font(fonts::MONO)
+                                .size(13.5)
+                                .color(t.term_text)
+                                .width(Fill)
+                                .wrapping(text::Wrapping::WordOrGlyph),
+                        )
+                        .width(Fill)
+                        .padding([8, 10]),
                     )
+                    .width(Fill)
                     .height(Length::Shrink)
                     .style(theme::scrollable_pond),
                 )
@@ -859,21 +937,27 @@ fn render_todo_list<'a>(
         };
         col = col.push(
             row![
-                text(glyph).font(fonts::MONO_BOLD).size(12).color(col_glyph),
+                text(glyph)
+                    .font(fonts::MONO_BOLD)
+                    .size(13.5)
+                    .color(col_glyph),
                 text(step.text.clone())
                     .font(fonts::UI)
-                    .size(12)
-                    .color(col_txt),
+                    .size(13.5)
+                    .color(col_txt)
+                    .width(Fill)
+                    .wrapping(text::Wrapping::WordOrGlyph),
             ]
             .spacing(7)
-            .align_y(Alignment::Center),
+            .width(Fill)
+            .align_y(Alignment::Start),
         );
     }
     if steps.len() > limit {
         col = col.push(
             text(format!("+{} more…", steps.len() - limit))
                 .font(fonts::MONO)
-                .size(10.5)
+                .size(12)
                 .color(t.ink_3),
         );
     }
@@ -892,12 +976,16 @@ fn render_qa_pairs<'a>(
                 column![
                     text(format!("Q: {}", pair.question))
                         .font(fonts::UI_MEDIUM)
-                        .size(12)
-                        .color(t.ink_2),
+                        .size(13.5)
+                        .color(t.ink_2)
+                        .width(Fill)
+                        .wrapping(text::Wrapping::WordOrGlyph),
                     text(format!("→ {}", pair.answer))
                         .font(fonts::PROSE_SEMIBOLD)
-                        .size(12.5)
-                        .color(t.sky_ink),
+                        .size(14)
+                        .color(t.sky_ink)
+                        .width(Fill)
+                        .wrapping(text::Wrapping::WordOrGlyph),
                 ]
                 .spacing(2),
             )
@@ -914,10 +1002,13 @@ fn render_agent_inline_trace<'a>(run: &'a AgentRun, t: Tokens) -> Element<'a, Me
         row![
             text(format!("{} · {}", run.agent, run.model))
                 .font(fonts::MONO_MEDIUM)
-                .size(11.5)
+                .size(13)
                 .color(t.sky_ink),
             space::horizontal(),
-            text(&run.summary).font(fonts::MONO).size(11).color(t.ink_3),
+            text(&run.summary)
+                .font(fonts::MONO)
+                .size(12.5)
+                .color(t.ink_3),
         ]
         .spacing(8),
     ]
@@ -938,8 +1029,10 @@ fn render_agent_inline_trace<'a>(run: &'a AgentRun, t: Tokens) -> Element<'a, Me
         col = col.push(
             text(format!("{mark} {}", step.summary))
                 .font(fonts::MONO)
-                .size(11.5)
-                .color(col_s),
+                .size(13)
+                .color(col_s)
+                .width(Fill)
+                .wrapping(text::Wrapping::WordOrGlyph),
         );
     }
     if !run.text.trim().is_empty() {
@@ -947,8 +1040,10 @@ fn render_agent_inline_trace<'a>(run: &'a AgentRun, t: Tokens) -> Element<'a, Me
             container(
                 text(compact_snippet(&run.text, 500))
                     .font(fonts::PROSE)
-                    .size(12.5)
-                    .color(t.ink),
+                    .size(14)
+                    .color(t.ink)
+                    .width(Fill)
+                    .wrapping(text::Wrapping::WordOrGlyph),
             )
             .padding([7, 10])
             .width(Fill)
@@ -959,7 +1054,7 @@ fn render_agent_inline_trace<'a>(run: &'a AgentRun, t: Tokens) -> Element<'a, Me
 }
 
 fn file_chip<'a>(label: String, t: Tokens) -> Element<'a, Message> {
-    container(text(label).font(fonts::MONO).size(11.5).color(t.sky_ink))
+    container(text(label).font(fonts::MONO).size(13).color(t.sky_ink))
         .padding([2, 7])
         .style(move |_theme: &Theme| container::Style {
             background: Some(Background::Color(t.sky_soft)),

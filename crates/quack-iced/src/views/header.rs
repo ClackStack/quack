@@ -1,7 +1,8 @@
 //! Workspace header over a 3px double rule and 3px Waterline context fill bar.
 
 use iced::widget::{button, column, container, row, space, text, text_input};
-use iced::{Alignment, Element, Fill, Length, Theme};
+use iced::{Alignment, Element, Fill, Length, Padding, Theme};
+use quack_protocol::ApprovalPolicy;
 
 use crate::assets::fonts;
 use crate::domain::project_name;
@@ -10,6 +11,8 @@ use crate::messages::{Message, ModalKind, UiForms};
 use crate::session::SessionState;
 use crate::theme::{self, NoticeTone, ThemePreference, Tokens};
 use crate::widgets::{TipPosition, badge, canvas::waterline, double_rule, status_dot, tip};
+
+pub const HEADER_RENAME_ID: &str = "quack-header-rename";
 
 #[allow(clippy::too_many_arguments)]
 pub fn view<'a>(
@@ -29,12 +32,12 @@ pub fn view<'a>(
         session.title.trim()
     };
 
-    let mut left_row = row![].spacing(8).align_y(Alignment::Center);
-
-    if compact_left {
+    // Keep the optional compact menu button in a fixed leading slot so resizing
+    // across `compact_left` never shifts the inline rename `text_input`.
+    let menu_slot: Element<'a, Message> = if compact_left {
         let mut menu_content = row![
             icons::menu(14.0, Some(t.ink_2)),
-            text("Projects").font(fonts::UI_SEMIBOLD).size(12.5),
+            text("Projects").font(fonts::UI_SEMIBOLD).size(14),
         ]
         .spacing(6)
         .align_y(Alignment::Center);
@@ -47,19 +50,27 @@ pub fn view<'a>(
                 true,
             ));
         }
-        left_row = left_row.push(
+        container(
             button(menu_content)
                 .padding([5, 10])
                 .style(theme::btn_default)
                 .on_press(Message::ToggleLeftRail),
-        );
-    }
+        )
+        .padding(Padding {
+            right: 8.0,
+            ..Padding::ZERO
+        })
+        .into()
+    } else {
+        container(row![]).into()
+    };
 
     // Inline click-to-rename session title.
     let title_widget: Element<'a, Message> = if forms.renaming_title {
         text_input("Session title…", &forms.rename_draft)
+            .id(HEADER_RENAME_ID)
             .font(fonts::PROSE_SEMIBOLD)
-            .size(14.5)
+            .size(16)
             .padding([4, 8])
             .width(Length::Fixed(220.0))
             .style(theme::field_input)
@@ -71,7 +82,7 @@ pub fn view<'a>(
         let btn = button(
             text(display_title)
                 .font(fonts::PROSE_SEMIBOLD)
-                .size(14.5)
+                .size(16)
                 .color(t.ink)
                 .wrapping(text::Wrapping::None),
         )
@@ -81,13 +92,18 @@ pub fn view<'a>(
         tip(btn, "Click to rename job", TipPosition::Bottom)
     };
 
-    left_row = left_row.push(title_widget);
-
     // Project name + git branch pill.
-    left_row = left_row.push(text(project).font(fonts::UI).size(12.5).color(t.ink_3));
+    let mut title_meta = row![
+        title_widget,
+        text(project).font(fonts::UI).size(14).color(t.ink_3),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center);
     if let Some(branch) = session.info.as_ref().and_then(|i| i.branch.as_deref()) {
-        left_row = left_row.push(badge(branch, t.bg_soft, t.rule_soft, t.ink_2, true));
+        title_meta = title_meta.push(badge(branch, t.bg_soft, t.rule_soft, t.ink_2, true));
     }
+
+    let left_row = row![menu_slot, title_meta].align_y(Alignment::Center);
 
     // Right side instrument controls.
     let mut right_row = row![].spacing(6).align_y(Alignment::Center);
@@ -102,7 +118,7 @@ pub fn view<'a>(
         };
         let label = format!("E:{diag_err} W:{diag_warn}");
         right_row = right_row.push(tip(
-            button(text(label).font(fonts::MONO).size(11.5))
+            button(text(label).font(fonts::MONO).size(13))
                 .padding([4, 9])
                 .style(theme::btn_pill_tone(tone))
                 .on_press(Message::OpenModal(ModalKind::Diagnostics)),
@@ -131,6 +147,7 @@ pub fn view<'a>(
         let shield_events =
             session.egress_stats.redacted_count + session.egress_stats.blocked_count;
         let sandbox_weak = session.sandbox_off
+            || session.approvals == ApprovalPolicy::Yolo
             || session
                 .info
                 .as_ref()
@@ -145,7 +162,7 @@ pub fn view<'a>(
                     t.sky_ink
                 })
             ),
-            text(label).font(fonts::UI_SEMIBOLD).size(11.5),
+            text(label).font(fonts::UI_SEMIBOLD).size(13),
         ]
         .spacing(5)
         .align_y(Alignment::Center);
@@ -154,14 +171,14 @@ pub fn view<'a>(
             pill_row = pill_row.push(
                 text(format!("· {shield_events}"))
                     .font(fonts::MONO)
-                    .size(11),
+                    .size(12.5),
             );
         }
         if sandbox_weak {
             pill_row = pill_row.push(
                 text("· no sandbox")
                     .font(fonts::UI_MEDIUM)
-                    .size(11)
+                    .size(12.5)
                     .color(t.fail),
             );
         }
@@ -182,7 +199,7 @@ pub fn view<'a>(
         button(
             row![
                 icons::memory(13.0, Some(t.ink_2)),
-                text("Memory").font(fonts::UI_MEDIUM).size(12),
+                text("Memory").font(fonts::UI_MEDIUM).size(13.5),
             ]
             .spacing(5)
             .align_y(Alignment::Center),
@@ -198,7 +215,7 @@ pub fn view<'a>(
         button(
             row![
                 icons::command(13.0, Some(t.ink_2)),
-                text("Ctrl+K").font(fonts::MONO).size(11).color(t.ink_3),
+                text("Ctrl+K").font(fonts::MONO).size(12.5).color(t.ink_3),
             ]
             .spacing(5)
             .align_y(Alignment::Center),
@@ -221,7 +238,7 @@ pub fn view<'a>(
                         t.ink_2
                     })
                 ),
-                text("Providers").font(fonts::UI_MEDIUM).size(12),
+                text("Providers").font(fonts::UI_MEDIUM).size(13.5),
             ]
             .spacing(5)
             .align_y(Alignment::Center),
@@ -247,7 +264,7 @@ pub fn view<'a>(
             .padding([5, 7])
             .style(theme::btn_ghost)
             .on_press_maybe((!modal_blocked).then_some(Message::OpenModal(ModalKind::Settings))),
-        "Settings, MCP servers & hooks",
+        "Settings",
         TipPosition::Bottom,
     ));
 

@@ -25,7 +25,7 @@ pub fn tip<'a, Message: 'a>(
 ) -> Element<'a, Message> {
     tooltip(
         target,
-        container(text(label).font(fonts::UI).size(12))
+        container(text(label).font(fonts::UI).size(13.5))
             .padding([5, 8])
             .style(theme::tooltip_box),
         position,
@@ -154,7 +154,7 @@ pub fn kbd_chip<'a, Message: 'a>(
     } else {
         (t.bg_soft, t.rule, t.ink_2)
     };
-    container(text(label).font(fonts::MONO).size(11).color(fg))
+    container(text(label).font(fonts::MONO).size(12.5).color(fg))
         .padding([1, 5])
         .style(move |_theme: &Theme| container::Style {
             background: Some(Background::Color(bg)),
@@ -175,7 +175,7 @@ pub fn kicker<'a, Message: 'a>(
 ) -> Element<'a, Message> {
     text(label)
         .font(fonts::UI_SEMIBOLD)
-        .size(11)
+        .size(12.5)
         .color(color)
         .into()
 }
@@ -195,7 +195,7 @@ pub fn badge<'a, Message: 'a>(
             } else {
                 fonts::UI_SEMIBOLD
             })
-            .size(11)
+            .size(12.5)
             .color(fg),
     )
     .padding([2, 7])

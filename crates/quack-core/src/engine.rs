@@ -115,6 +115,7 @@ struct TurnLaunch {
     files: Vec<String>,
     images: Vec<quack_protocol::Image>,
     start: Option<JoinHandle<Vec<String>>>,
+    planning: bool,
 }
 
 /// Work that waits for startup or the running turn.
