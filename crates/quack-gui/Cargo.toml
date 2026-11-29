@@ -54,6 +54,7 @@ auth-chatgpt = ["proto-openai-responses", "quack-providers/auth-chatgpt"]
 lang-common = ["quack-context/lang-common", "quack-tools/lang-common"]
 tokenizers-hf = ["quack-providers/tokenizers"]
 keyring = ["quack-config/keyring"]
+path-env = ["dep:nix"]
 # Tauri shell without `tauri/custom-protocol`, so `tauri dev` (`task gui-dev`) serves the UI
 # from Vite (`devUrl` on localhost:5173) with HMR.
 desktop-dev = [
@@ -65,6 +66,7 @@ desktop-dev = [
     "lang-common",
     "tokenizers-hf",
     "keyring",
+    "path-env",
     "dep:tauri",
     "dep:tauri-build",
     "dep:tauri-plugin-dialog",
@@ -72,7 +74,6 @@ desktop-dev = [
     "dep:tauri-plugin-opener",
     "dep:tauri-plugin-single-instance",
     "dep:tauri-plugin-window-state",
-    "dep:nix",
 ]
 # Standalone desktop binary: embeds `ui/build` via `tauri/custom-protocol` so `cargo build`,
 # `task run-gui`, and `install.sh --from-source` run without a Vite dev server.

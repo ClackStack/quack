@@ -430,6 +430,11 @@ impl Registry {
     ) -> Result<(), String> {
         let op: Op = serde_json::from_value(op)
             .map_err(|e| format!("not a protocol op: {e} · regenerate protocol.ts"))?;
+        self.send_typed_op_for(client, tab, op).await
+    }
+
+    /// Send a typed protocol [`Op`] without a JSON round-trip (native GUI clients).
+    pub async fn send_typed_op_for(&self, client: u64, tab: TabId, op: Op) -> Result<(), String> {
         let tab_state = self
             .get_tab(client, tab)?
             .ok_or_else(|| format!("no open tab {tab}"))?;

@@ -37,6 +37,16 @@ tasks:
     cmds:
       - task: gui:build-release
 
+  build-iced:
+    desc: Build the experimental native iced desktop GUI (quack-iced) in debug mode
+    cmds:
+      - cargo build --locked -p quack-iced
+
+  build-iced-release:
+    desc: Build the experimental native iced desktop GUI (quack-iced) in release mode
+    cmds:
+      - cargo build --release --locked -p quack-iced
+
   build:
     desc: Build both the TUI (quack) and desktop GUI (quack-gui) in debug mode
     cmds:
@@ -62,6 +72,13 @@ tasks:
     desc: Build and launch the desktop GUI binary using the repo defaults/
     cmds:
       - task: gui:run
+
+  run-iced:
+    aliases: [iced]
+    desc: Build and launch the native iced desktop GUI using the repo defaults/
+    cmds:
+      - |
+        QUACK_DEFAULTS_DIR="${QUACK_DEFAULTS_DIR:-{{.TASKFILE_DIR}}/defaults}" cargo run --locked -p quack-iced -- {{.CLI_ARGS}}
 
   gui-dev:
     desc: Start the full desktop GUI dev environment (Vite HMR dev server + Tauri window)
