@@ -1,6 +1,7 @@
 //! Per-workspace session state machine reducing protocol `Event`s into
 //! transcript entries, context gauges, approvals, sub-agents, and inspector data.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::Instant;
 
@@ -46,7 +47,8 @@ pub enum TranscriptItem {
         id: u64,
         call_id: String,
         name: String,
-        summary: String,
+        action: String,
+        result: String,
         ok: Option<bool>,
         output: String,
         detail: Option<String>,
@@ -83,6 +85,19 @@ pub struct AgentStep {
     pub output: String,
     pub started_at: Option<Instant>,
     pub duration_ms: Option<u64>,
+}
+
+impl AgentStep {
+    pub fn label(&self) -> Cow<'_, str> {
+        match self
+            .result
+            .as_deref()
+            .filter(|r| !r.is_empty() && *r != self.summary)
+        {
+            Some(result) => Cow::Owned(format!("{} · {result}", self.summary)),
+            None => Cow::Borrowed(&self.summary),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -537,18 +552,11 @@ impl SessionState {
         self.action_error.clone()
     }
 
-    pub fn active_tool_summary(&self) -> Option<String> {
+    pub fn active_tool_summary(&self) -> Option<&str> {
         self.items.iter().rev().find_map(|item| match item {
             TranscriptItem::Tool {
-                ok: None,
-                summary,
-                name,
-                ..
-            } => Some(if summary.is_empty() {
-                name.clone()
-            } else {
-                summary.clone()
-            }),
+                ok: None, action, ..
+            } => Some(action.as_str()),
             _ => None,
         })
     }
@@ -973,11 +981,17 @@ impl SessionState {
                 outcome.markdown_changed = true;
                 self.turn_tools_count += 1;
                 let id = self.alloc_id();
+                let action = if call.summary.trim().is_empty() {
+                    call.name.clone()
+                } else {
+                    call.summary
+                };
                 self.items.push(TranscriptItem::Tool {
                     id,
                     call_id: call.call_id.0,
                     name: call.name,
-                    summary: call.summary,
+                    action,
+                    result: String::new(),
                     ok: None,
                     output: String::new(),
                     detail: None,
@@ -999,7 +1013,7 @@ impl SessionState {
                 if let Some(TranscriptItem::Tool {
                     id,
                     ok,
-                    summary,
+                    result: result_label,
                     detail,
                     started_at,
                     duration_ms,
@@ -1008,9 +1022,7 @@ impl SessionState {
                     |i| matches!(i, TranscriptItem::Tool { call_id: cid, .. } if cid == &call_id.0),
                 ) {
                     *ok = Some(result.ok);
-                    if !result.summary.is_empty() {
-                        *summary = result.summary.clone();
-                    }
+                    *result_label = result.summary;
                     if let Some(start) = started_at.take() {
                         *duration_ms = Some(start.elapsed().as_millis() as u64);
                     }
@@ -1389,7 +1401,11 @@ impl SessionState {
                             run.tool_calls += 1;
                             run.steps.push(AgentStep {
                                 call_id: call.call_id.0,
-                                summary: call.summary,
+                                summary: if call.summary.trim().is_empty() {
+                                    call.name
+                                } else {
+                                    call.summary
+                                },
                                 ok: None,
                                 result: None,
                                 output: String::new(),
@@ -1858,12 +1874,16 @@ impl SessionState {
                 if ok && let Some(d) = &detail {
                     self.record_diffs_from_detail(id, d);
                 }
-                let display_summary = if summary.is_empty() { result } else { summary };
                 self.items.push(TranscriptItem::Tool {
                     id,
                     call_id: format!("replay-{id}"),
                     name: String::new(),
-                    summary: display_summary,
+                    action: if summary.trim().is_empty() {
+                        "Tool call".to_owned()
+                    } else {
+                        summary
+                    },
+                    result,
                     ok: Some(ok),
                     output: String::new(),
                     detail,
@@ -2010,6 +2030,83 @@ mod tests {
         session.apply_payload(Payload::Event {
             event: Box::new(event),
         });
+    }
+
+    #[test]
+    fn completed_tools_keep_their_actions_and_results_with_out_of_order_finishes() {
+        let mut session = SessionState::new(1, "/tmp/demo".into());
+        for (name, action) in [
+            ("read", "read src/lib.rs"),
+            ("grep", "grep `helper` in src"),
+        ] {
+            emit(
+                &mut session,
+                Event::ToolCallBegin {
+                    call: ToolCallInfo {
+                        call_id: CallId::from(name),
+                        name: name.into(),
+                        summary: action.into(),
+                    },
+                },
+            );
+        }
+        for (name, summary, ok) in [
+            ("grep", "55 matches in 14 files", true),
+            ("read", "Unable to read file", false),
+        ] {
+            emit(
+                &mut session,
+                Event::ToolCallEnd {
+                    call_id: CallId::from(name),
+                    result: ToolResultSummary {
+                        ok,
+                        summary: summary.into(),
+                        detail: None,
+                    },
+                },
+            );
+        }
+
+        let labels: Vec<_> = session
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                TranscriptItem::Tool {
+                    action, result, ok, ..
+                } => Some((action.as_str(), result.as_str(), *ok)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            labels,
+            [
+                ("read src/lib.rs", "Unable to read file", Some(false)),
+                ("grep `helper` in src", "55 matches in 14 files", Some(true)),
+            ]
+        );
+    }
+
+    #[test]
+    fn resumed_reads_keep_the_file_path_and_line_range() {
+        let mut session = SessionState::new(1, "/tmp/demo".into());
+        emit(
+            &mut session,
+            Event::SessionResumed {
+                session: test_session_info("sess-1"),
+                items: Box::new([ReplayItem::Tool {
+                    summary: "read src/lib.rs".into(),
+                    ok: true,
+                    result: "lines 1-94 of 94".into(),
+                    detail: None,
+                }]),
+            },
+        );
+        assert!(
+            matches!(&session.items[..], [TranscriptItem::Tool { action, result, .. }]
+                if action == "read src/lib.rs" && result == "lines 1-94 of 94"),
+            "{:?}",
+            session.items
+        );
     }
 
     fn complete_turn(session: &mut SessionState, turn: TurnId) {

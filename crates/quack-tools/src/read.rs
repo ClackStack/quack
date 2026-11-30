@@ -12,6 +12,8 @@ const DEFAULT_LIMIT: usize = 500;
 const MAX_LINE_CHARS: usize = 2000;
 const MAX_READ_BYTES: u64 = MAX_EDIT_BYTES;
 const PATH: &[&str] = &["path", "file_path", "filename", "file"];
+const OFFSET: &[&str] = &["offset", "start_line"];
+const SYMBOL: &[&str] = &["symbol", "name"];
 
 #[derive(Debug)]
 pub struct Read;
@@ -66,10 +68,14 @@ impl Tool for Read {
     }
 
     fn summary(&self, args: &Value, ctx: &ToolCtx) -> String {
-        let path = arg_str(args, PATH)
-            .map(|p| paths::display(&ctx.root, &paths::resolve(&ctx.root, p)))
-            .unwrap_or_default();
-        match opt_u64(args, &["offset"]) {
+        let Ok(path) = arg_str(args, PATH) else {
+            return "read".into();
+        };
+        let path = paths::display(&ctx.root, &paths::resolve(&ctx.root, path));
+        if let Some(symbol) = opt_str(args, SYMBOL) {
+            return format!("read {path} · definition `{symbol}`");
+        }
+        match opt_u64(args, OFFSET) {
             Some(o) => format!("read {path}:{o}"),
             None => format!("read {path}"),
         }
@@ -141,17 +147,14 @@ fn render_bytes(
 
     let lines: Vec<&str> = file.text.lines().collect();
     let total = lines.len();
-    let ranged = opt_u64(args, &["offset", "start_line", "limit"]).is_some();
+    let start = opt_u64(args, OFFSET);
+    let length = opt_u64(args, &["limit"]);
+    let ranged = start.is_some() || length.is_some();
     let (mut offset, mut limit) = (
-        usize::try_from(opt_u64(args, &["offset", "start_line"]).unwrap_or(1).max(1)).unwrap_or(1),
-        usize::try_from(
-            opt_u64(args, &["limit"])
-                .unwrap_or(DEFAULT_LIMIT as u64)
-                .max(1),
-        )
-        .unwrap_or(DEFAULT_LIMIT),
+        usize::try_from(start.unwrap_or(1).max(1)).unwrap_or(1),
+        usize::try_from(length.unwrap_or(DEFAULT_LIMIT as u64).max(1)).unwrap_or(DEFAULT_LIMIT),
     );
-    if let Some(symbol) = opt_str(args, &["symbol", "name"]) {
+    if let Some(symbol) = opt_str(args, SYMBOL) {
         let o = ctx
             .grammars
             .outline(&path, &file.text)

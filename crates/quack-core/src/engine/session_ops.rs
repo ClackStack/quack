@@ -551,15 +551,20 @@ impl Engine {
                 .into_iter()
                 .filter(|c| point.calls.contains(c.call_id.as_str()))
                 .collect();
-            let conflicts = cp.conflicts(&changes);
-            if !force && !conflicts.is_empty() {
-                self.emit(Event::FilesRestored {
-                    restored: Vec::new(),
-                    conflicts: conflicts.iter().map(show).collect(),
-                });
-                return self.warn(format!(
-                    "nothing rewound: files changed since; /rewind {back} --force overwrites them"
-                ));
+            if !force {
+                let conflicts = match cp.conflicts(&changes) {
+                    Ok(conflicts) => conflicts,
+                    Err(e) => return self.warn(format!("could not check rewind files: {e}")),
+                };
+                if !conflicts.is_empty() {
+                    self.emit(Event::FilesRestored {
+                        restored: Vec::new(),
+                        conflicts: conflicts.iter().map(show).collect(),
+                    });
+                    return self.warn(format!(
+                        "nothing rewound: files changed since; /rewind {back} --force overwrites them"
+                    ));
+                }
             }
             match cp.restore(&changes, force) {
                 Ok(r) => {
@@ -568,6 +573,9 @@ impl Engine {
                         restored: restored.clone(),
                         conflicts: r.conflicts.iter().map(show).collect(),
                     });
+                    if !r.conflicts.is_empty() {
+                        return self.warn("rewind stopped: files changed during restore; the conversation was kept".into());
+                    }
                 }
                 Err(e) => return self.warn(format!("rewind failed: {e}")),
             }

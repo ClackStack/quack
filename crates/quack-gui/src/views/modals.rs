@@ -3963,14 +3963,8 @@ fn tasks_body<'a>(
                 Some(true) => ("✓", t.ok),
                 Some(false) => ("✗", t.fail),
             };
-            let line = match &step.result {
-                Some(r) if !r.is_empty() && r != &step.summary => {
-                    format!("{mark} {}  →  {r}", step.summary)
-                }
-                _ => format!("{mark} {}", step.summary),
-            };
             let trace = row![
-                text(line)
+                text(format!("{mark} {}", step.label()))
                     .font(fonts::MONO)
                     .size(13)
                     .color(col)

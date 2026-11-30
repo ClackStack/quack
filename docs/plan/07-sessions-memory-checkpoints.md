@@ -72,7 +72,7 @@ As implemented (2026-10-25):
 
 ### Parallel sessions in worktrees
 
-`/fork --worktree` (and `quack --worktree <name>`) creates a git worktree under `<repo>/.quack/worktrees/<name>` on a new branch and starts a session there, so several tasks can run side by side without touching each other's files. `/sessions` shows which worktree each session belongs to; finishing offers to merge, keep or delete the worktree. It uses `gix` when possible and falls back to the `git` CLI. Planned for M3 with `/fork`.
+`/fork --worktree` (and `quack --worktree <name>`) uses the `git` CLI to create a worktree under `<repo>/.quack/worktrees/<name>` on a new branch. Sessions can run side by side without touching each other's files. When reusing a path, Quack checks that it is the root of a linked worktree registered to the same Git repository. A plain directory, unrelated repository or stale registration is not reopened.
 
 ### Resume semantics
 
@@ -147,22 +147,20 @@ maki rewinds only chat history. We also restore **files**.
 
 ### Mechanism
 
-Two layers:
+Two sources of checkpoints:
 
-1. **Edit-tool pre-images (always on).** Before any `write`/`edit.*`/`lsp.rename` modifies a file, its prior contents are stored content-addressed in `checkpoints/objects/<sha256>`, along with a manifest entry `{checkpoint_id, path, pre_hash | absent}`. This costs little, works without git, and works identically on every OS.
-2. **Workspace snapshots (optional; `checkpoints.shell = true`).** Before a mutating `shell` call, take a snapshot of the tracked worktree state using `gix` into a **shadow repository** in the session directory (separate `GIT_DIR`, the user's repo is never touched). This catches files changed by shell commands. It can be slow on very large repos, so it is off by default and the time spent is reported.
-
-A checkpoint is created at each **user turn** boundary (grouping all edits in that turn) and before each mutating tool call.
+1. **Edit-tool pre-images:** record original bytes before an edit, with no Git dependency.
+2. **Workspace snapshots:** use a private Git repository to detect and checkpoint changes from mutating shell calls. If Git is unavailable, shell snapshots are skipped.
 
 ### As implemented (2026-10-18, ahead of M3)
 
-- **Pre-images:** layer 1 only. Before a `write` or `edit` call runs, the file's bytes are copied to `<session>/checkpoints/NNNNNN.pre`, or the manifest notes that the file did not exist.
-- **Manifest:** `manifest.jsonl` records the pre-image, a hash of the file after the call (FNV-1a, used only to spot later changes), and undos. Each pre-image is stored per call, not content-addressed. Sessions are small, and no SHA-256 crate is needed.
-- **`/undo [--force]`** reverts the files of the last successful edit call: new files are deleted and changed ones get their bytes back, CRLF included. A file changed since the call is left alone and reported; `--force` overwrites it.
+- **Pre-images:** original bytes are copied to `<session>/checkpoints/NNNNNN.pre`, or the manifest notes that the file did not exist.
+- **Manifest:** `manifest.jsonl` records the pre-image, a hash of the file after the call (FNV-1a, used only to spot later changes), and successful restores by checkpoint sequence number. Older call-wide undo records still replay as written. Pre-images are not content-addressed.
+- **`/undo [--force]`** reverts the files of the last recorded mutating call: new files are deleted and changed ones get their bytes back, CRLF included. A file changed since the call is left alone and reported; `--force` overwrites it. Progress from a partial undo survives reopening the session, so retrying does not touch files already restored.
 - **The model is told** at the start of the next user message ("The user undid your last change to …"), so it doesn't build on the reverted edit.
-- **Shell snapshots (2026-11-19):** mutating shell commands (skipping read-only commands) snapshot the workspace into a private bare shadow git repository at `<session>/shadow.git` (`--work-tree=<workspace>`, `core.autocrlf=false`, `core.safecrlf=false`) before and after execution without modifying the user's `.git`. Changed, created, and deleted files are recorded as checkpoint pre-images so `/undo` and `/rewind` restore shell mutations byte-for-byte.
+- **Shell snapshots (2026-11-19):** mutating shell commands (skipping read-only commands) snapshot the workspace into a private bare shadow git repository at `<session>/shadow.git` (`--work-tree=<workspace>`, `core.autocrlf=false`, `core.safecrlf=false`) before and after execution without modifying the user's `.git`. New files are recorded as previously absent. If the original bytes of an edited or deleted file are unreadable or exceed 10 MiB, Quack warns and doesn't create an undo checkpoint for it. Detected changes still go to LSP regardless of checkpoint eligibility.
 - **`/rewind`** (or Esc Esc while idle) lists the user messages still in the history, most recent first, with the files changed since each one. The files of a rewind point are those changed by the tool calls in the history after that message, so no separate turn bookkeeping is needed. In the picker, Enter rewinds the conversation and the files, and Ctrl-S rewinds the conversation only. `/rewind <n> files` rewinds the files only, and adds `--force` to overwrite files changed since.
-  - **Conflicts:** if any of the files changed again since, nothing is rewound and the conflicts are listed. This differs from `/undo`, which restores what it can, because a half-done rewind would leave the files and the conversation out of step.
+  - **Conflicts:** before restoring, check for changes since the last checkpoint and between checkpoints for the same file. If any conflict is found, nothing is rewound and the conflicts are listed. This differs from `/undo`, which restores what it can.
   - **Conversation:** the history is cut back to before the message, and a `rewind` record (`{"to": <history length>}`) is appended to the session log; nothing is deleted. Resume replays the cut, the transcript included. The message goes back into the input for editing.
   - **Files only:** the model is told at the start of the next message, as with `/undo`.
   - **Tested:** `core/tests/rewind.rs` restores a CRLF file byte for byte and deletes a file created since. Messages already folded into a compaction summary can't be rewound to.

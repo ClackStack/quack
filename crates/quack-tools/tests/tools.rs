@@ -342,6 +342,26 @@ async fn view_image_needs_vision_and_sends_the_pixels() {
     assert!(bad.images.is_empty());
 }
 
+#[test]
+fn search_summaries_include_the_pattern_and_scope() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let reg = Registry::builtin();
+    let c = ctx(dir.path());
+    let grep = reg.get("grep").expect("grep tool");
+    assert_eq!(
+        grep.summary(
+            &json!({"query": "fn helper", "dir": "src", "include": "*.rs"}),
+            &c
+        ),
+        "grep `fn helper` in src · files matching `*.rs`"
+    );
+    let glob = reg.get("glob").expect("glob tool");
+    assert_eq!(
+        glob.summary(&json!({"pattern": "**/*.toml"}), &c),
+        "glob `**/*.toml` in ."
+    );
+}
+
 #[tokio::test]
 async fn grep_supports_files_count_context_and_limit() {
     let dir = tempfile::tempdir().expect("tempdir");

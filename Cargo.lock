@@ -4144,10 +4144,8 @@ dependencies = [
  "crossterm",
  "quack-acp",
  "quack-config",
- "quack-context",
  "quack-core",
  "quack-exec",
- "quack-protocol",
  "quack-providers",
  "quack-store",
  "quack-tools",
@@ -4184,7 +4182,6 @@ dependencies = [
 name = "quack-context"
 version = "0.0.0"
 dependencies = [
- "quack-protocol",
  "quack-providers",
  "serde",
  "serde_json",
@@ -4246,7 +4243,6 @@ dependencies = [
  "notify-rust",
  "open",
  "quack-config",
- "quack-context",
  "quack-core",
  "quack-protocol",
  "quack-providers",
@@ -4261,7 +4257,6 @@ dependencies = [
  "tokio",
  "toml",
  "tracing",
- "tracing-subscriber",
  "wiremock",
 ]
 
@@ -4269,8 +4264,6 @@ dependencies = [
 name = "quack-instructions"
 version = "0.0.0"
 dependencies = [
- "quack-config",
- "quack-protocol",
  "tempfile",
  "toml",
 ]
@@ -4320,7 +4313,6 @@ dependencies = [
  "quack-config",
  "serde",
  "serde_json",
- "tempfile",
  "toml",
 ]
 
@@ -4384,7 +4376,6 @@ dependencies = [
 name = "quack-store"
 version = "0.0.0"
 dependencies = [
- "quack-protocol",
  "serde",
  "serde_json",
  "tempfile",
@@ -4562,7 +4553,6 @@ dependencies = [
  "instability",
  "ratatui-core",
  "ratatui-crossterm",
- "ratatui-macros",
  "ratatui-termina",
  "ratatui-termwiz",
  "ratatui-widgets",
@@ -4601,16 +4591,6 @@ dependencies = [
  "crossterm",
  "instability",
  "ratatui-core",
-]
-
-[[package]]
-name = "ratatui-macros"
-version = "0.7.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ed7dc68daa7498a43e4d68e0eb078427e10c38fbcfbb1e42d955f1fa2140d814"
-dependencies = [
- "ratatui-core",
- "ratatui-widgets",
 ]
 
 [[package]]

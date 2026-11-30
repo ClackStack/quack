@@ -34,6 +34,7 @@ We'll evaluate making `stream-json` compatible with Claude Code's stream-json fo
 - New sessions use the same Plan + Allow defaults as interactive sessions. Pass `--mode edit` to permit changes and test execution. Anything that still needs approval is **denied** in headless mode, with feedback to the model. Explicit ask rules and approval for leaving the sandbox still apply; approvals cannot override Plan restrictions. See the [user guide](../modes.md).
 - `ask_user` and MCP elicitation are unavailable unless `--allow-elicitation` is given, in which case they read from the TTY if one is present.
 - Exit codes: `0` success, `1` agent error / max steps, `2` config error, `3` provider unreachable, `4` denied by policy, `130` interrupted.
+- If the client loses engine events, the engine stops before the turn ends, or stdout cannot be written or flushed, `quack exec` reports the failure on stderr, waits for normal engine shutdown, and exits `1`. Streaming output may already contain part of the turn; scripts should check the exit status before using it.
 - Sessions are saved like interactive ones (`--no-session` to skip).
 - Startup output appears only with `-v`, as structured lines.
 

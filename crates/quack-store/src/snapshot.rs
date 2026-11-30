@@ -21,11 +21,17 @@ pub enum FileChangeKind {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PreImage {
+    Absent,
+    Bytes(Vec<u8>),
+    Unavailable,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileChange {
     pub path: PathBuf,
     pub kind: FileChangeKind,
-    /// Pre-command bytes when `kind` is `Changed` or `Deleted` (if within size cap).
-    pub before: Option<Vec<u8>>,
+    pub before: PreImage,
 }
 
 fn git_cmd(shadow_git: &Path, work_tree: &Path) -> Command {
@@ -150,9 +156,10 @@ pub fn diff_after(shadow_git: &Path, work_tree: &Path, before_tree: &str) -> Vec
             _ => continue,
         };
         let before = match kind {
-            FileChangeKind::Created => None,
+            FileChangeKind::Created => PreImage::Absent,
             FileChangeKind::Changed | FileChangeKind::Deleted => {
                 read_blob(shadow_git, work_tree, before_tree, rel)
+                    .map_or(PreImage::Unavailable, PreImage::Bytes)
             }
         };
         changes.push(FileChange {
@@ -219,20 +226,56 @@ mod tests {
             .find(|c| c.path.ends_with("keep.txt"))
             .expect("keep");
         assert_eq!(keep.kind, FileChangeKind::Changed);
-        assert_eq!(keep.before.as_deref(), Some(b"one\r\ntwo\r\n".as_slice()));
+        assert_eq!(keep.before, PreImage::Bytes(b"one\r\ntwo\r\n".to_vec()));
 
         let gone = changes
             .iter()
             .find(|c| c.path.ends_with("gone.txt"))
             .expect("gone");
         assert_eq!(gone.kind, FileChangeKind::Deleted);
-        assert_eq!(gone.before.as_deref(), Some(b"bye\n".as_slice()));
+        assert_eq!(gone.before, PreImage::Bytes(b"bye\n".to_vec()));
 
         let added = changes
             .iter()
             .find(|c| c.path.ends_with("added.txt"))
             .expect("added");
         assert_eq!(added.kind, FileChangeKind::Created);
-        assert_eq!(added.before, None);
+        assert_eq!(added.before, PreImage::Absent);
+    }
+
+    #[test]
+    fn oversized_pre_images_are_unavailable_for_edits_and_deletions() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let ws = tmp.path().join("ws");
+        let shadow = tmp.path().join("shadow.git");
+        std::fs::create_dir(&ws).expect("ws");
+        let edited = ws.join("edited");
+        let deleted = ws.join("deleted");
+        for path in [&edited, &deleted] {
+            std::fs::File::create(path)
+                .expect("create large file")
+                .set_len(MAX_BLOB_BYTES as u64 + 1)
+                .expect("resize large file");
+        }
+        let Some(before) = capture_tree(&shadow, &ws) else {
+            return; // git not installed
+        };
+        std::fs::write(&edited, b"short").expect("edit file");
+        std::fs::remove_file(&deleted).expect("delete file");
+        assert_eq!(
+            diff_after(&shadow, &ws, &before),
+            [
+                FileChange {
+                    path: deleted,
+                    kind: FileChangeKind::Deleted,
+                    before: PreImage::Unavailable,
+                },
+                FileChange {
+                    path: edited,
+                    kind: FileChangeKind::Changed,
+                    before: PreImage::Unavailable,
+                },
+            ]
+        );
     }
 }

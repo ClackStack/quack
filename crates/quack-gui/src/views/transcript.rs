@@ -627,7 +627,8 @@ fn render_item<'a>(
             id,
             call_id,
             name,
-            summary,
+            action,
+            result,
             ok,
             output,
             detail,
@@ -645,7 +646,8 @@ fn render_item<'a>(
                 *id,
                 call_id,
                 name,
-                summary,
+                action,
+                result,
                 *ok,
                 output,
                 detail.as_deref(),
@@ -720,7 +722,8 @@ fn render_tool_card<'a>(
     id: u64,
     call_id: &'a str,
     name: &'a str,
-    summary: &'a str,
+    action: &'a str,
+    result: &'a str,
     ok: Option<bool>,
     output: &'a str,
     detail: Option<&'a str>,
@@ -740,21 +743,37 @@ fn render_tool_card<'a>(
         Some(false) => t.fail,
     };
 
-    let title_text = if summary.is_empty() { name } else { summary };
     let has_body =
         !output.is_empty() || detail.is_some_and(|d| !d.is_empty()) || linked_agent.is_some();
+
+    let mut labels = column![
+        text(action)
+            .font(fonts::MONO)
+            .size(14)
+            .color(t.ink)
+            .width(Fill)
+            .wrapping(text::Wrapping::WordOrGlyph)
+    ]
+    .spacing(3)
+    .width(Fill);
+    let result = result.trim();
+    if !result.is_empty() && result != action.trim() {
+        labels = labels.push(
+            text(result)
+                .font(fonts::MONO)
+                .size(12.5)
+                .color(if ok == Some(false) { t.fail } else { t.ink_3 })
+                .width(Fill)
+                .wrapping(text::Wrapping::WordOrGlyph),
+        );
+    }
 
     let mut header_row = row![
         container(status_dot(dot_col, 7.0)).padding(Padding {
             top: 5.5,
             ..Padding::ZERO
         }),
-        text(title_text)
-            .font(fonts::MONO)
-            .size(14)
-            .color(t.ink)
-            .width(Fill)
-            .wrapping(text::Wrapping::WordOrGlyph),
+        labels,
     ]
     .spacing(8)
     .width(Fill)
@@ -821,14 +840,19 @@ fn render_tool_card<'a>(
         let step_preview = run
             .steps
             .last()
-            .map(|s| s.summary.as_str())
+            .map(crate::session::AgentStep::label)
             .filter(|s| !s.is_empty())
-            .or_else(|| (!run.summary.is_empty()).then_some(run.summary.as_str()))
-            .unwrap_or(&run.description);
+            .unwrap_or_else(|| {
+                if run.summary.is_empty() {
+                    run.description.as_str().into()
+                } else {
+                    run.summary.as_str().into()
+                }
+            });
         if !step_preview.is_empty() {
             card_col = card_col.push(
                 container(
-                    text(compact_snippet(step_preview, 130))
+                    text(compact_snippet(&step_preview, 130))
                         .font(fonts::MONO)
                         .size(12.5)
                         .color(t.ink_3)
@@ -859,12 +883,14 @@ fn render_tool_card<'a>(
             if !pairs.is_empty() {
                 card_col = card_col.push(render_qa_pairs(&pairs, 3, t));
             }
-        } else if parse_diff(body_text).is_empty() {
-            let tail = body_text
+        } else if parse_diff(body_text).is_empty()
+            && let Some(tail) = body_text
                 .lines()
                 .rev()
-                .find(|l| !l.trim().is_empty())
-                .unwrap_or(body_text);
+                .map(str::trim)
+                .find(|l| !l.is_empty())
+                .filter(|l| *l != result && *l != action.trim())
+        {
             card_col = card_col.push(
                 container(
                     text(compact_snippet(tail, 150))
@@ -1120,7 +1146,7 @@ fn render_agent_inline_trace<'a>(run: &'a AgentRun, t: Tokens) -> Element<'a, Me
             Some(false) => "✗",
         };
         col = col.push(
-            text(format!("{mark} {}", step.summary))
+            text(format!("{mark} {}", step.label()))
                 .font(fonts::MONO)
                 .size(13)
                 .color(col_s)

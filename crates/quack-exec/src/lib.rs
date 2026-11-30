@@ -10,13 +10,13 @@
 pub mod eval;
 pub mod output;
 
-use std::io::Write;
+use std::io::{self, Write};
 
 use quack_core::EngineHandle;
 use quack_protocol::{
     ApprovalDecision, Event, InputItem, LoadState, Op, Subsystem, TurnOverrides, Usage,
 };
-use tokio::sync::broadcast::error::RecvError;
+use tokio::sync::{broadcast, mpsc};
 
 pub use output::OutputFormat;
 
@@ -52,28 +52,51 @@ pub(crate) fn headless_decision(
 
 /// Run a single prompt to completion. Returns the process exit code.
 pub async fn run(mut engine: EngineHandle, prompt: String, format: OutputFormat) -> i32 {
+    let mut stderr = io::stderr();
+    let result = drive(
+        &mut engine.events,
+        &engine.ops,
+        prompt,
+        format,
+        &mut io::stdout().lock(),
+        &mut stderr,
+    )
+    .await;
+    engine.shutdown().await;
+    match result {
+        Ok(code) => code,
+        Err(error) => {
+            let _ = writeln!(stderr, "error: headless run failed: {error}");
+            exit::AGENT_ERROR
+        }
+    }
+}
+
+async fn drive(
+    events: &mut broadcast::Receiver<Event>,
+    ops: &mpsc::Sender<Op>,
+    prompt: String,
+    format: OutputFormat,
+    stdout: &mut impl Write,
+    stderr: &mut impl Write,
+) -> io::Result<i32> {
     // A headless run is one turn, so wait for MCP servers to connect (each within its
     // own startup timeout) and their tools to be there before sending the prompt.
     let mut prompt = Some(prompt);
-    let mut stdout = std::io::stdout().lock();
-    let mut stderr = std::io::stderr();
+    let text_mode = format == OutputFormat::Text;
     let mut text = String::new();
     let mut session_id = None;
     let mut failed = false;
-    let code = loop {
-        let event = match engine.events.recv().await {
-            Ok(ev) => ev,
-            Err(RecvError::Lagged(_)) => continue,
-            Err(RecvError::Closed) => break exit::AGENT_ERROR,
+    loop {
+        let event = tokio::select! {
+            biased;
+            event = events.recv() => event.map_err(io::Error::other)?,
+            // The handle itself holds an event sender, so engine exit may not close the stream.
+            () = ops.closed() => return Err(io::Error::other("engine stopped before the turn finished")),
         };
         if format == OutputFormat::StreamJson {
-            let _ = writeln!(
-                stdout,
-                "{}",
-                serde_json::to_string(&event).unwrap_or_default()
-            );
+            writeln!(stdout, "{}", serde_json::to_string(&event)?)?;
         }
-        let text_mode = format == OutputFormat::Text;
         if let Event::StartupProgress {
             subsystem: Subsystem::Mcp,
             state,
@@ -90,16 +113,14 @@ pub async fn run(mut engine: EngineHandle, prompt: String, format: OutputFormat)
                 items: vec![InputItem::text(prompt)],
                 overrides: TurnOverrides::default(),
             };
-            if !engine.submit(op).await {
-                break exit::AGENT_ERROR;
-            }
+            ops.send(op).await.map_err(io::Error::other)?;
         }
         match event {
             Event::SessionConfigured { session } => session_id = Some(session.id.0),
             Event::AssistantDelta { text: delta } => {
                 if text_mode {
-                    let _ = write!(stdout, "{delta}");
-                    let _ = stdout.flush();
+                    write!(stdout, "{delta}")?;
+                    stdout.flush()?;
                 }
                 text.push_str(&delta);
             }
@@ -107,7 +128,7 @@ pub async fn run(mut engine: EngineHandle, prompt: String, format: OutputFormat)
                 if !text.is_empty() && !text.ends_with('\n') {
                     text.push('\n');
                     if text_mode {
-                        let _ = writeln!(stdout);
+                        writeln!(stdout)?;
                     }
                 }
                 if text_mode {
@@ -124,10 +145,9 @@ pub async fn run(mut engine: EngineHandle, prompt: String, format: OutputFormat)
             } => {
                 let decision = headless_decision(&request, HEADLESS_DENIAL);
                 let redacted = matches!(decision, ApprovalDecision::RedactAndSend);
-                let _ = engine
-                    .ops
-                    .send(Op::ApprovalResponse { call_id, decision })
-                    .await;
+                ops.send(Op::ApprovalResponse { call_id, decision })
+                    .await
+                    .map_err(io::Error::other)?;
                 if text_mode && !redacted {
                     let _ = writeln!(stderr, "  ✗ denied: needs approval (see --approvals)");
                 } else if text_mode && redacted {
@@ -136,27 +156,25 @@ pub async fn run(mut engine: EngineHandle, prompt: String, format: OutputFormat)
             }
             Event::Questions { call_id, .. } => {
                 // Nobody to answer: the model decides and says what it assumed.
-                let _ = engine
-                    .ops
-                    .send(Op::AnswerQuestions {
-                        call_id,
-                        answers: Vec::new(),
-                        stop_asking: true,
-                    })
-                    .await;
+                ops.send(Op::AnswerQuestions {
+                    call_id,
+                    answers: Vec::new(),
+                    stop_asking: true,
+                })
+                .await
+                .map_err(io::Error::other)?;
                 if text_mode {
                     let _ = writeln!(stderr, "  › questions skipped (headless)");
                 }
             }
             Event::StepLimitReached { turn, .. } => {
                 // Nobody to ask: stop at the limit. Raise agent.max_steps to run longer.
-                let _ = engine
-                    .ops
-                    .send(Op::ContinueTurn {
-                        turn,
-                        proceed: false,
-                    })
-                    .await;
+                ops.send(Op::ContinueTurn {
+                    turn,
+                    proceed: false,
+                })
+                .await
+                .map_err(io::Error::other)?;
                 if text_mode {
                     let _ = writeln!(
                         stderr,
@@ -186,14 +204,14 @@ pub async fn run(mut engine: EngineHandle, prompt: String, format: OutputFormat)
             }
             Event::TurnComplete { usage, .. } => {
                 finish(
-                    &mut stdout,
+                    stdout,
                     format,
                     &text,
                     session_id.as_deref(),
                     usage,
                     "complete",
-                );
-                break exit::OK;
+                )?;
+                return Ok(exit::OK);
             }
             Event::TurnAborted { .. } => {
                 let (reason, code) = if failed {
@@ -202,14 +220,14 @@ pub async fn run(mut engine: EngineHandle, prompt: String, format: OutputFormat)
                     ("interrupted", exit::INTERRUPTED)
                 };
                 finish(
-                    &mut stdout,
+                    stdout,
                     format,
                     &text,
                     session_id.as_deref(),
                     Usage::default(),
                     reason,
-                );
-                break code;
+                )?;
+                return Ok(code);
             }
             Event::Error { error } => {
                 failed = true;
@@ -219,10 +237,7 @@ pub async fn run(mut engine: EngineHandle, prompt: String, format: OutputFormat)
             }
             _ => {}
         }
-    };
-    drop(stdout);
-    engine.shutdown().await;
-    code
+    }
 }
 
 fn finish(
@@ -232,11 +247,11 @@ fn finish(
     session: Option<&str>,
     usage: Usage,
     reason: &str,
-) {
+) -> io::Result<()> {
     match format {
         OutputFormat::Text => {
             if !text.is_empty() {
-                let _ = writeln!(out);
+                writeln!(out)?;
             }
         }
         OutputFormat::Json => {
@@ -246,8 +261,121 @@ fn finish(
                 "usage": usage,
                 "exit_reason": reason,
             });
-            let _ = writeln!(out, "{obj}");
+            writeln!(out, "{obj}")?;
         }
         OutputFormat::StreamJson => {}
+    }
+    out.flush()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use quack_protocol::TurnId;
+
+    fn complete() -> Event {
+        Event::TurnComplete {
+            turn: TurnId(1),
+            usage: Usage::default(),
+        }
+    }
+
+    #[tokio::test]
+    async fn lost_events_fail_even_if_turn_complete_is_still_in_the_stream() {
+        let (tx, mut events) = broadcast::channel(1);
+        let (ops, _receiver) = mpsc::channel(1);
+        tx.send(Event::AssistantDelta {
+            text: "lost".into(),
+        })
+        .expect("send delta");
+        tx.send(complete()).expect("send complete");
+        let mut stdout = Vec::new();
+        let error = drive(
+            &mut events,
+            &ops,
+            String::new(),
+            OutputFormat::Json,
+            &mut stdout,
+            &mut io::sink(),
+        )
+        .await
+        .expect_err("incomplete result must fail");
+        assert!(error.to_string().contains("lagged"), "{error}");
+        assert!(
+            stdout.is_empty(),
+            "must not write an incomplete JSON result"
+        );
+    }
+
+    #[tokio::test]
+    async fn engine_exit_fails_even_if_an_event_sender_is_still_alive() {
+        let (_tx, mut events) = broadcast::channel(1);
+        let (ops, receiver) = mpsc::channel(1);
+        drop(receiver);
+        let error = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            drive(
+                &mut events,
+                &ops,
+                String::new(),
+                OutputFormat::Text,
+                &mut io::sink(),
+                &mut io::sink(),
+            ),
+        )
+        .await
+        .expect("must not wait for more events")
+        .expect_err("engine exit must fail");
+        assert!(error.to_string().contains("engine stopped"), "{error}");
+    }
+
+    struct FailingOutput {
+        fail_on_write: bool,
+    }
+
+    impl Write for FailingOutput {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            if self.fail_on_write {
+                return Err(io::ErrorKind::BrokenPipe.into());
+            }
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Err(io::ErrorKind::WriteZero.into())
+        }
+    }
+
+    #[tokio::test]
+    async fn stdout_write_and_flush_errors_fail_in_all_formats() {
+        for format in [
+            OutputFormat::Text,
+            OutputFormat::Json,
+            OutputFormat::StreamJson,
+        ] {
+            for (fail_on_write, expected) in [
+                (true, io::ErrorKind::BrokenPipe),
+                (false, io::ErrorKind::WriteZero),
+            ] {
+                let (tx, mut events) = broadcast::channel(2);
+                let (ops, _receiver) = mpsc::channel(1);
+                tx.send(Event::AssistantDelta {
+                    text: "answer".into(),
+                })
+                .expect("send delta");
+                tx.send(complete()).expect("send complete");
+                let error = drive(
+                    &mut events,
+                    &ops,
+                    String::new(),
+                    format,
+                    &mut FailingOutput { fail_on_write },
+                    &mut io::sink(),
+                )
+                .await
+                .expect_err("broken output must fail");
+                assert_eq!(error.kind(), expected, "{format:?}");
+            }
+        }
     }
 }

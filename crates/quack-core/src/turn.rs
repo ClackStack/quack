@@ -2359,17 +2359,16 @@ async fn execute(
         if !changes.is_empty() {
             if let Some(cp) = &ctx.checkpoints {
                 for change in &changes {
-                    if let Err(e) = cp.record_snapshot(
-                        ctx.turn.0,
-                        &call_id.0,
-                        &change.path,
-                        change.before.as_deref(),
-                    ) {
+                    if let Err(e) = cp.record_snapshot(ctx.turn.0, &call_id.0, change) {
                         tracing::warn!(
                             error = %e,
                             path = %change.path.display(),
                             "could not record shell change for undo"
                         );
+                        let path = quack_tools::paths::display(root, &change.path);
+                        ctx.emit(Event::Warning {
+                            message: format!("Cannot undo the shell change to {path}: {e}"),
+                        });
                     }
                 }
             }

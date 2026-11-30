@@ -17,8 +17,8 @@ quack/
 │   ├── quack-config/        # TOML loading, layering, schema, policy, trust store
 │   ├── quack-providers/     # Wire adapters, streaming, tool-call normalization, tokenizers
 │   ├── quack-profiles/      # Profile loading, prompt rendering, tool-surface mapping
-│   ├── quack-context/       # Token budget, tree-sitter index, pruning, compaction
-│   ├── quack-tools/         # Built-in tools + tool registry + permission engine
+│   ├── quack-context/       # Token budget, pruning, compaction
+│   ├── quack-tools/         # Built-in tools, tree-sitter index, registry, permissions
 │   ├── quack-shell/         # Process spawning, PTY, kill trees (per-OS)
 │   ├── quack-sandbox/       # Landlock/seccomp, Seatbelt, Windows restricted token (per-OS)
 │   ├── quack-mcp/           # MCP client manager on top of rmcp
@@ -53,10 +53,12 @@ quack-cli ─┬─> quack-tui ──┐
                                                  ├─> quack-mcp
                                                  ├─> quack-store
                                                  └─> quack-instructions
-all ─> quack-protocol
+engine, clients and subsystems using Op/Event types ─> quack-protocol
 ```
 
 Client crates (`tui`, `gui`, `exec`, `acp`) never depend on each other. `quack-protocol` has no async-runtime dependency, so it can also be used for ACP translation and tests.
+
+The CLI and desktop `lang-common` features enable grammars in `quack-tools`. The TUI enables Ratatui's Crossterm backend, layout cache and underline colors without the unused macros and calendar features. See the [2026-11-30 dependency audit](roadmap.md#rust-maintenance-and-dependency-audit--2026-11-30) for resolved counts by target.
 
 ## Engine protocol
 

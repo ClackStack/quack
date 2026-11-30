@@ -6,12 +6,15 @@
 //! the file changed again since the call (someone else edited it), which is reported as a
 //! conflict.
 
+use std::collections::HashMap;
 use std::fs::OpenOptions;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
+
+use crate::snapshot::{FileChange, PreImage};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "snake_case")]
@@ -30,8 +33,10 @@ enum Line {
         ok: bool,
         hash: Option<u64>,
     },
-    /// The changes of a call were undone.
+    /// Legacy record marking the changes of an entire call undone.
     Undo { call_id: String },
+    /// A single checkpoint was restored.
+    Restored { seq: u64 },
 }
 
 /// One file changed by one call.
@@ -94,6 +99,21 @@ impl Checkpoints {
 
     /// Save `path` as it is now, before `call_id` changes it. Returns the entry's number.
     pub fn before(&self, turn: u64, call_id: &str, path: &Path) -> std::io::Result<u64> {
+        let bytes = match std::fs::read(path) {
+            Ok(bytes) => Some(bytes),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e),
+        };
+        self.record_before(turn, call_id, path, bytes.as_deref())
+    }
+
+    fn record_before(
+        &self,
+        turn: u64,
+        call_id: &str,
+        path: &Path,
+        bytes: Option<&[u8]>,
+    ) -> std::io::Result<u64> {
         let seq = {
             let mut n = self
                 .next
@@ -103,21 +123,16 @@ impl Checkpoints {
             *n += 1;
             seq
         };
-        let existed = match std::fs::read(path) {
-            Ok(bytes) => {
-                std::fs::create_dir_all(&self.dir)?;
-                std::fs::write(self.blob(seq), bytes)?;
-                true
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
-            Err(e) => return Err(e),
-        };
+        if let Some(bytes) = bytes {
+            std::fs::create_dir_all(&self.dir)?;
+            std::fs::write(self.blob(seq), bytes)?;
+        }
         self.append(&Line::Pre {
             seq,
             turn,
             call_id: call_id.to_owned(),
             path: path.to_path_buf(),
-            existed,
+            existed: bytes.is_some(),
         })?;
         Ok(seq)
     }
@@ -131,46 +146,22 @@ impl Checkpoints {
         })
     }
 
-    /// Record a change discovered via a shadow snapshot (e.g. a `shell` command that
-    /// created, modified, or deleted `path`). `before` holds the exact pre-command bytes,
-    /// or `None` when the file did not exist before the call.
+    /// Record a shell change, rejecting changes with no recoverable pre-command state.
     pub fn record_snapshot(
         &self,
         turn: u64,
         call_id: &str,
-        path: &Path,
-        before: Option<&[u8]>,
-    ) -> std::io::Result<u64> {
-        let seq = {
-            let mut n = self
-                .next
-                .lock()
-                .map_err(|_| std::io::Error::other("poisoned"))?;
-            let seq = *n;
-            *n += 1;
-            seq
-        };
-        let existed = match before {
-            Some(bytes) => {
-                std::fs::create_dir_all(&self.dir)?;
-                std::fs::write(self.blob(seq), bytes)?;
-                true
+        change: &FileChange,
+    ) -> std::io::Result<()> {
+        let bytes = match &change.before {
+            PreImage::Absent => None,
+            PreImage::Bytes(bytes) => Some(bytes.as_slice()),
+            PreImage::Unavailable => {
+                return Err(std::io::Error::other("original file bytes are unavailable"));
             }
-            None => false,
         };
-        self.append(&Line::Pre {
-            seq,
-            turn,
-            call_id: call_id.to_owned(),
-            path: path.to_path_buf(),
-            existed,
-        })?;
-        self.append(&Line::Post {
-            seq,
-            ok: true,
-            hash: hash_file(path),
-        })?;
-        Ok(seq)
+        let seq = self.record_before(turn, call_id, &change.path, bytes)?;
+        self.after(seq, &change.path, true)
     }
 
     /// The session directory's private shadow git repo path (sibling to `checkpoints/` so
@@ -207,6 +198,7 @@ impl Checkpoints {
                     }
                 }
                 Line::Undo { call_id } => out.retain(|c| &c.call_id != call_id),
+                Line::Restored { seq } => out.retain(|c| c.seq != *seq),
             }
         }
         out.retain(|c| c.ok);
@@ -224,19 +216,26 @@ impl Checkpoints {
 
     /// Files of `changes` that changed again since their last change, which `restore`
     /// would leave alone without `force`.
-    pub fn conflicts(&self, changes: &[Change]) -> Vec<PathBuf> {
-        let mut seen: Vec<&Path> = Vec::new();
+    pub fn conflicts(&self, changes: &[Change]) -> std::io::Result<Vec<PathBuf>> {
+        let mut newer: HashMap<&Path, &Change> = HashMap::new();
         let mut out = Vec::new();
         for c in changes.iter().rev() {
-            if seen.contains(&c.path.as_path()) {
+            if out.contains(&c.path) {
                 continue;
             }
-            seen.push(&c.path);
-            if hash_file(&c.path) != c.after {
+            // A later checkpoint would restore this file before we reach the older one.
+            let hash = match newer.insert(&c.path, c) {
+                Some(next) if next.existed => {
+                    Some(crate::fnv1a(&std::fs::read(self.blob(next.seq))?))
+                }
+                Some(_) => None,
+                None => hash_file(&c.path),
+            };
+            if hash != c.after {
                 out.push(c.path.clone());
             }
         }
-        out
+        Ok(out)
     }
 
     /// Put the files of `changes` back as they were before; newest change first, so a
@@ -245,10 +244,11 @@ impl Checkpoints {
     pub fn restore(&self, changes: &[Change], force: bool) -> std::io::Result<Restored> {
         let mut result = Restored::default();
         for c in changes.iter().rev() {
+            if result.conflicts.contains(&c.path) {
+                continue;
+            }
             if !force && hash_file(&c.path) != c.after {
-                if !result.conflicts.contains(&c.path) {
-                    result.conflicts.push(c.path.clone());
-                }
+                result.conflicts.push(c.path.clone());
                 continue;
             }
             if c.existed {
@@ -260,17 +260,17 @@ impl Checkpoints {
             } else if c.path.exists() {
                 std::fs::remove_file(&c.path)?;
             }
+            self.append(&Line::Restored { seq: c.seq }).map_err(|e| {
+                std::io::Error::new(
+                    e.kind(),
+                    format!(
+                        "restored {} but could not record undo progress: {e}",
+                        c.path.display()
+                    ),
+                )
+            })?;
             if !result.restored.contains(&c.path) {
                 result.restored.push(c.path.clone());
-            }
-        }
-        if result.conflicts.is_empty() {
-            let mut calls: Vec<&str> = changes.iter().map(|c| c.call_id.as_str()).collect();
-            calls.dedup();
-            for call_id in calls {
-                self.append(&Line::Undo {
-                    call_id: call_id.to_owned(),
-                })?;
             }
         }
         Ok(result)
@@ -352,5 +352,69 @@ mod tests {
         let r = cp.restore(&last, true).expect("force");
         assert_eq!(r.restored, std::slice::from_ref(&a));
         assert_eq!(std::fs::read_to_string(&a).expect("read"), "one");
+    }
+
+    #[test]
+    fn partial_undo_retries_only_the_unresolved_checkpoint_after_reopen() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().join("cp");
+        let cp = Checkpoints::open(&dir);
+        let a = tmp.path().join("a");
+        let b = tmp.path().join("b");
+        for path in [&a, &b] {
+            std::fs::write(path, "original").expect("original");
+            let seq = cp.before(1, "c1", path).expect("before");
+            std::fs::write(path, "changed").expect("edit");
+            cp.after(seq, path, true).expect("after");
+        }
+        std::fs::write(&a, "user edit").expect("user edit");
+        let restored = cp.restore(&cp.last_call(), false).expect("partial undo");
+        assert_eq!(restored.restored, std::slice::from_ref(&b));
+        assert_eq!(restored.conflicts, std::slice::from_ref(&a));
+        assert_eq!(std::fs::read_to_string(&b).expect("read b"), "original");
+
+        std::fs::write(&b, "leave me alone").expect("edit after undo");
+        let cp = Checkpoints::open(dir);
+        let restored = cp.restore(&cp.last_call(), true).expect("retry undo");
+        assert_eq!(restored.restored, [a]);
+        assert_eq!(
+            std::fs::read_to_string(&b).expect("read b"),
+            "leave me alone"
+        );
+        assert!(cp.last_call().is_empty());
+    }
+
+    #[test]
+    fn rewind_preflight_detects_edits_between_checkpoints_on_the_same_file() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let cp = Checkpoints::open(tmp.path().join("cp"));
+        let path = tmp.path().join("file");
+        let seq = cp.before(1, "c1", &path).expect("before creation");
+        std::fs::write(&path, "created").expect("create file");
+        cp.after(seq, &path, true).expect("after creation");
+
+        std::fs::write(&path, "user edit").expect("edit between calls");
+        let seq = cp.before(2, "c2", &path).expect("before edit");
+        std::fs::write(&path, "changed").expect("edit file");
+        cp.after(seq, &path, true).expect("after edit");
+        assert_eq!(cp.conflicts(&cp.changes()).expect("preflight"), [path]);
+    }
+
+    #[test]
+    fn reads_legacy_call_wide_undo_records() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let cp = Checkpoints::open(tmp.path().join("cp"));
+        let path = tmp.path().join("a");
+        let seq = cp.before(1, "c1", &path).expect("before");
+        std::fs::write(&path, "created").expect("edit");
+        cp.after(seq, &path, true).expect("after");
+        std::fs::remove_file(&path).expect("undo creation");
+        OpenOptions::new()
+            .append(true)
+            .open(cp.dir.join("manifest.jsonl"))
+            .expect("manifest")
+            .write_all(b"{\"t\":\"undo\",\"call_id\":\"c1\"}\n")
+            .expect("append legacy undo");
+        assert!(Checkpoints::open(&cp.dir).changes().is_empty());
     }
 }

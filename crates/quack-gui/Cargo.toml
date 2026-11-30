@@ -17,7 +17,6 @@ quack-protocol.workspace = true
 quack-providers.workspace = true
 quack-sandbox.workspace = true
 quack-store.workspace = true
-quack-context.workspace = true
 quack-tools.workspace = true
 futures.workspace = true
 iced = { version = "0.14", features = [
@@ -44,7 +43,6 @@ tempfile.workspace = true
 tokio.workspace = true
 toml.workspace = true
 tracing.workspace = true
-tracing-subscriber.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 nix = { version = "0.31.3", default-features = false, features = ["signal"], optional = true }
@@ -71,7 +69,7 @@ proto-openai-responses = ["quack-providers/proto-openai-responses"]
 proto-anthropic = ["quack-providers/proto-anthropic"]
 proto-ollama = ["quack-providers/proto-ollama"]
 auth-chatgpt = ["proto-openai-responses", "quack-providers/auth-chatgpt"]
-lang-common = ["quack-context/lang-common", "quack-tools/lang-common"]
+lang-common = ["quack-tools/lang-common"]
 tokenizers-hf = ["quack-providers/tokenizers"]
 keyring = ["quack-config/keyring"]
 path-env = ["dep:nix"]

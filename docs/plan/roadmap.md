@@ -2,6 +2,25 @@
 
 Milestones are ordered by dependency and value. Each has **exit criteria** that must pass on **Linux, macOS and Windows** in CI before moving on. Dates are left out on purpose; scope is what's fixed.
 
+## Rust maintenance and dependency audit — 2026-11-30
+
+- Shell changes without original bytes no longer look like new files to undo. Partial undo records each restored file, rewind checks for conflicts before changing files or history, and worktree reuse requires Git registration in the same repository. Foreground shell output has a fixed post-exit drain deadline; headless runs fail on lost events or stdout errors.
+- Removed nine unused direct dependency declarations and disabled Ratatui's unused macros and calendar features. No first-party crates were removed, and no package versions were upgraded. Counts are distinct packages in `cargo tree --locked -e normal` for each build separately, not lockfile totals or binary size estimates:
+
+  | Target | Default CLI | Minimal CLI (`proto-openai-chat,lang-common`) | Standalone GUI |
+  |---|---:|---:|---:|
+  | Linux x64 | 268 → 266 | 260 → 258 | 455 → 449 |
+  | macOS Arm64 | 274 → 272 | 264 → 262 | 386 → 380 |
+  | Windows x64 | 271 → 270 | 260 → 259 | 387 → 381 |
+  | Windows Arm64 | 274 → 273 | 263 → 262 | 387 → 381 |
+
+- Follow-up: recheck project configuration trust consistently on startup and live reload, including linked files and files the trust check cannot fully read. This pass does not change existing trust decisions.
+- Separate follow-ups: enforce ACP terminal and LSP request deadlines, keep compaction within its transcript budget, ignore stale GUI symbol suggestions, and preserve the built-in `generic` profile when an override fails to load.
+
+## Desktop tool cards — 2026-11-29
+
+- Completed and resumed tool cards pair each result with the action that produced it. Search labels include the pattern and scope, and inline sub-agent traces include each tool's result.
+
 ## Explicit plan review — 2026-11-29
 
 - Plan mode now offers review in the TUI and both desktop clients only for an explicitly submitted plan. Ordinary answers stay in Plan mode without a review prompt, even if an earlier checklist is still visible. Both prose and checklist plans work, and planner evals only auto-accept a submission.

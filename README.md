@@ -103,7 +103,7 @@ parallel `quack exec` or CI runs on the same repository.
 | `quack login [provider]` / `quack logout` | Sign in to or revoke a browser-authenticated provider (`[auth]`, e.g. ChatGPT plan) |
 | `quack mcp ...` | List, add, enable, disable, remove, or OAuth sign in/out of MCP servers (`list`, `add`, `enable`, `disable`, `remove`, `login`, `logout`) |
 | `quack sessions [prune]` | List saved sessions, or prune older ones (`--older-than 30d`, `--all`, `--dry-run`) |
-| `quack exec "..."` | Run a single turn headlessly for scripts or CI pipelines (`-p` shorthand) |
+| `quack exec "..."` | Run a single turn headlessly for scripts or CI pipelines (`-p` shorthand). Lost engine events and stdout write or flush failures return a nonzero exit code. |
 | `quack acp` | Start an Agent Client Protocol server for Zed, JetBrains, Neovim, or VS Code |
 | `quack gui [PATH...]` | Launch `quack-gui` on one or more folders (merging with restored tabs unless `--no-restore`; also `/gui` inside the TUI) |
 | `quack-gui [PATH...]` | Open the desktop app directly: the same engine in a window, one tab per folder |
@@ -130,6 +130,8 @@ Keys can also be kept out of the keyring entirely: `api_key = { env = "VAR" }` i
 - **Desktop app**: `quack-gui` runs the same engine in a native Iced window, with no browser runtime. Launch it directly, with `quack gui [PATH...]`, or with `/gui` from the TUI. It restores workspace tabs, streams Markdown and highlighted code, and offers inline approvals, rewind, a `Cmd/Ctrl-K` command palette, and inspectors for context, usage, sub-agents, and network activity. Config, defaults, sessions, memory, and prompt history are shared with the TUI. See the [desktop client plan](docs/plan/15-desktop-client.md) for implementation and remaining work.
 
   New launches forward to the running window. Queue follow-up prompts while a turn runs, paste clipboard images or drop attachments into the workspace, and export Markdown or JSON with the native save dialog. Settings includes MCP server editing, hook connection setup, and a manual update check. The app remembers window geometry, theme, zoom, and observed model speeds, and shows desktop notifications for jobs that need attention in the background.
+
+  Transcript tool cards keep the action visible alongside the result. Reads show the file and line range, and searches show the pattern, scope, and any file filter alongside the match count.
 
   In the desktop sidebar, **Projects** and **Jobs** scroll vertically only. The open job appears once, and separate saved conversations with the same title get short IDs. Select a file under **Files** to review its latest recorded edit or pick an earlier one. The diff opens in **Inline** or **Side by side** view with line numbers and hunk navigation; it shows what that edit changed, not the net change for the job.
 
@@ -224,7 +226,8 @@ configuration and migration from older modes.
 - **Lossless compaction**: Compaction preserves the original user prompt and files changed to date.
 - **Context analytics**: `/context` visualizes token distribution across prompts, tools, and history; `/stats` graphs cumulative token usage, latency, and session cost.
 - **Session persistence & retention**: Every session is written incrementally and survives crashes. Continue seamlessly with `quack --continue` or `/resume`, prune older transcripts with `quack sessions prune --older-than 30d [--all] [--dry-run]`, or enable automatic startup retention cleanup with `[sessions] retention_days`.
-- **Time travel and branches**: `/undo` rolls back file changes (including mutating shell commands via private shadow git snapshots); `/rewind` reverts files and conversation turns to any previous point; `/fork` branches a session into a new thread, and `/fork --worktree [name]` (or `quack --worktree <name>`) isolates the branch in a git worktree under `.quack/worktrees/<name>`.
+- **File undo and rewind**: `/undo` rolls back file changes; `/rewind` can also roll back the conversation. Quack warns when it can't save the original of a file changed by a shell command, for example if it's larger than 10 MiB. After a partial `/undo`, a retry only touches unresolved files.
+- **Worktree sessions**: `/fork` branches a session into a new thread. Use `/fork --worktree [name]` or `quack --worktree <name>` to work in isolation under `.quack/worktrees/<name>`. Quack only reopens worktrees Git has registered to the current repository.
 - **Persistent memory**: Maintains project and global memory notes (`/memory`), auto-detecting corrections and preferences across sessions.
 - **Instruction hierarchy**: Automatically loads instructions from `AGENTS.md` (and imports existing `CLAUDE.md`, `.cursorrules`, or Copilot files).
 
