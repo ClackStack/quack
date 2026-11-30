@@ -28,7 +28,7 @@ param(
     [switch]$Full,
     # Install or update only the selected binaries; existing defaults are left as they are.
     [switch]$BinaryOnly,
-    # Install folder; quack.exe and defaults\ go directly in it.
+    # Install folder; quack.exe and defaults\ go directly in it. A custom prefix also places the GUI here.
     [string]$Prefix = $(if ($env:QUACK_INSTALL_PREFIX) { $env:QUACK_INSTALL_PREFIX } else { Join-Path $env:LOCALAPPDATA 'Programs\quack' }),
     # A release tag such as v0.2.0; the latest release by default.
     [string]$Version = 'latest',
@@ -58,9 +58,14 @@ if (-not $wantTui -and -not $wantGui) {
     }
 }
 
+$Prefix = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Prefix)
+$defaultPrefix = Join-Path $env:LOCALAPPDATA 'Programs\quack'
+$customPrefix = $Prefix.TrimEnd('\') -ne $defaultPrefix.TrimEnd('\')
 $exe = Join-Path $Prefix 'quack.exe'
 $srcGuiExe = Join-Path $Prefix 'quack-gui.exe'
 $defaults = Join-Path $Prefix 'defaults'
+$programs = [Environment]::GetFolderPath('Programs')
+$sourceShortcut = if ($programs) { Join-Path $programs 'Quack (source).lnk' }
 function Get-GuiInstallDir {
     $entry = Get-ItemProperty -LiteralPath 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\quack' `
         -Name InstallLocation -ErrorAction SilentlyContinue
@@ -85,6 +90,10 @@ if ($Uninstall) {
     }
     if ($wantGui) {
         Remove-Item -Force -ErrorAction SilentlyContinue $srcGuiExe, "$srcGuiExe.old"
+        if ($sourceShortcut -and (Test-Path $sourceShortcut)) {
+            $shortcut = (New-Object -ComObject WScript.Shell).CreateShortcut($sourceShortcut)
+            if ($shortcut.TargetPath -eq $srcGuiExe) { Remove-Item -LiteralPath $sourceShortcut }
+        }
         if (Test-Path $nsisUninst) {
             Say "uninstalling desktop GUI ($nsisUninst)"
             $p = Start-Process -FilePath $nsisUninst -ArgumentList '/S' -Wait -PassThru
@@ -169,19 +178,20 @@ try {
             Join-Path $FromSource 'target'
         }
         Say "building from $FromSource"
+        $cargoArgs = @('build', '--release', '--locked')
+        if ($wantTui) { $cargoArgs += '-p', 'quack-cli' }
+        if ($wantGui) { $cargoArgs += '-p', 'quack-gui' }
+        if ($env:CARGO_BUILD_TARGET) {
+            $cargoArgs += '--target', $env:CARGO_BUILD_TARGET
+            $cargoTarget = Join-Path $cargoTarget $env:CARGO_BUILD_TARGET
+        }
         Push-Location $FromSource
         try {
-            if ($wantTui) {
-                cargo build --release --locked -p quack-cli
-                if ($LASTEXITCODE) { throw 'TUI build failed' }
-                $newTuiBin = Join-Path $cargoTarget 'release\quack.exe'
-            }
-            if ($wantGui) {
-                cargo build --release --locked -p quack-gui
-                if ($LASTEXITCODE) { throw 'GUI build failed' }
-                $newGuiBin = Join-Path $cargoTarget 'release\quack-gui.exe'
-            }
+            cargo @cargoArgs
+            if ($LASTEXITCODE) { throw 'source build failed' }
         } finally { Pop-Location }
+        if ($wantTui) { $newTuiBin = Join-Path $cargoTarget 'release\quack.exe' }
+        if ($wantGui) { $newGuiBin = Join-Path $cargoTarget 'release\quack-gui.exe' }
 
         if ($wantTui -or $wantGui) {
             $newDefaults = Join-Path $FromSource 'defaults'
@@ -241,6 +251,9 @@ try {
         }
     }
 
+    if ($guiSetup -and $customPrefix -and (Test-Path $nsisGuiExe) -and ($nsisDir.TrimEnd('\') -ne $Prefix.TrimEnd('\'))) {
+        throw "the desktop GUI is already installed in $nsisDir; uninstall that copy before changing -Prefix"
+    }
     if ($wantTui -or $newGuiBin) {
         New-Item -ItemType Directory -Force $Prefix | Out-Null
     }
@@ -249,10 +262,6 @@ try {
     }
 
     if ($wantTui -or $wantGui) {
-        $defaultPrefix = Join-Path $env:LOCALAPPDATA 'Programs\quack'
-        if (-not $wantTui -and $guiSetup -and ($Prefix.TrimEnd('\') -ne $defaultPrefix.TrimEnd('\'))) {
-            $defaults = Join-Path $nsisDir 'defaults'
-        }
         $usePlucked = $Plucked.IsPresent
         if (-not $usePlucked -and -not $Full -and -not $BinaryOnly -and (Test-DefaultsPlucked $defaults)) {
             $usePlucked = $true
@@ -278,9 +287,9 @@ try {
             }
             Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $defaults
             Move-Item "$defaults.new" $defaults
-            $legacyNsisDefaults = Join-Path $nsisDir 'defaults'
-            if ($defaults.TrimEnd('\') -ne $legacyNsisDefaults.TrimEnd('\')) {
-                Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $legacyNsisDefaults
+            $legacyNsisDir = Join-Path $env:LOCALAPPDATA 'quack'
+            if (-not $customPrefix -and ($nsisDir.TrimEnd('\') -eq $legacyNsisDir.TrimEnd('\'))) {
+                Remove-Item -Recurse -Force -ErrorAction SilentlyContinue (Join-Path $legacyNsisDir 'defaults')
             }
             if ($usePlucked) {
                 Say "installed plucked defaults in $defaults (hosted providers left out)"
@@ -301,19 +310,26 @@ try {
     if ($wantGui) {
         if ($guiSetup) {
             Say "installing desktop GUI ($guiSetup)"
-            $proc = Start-Process -FilePath $guiSetup -ArgumentList '/S' -Wait -PassThru
+            # NSIS requires /D= last, with no quotes even when the path contains spaces.
+            $setupArgs = if ($customPrefix) { "/S /D=$Prefix" } else { '/S' }
+            $proc = Start-Process -FilePath $guiSetup -ArgumentList $setupArgs -Wait -PassThru
             if ($proc.ExitCode -ne 0) { throw "GUI installer exited with code $($proc.ExitCode)" }
             $nsisDir = Get-GuiInstallDir
-            if (Test-Path (Join-Path $nsisDir 'quack-gui.exe')) {
-                $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
-                if (-not (($userPath -split ';') | Where-Object { $_.TrimEnd('\') -eq $nsisDir.TrimEnd('\') })) {
-                    Set-UserPath $nsisDir $true
-                    Say "added $nsisDir to your PATH for quack-gui"
-                }
+            if (-not (Test-Path (Join-Path $nsisDir 'quack-gui.exe'))) { throw "GUI installer did not place quack-gui.exe in $nsisDir" }
+            $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
+            if (-not (($userPath -split ';') | Where-Object { $_.TrimEnd('\') -eq $nsisDir.TrimEnd('\') })) {
+                Set-UserPath $nsisDir $true
+                Say "added $nsisDir to your PATH for quack-gui"
             }
             Say "installed desktop GUI (Start Menu / $nsisDir)"
         } elseif ($newGuiBin) {
             Install-ExeSafe $newGuiBin $srcGuiExe
+            if ($sourceShortcut) {
+                $shortcut = (New-Object -ComObject WScript.Shell).CreateShortcut($sourceShortcut)
+                $shortcut.TargetPath = $srcGuiExe
+                $shortcut.Save()
+                Say "installed Start Menu shortcut $sourceShortcut"
+            }
         }
     }
 

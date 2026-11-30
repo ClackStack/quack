@@ -191,6 +191,7 @@ pub struct Registry {
     recent: Mutex<RecentFolders>,
     session_tabs: Mutex<OpenTabsStore>,
     initial_launch: Mutex<Option<ParsedLaunch>>,
+    paste_dir: Mutex<Option<tempfile::TempDir>>,
 }
 
 impl std::fmt::Debug for Registry {
@@ -219,6 +220,7 @@ impl Registry {
             recent: Mutex::new(RecentFolders::load()),
             session_tabs: Mutex::new(OpenTabsStore::load()),
             initial_launch: Mutex::new(None),
+            paste_dir: Mutex::new(None),
         }
     }
 
@@ -230,6 +232,7 @@ impl Registry {
             recent: Mutex::new(RecentFolders::at(recent_dir.clone())),
             session_tabs: Mutex::new(OpenTabsStore::at(recent_dir)),
             initial_launch: Mutex::new(None),
+            paste_dir: Mutex::new(None),
         }
     }
 
@@ -464,6 +467,19 @@ impl Registry {
             .map(|t| t.cwd.clone())
     }
 
+    pub(crate) fn load_mcp_editor_for(
+        &self,
+        client: u64,
+        tab: TabId,
+        id: &str,
+    ) -> Result<crate::hooks_ui::McpEditor, String> {
+        let tab = self
+            .get_tab(client, tab)?
+            .ok_or_else(|| "This workspace tab is closed".to_owned())?;
+        let config = (self.load)(LoadOptions::new(tab.cwd.clone()))?;
+        crate::hooks_ui::McpEditor::load(&config, id)
+    }
+
     /// List workspace-relative files for `@` mentions off the async runtime.
     pub async fn list_files_for(
         &self,
@@ -584,17 +600,28 @@ impl Registry {
             "image/webp" => "webp",
             other => return Err(format!("unsupported image type: {other}")),
         };
-        static NEXT_PASTE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-        let seq = NEXT_PASTE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis())
-            .unwrap_or(0);
-        let dir = std::env::temp_dir().join("quack-gui-paste");
-        std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create paste folder: {e}"))?;
-        let file = dir.join(format!("paste-{}-{stamp}-{seq}.{ext}", std::process::id()));
-        std::fs::write(&file, bytes).map_err(|e| format!("cannot stage pasted image: {e}"))?;
-        Ok(file.display().to_string())
+        let stage = || -> std::io::Result<PathBuf> {
+            use std::io::Write as _;
+
+            let mut dir = self.paste_dir.lock().expect("paste directory lock");
+            if dir.is_none() {
+                *dir = Some(
+                    tempfile::Builder::new()
+                        .prefix("quack-gui-paste-")
+                        .tempdir()?,
+                );
+            }
+            let dir = dir.as_ref().expect("paste directory initialized");
+            let mut file = tempfile::Builder::new()
+                .prefix("pasted-image-")
+                .suffix(&format!(".{ext}"))
+                .tempfile_in(dir.path())?;
+            file.write_all(bytes)?;
+            Ok(file.keep()?.1)
+        };
+        stage()
+            .map(|file| file.display().to_string())
+            .map_err(|err| format!("cannot stage pasted image: {err}"))
     }
 
     /// Close a tab and await engine shutdown. The reservation remains until done.

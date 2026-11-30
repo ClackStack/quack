@@ -545,8 +545,20 @@ impl TurnCtx {
                 "fingerprints": fingerprints,
             }),
         );
+        let block = || {
+            self.ledger.record(
+                EgressDraft::new(
+                    EgressKind::BlockedEgress,
+                    self.setup.provider.base_url(),
+                    "secret-guard",
+                )
+                .blocked(format!("blocked by secret_guard in {location}")),
+            );
+            Err(())
+        };
         match self.network.secret_guard {
             SecretGuardMode::Off => Ok(text),
+            SecretGuardMode::Block => block(),
             SecretGuardMode::Redact => {
                 self.setup
                     .provider
@@ -601,17 +613,7 @@ impl TurnCtx {
                     }
                     None
                     | Some(ApprovalDecision::Deny)
-                    | Some(ApprovalDecision::DenyWithFeedback { .. }) => {
-                        self.ledger.record(
-                            EgressDraft::new(
-                                EgressKind::BlockedEgress,
-                                self.setup.provider.base_url(),
-                                "secret-guard",
-                            )
-                            .blocked(format!("blocked by secret_guard in {location}")),
-                        );
-                        Err(())
-                    }
+                    | Some(ApprovalDecision::DenyWithFeedback { .. }) => block(),
                 }
             }
         }

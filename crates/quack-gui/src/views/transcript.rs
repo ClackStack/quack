@@ -8,7 +8,7 @@ use std::time::Instant;
 
 use iced::border::Radius;
 use iced::widget::{
-    button, center_x, column, container, hover, right, row, scrollable, space, text,
+    button, center_x, column, container, hover, right, row, scrollable, space, stack, text,
 };
 use iced::{Alignment, Background, Border, Color, Element, Fill, Length, Padding, Theme};
 
@@ -31,9 +31,18 @@ pub fn view<'a>(
     forms: &'a UiForms,
     highlights: &'a CodeHighlights,
     now: Instant,
+    pond_phase: f32,
     theme: &Theme,
 ) -> Element<'a, Message> {
     let t = Tokens::from_theme(theme);
+
+    let update_banner: Option<Element<'a, Message>> = if let Some(upd) = &session.update_notice
+        && !forms.update_banner_dismissed
+    {
+        Some(render_update_banner(upd, t))
+    } else {
+        None
+    };
 
     let compat_banner: Option<Element<'a, Message>> =
         if !session.compat_folders.is_empty() && !forms.compat_banner_dismissed {
@@ -44,7 +53,7 @@ pub fn view<'a>(
 
     if session.items.is_empty() {
         let mut col = column![].width(Fill).height(Fill);
-        if let Some(banner) = compat_banner {
+        for banner in [update_banner, compat_banner].into_iter().flatten() {
             col = col.push(
                 center_x(
                     container(banner)
@@ -60,7 +69,7 @@ pub fn view<'a>(
                 .width(Fill),
             );
         }
-        col = col.push(empty_state(session, t));
+        col = col.push(empty_state(session, pond_phase, t));
         return col.into();
     }
 
@@ -150,12 +159,79 @@ pub fn view<'a>(
     }))
     .width(Fill);
 
-    scrollable(centered)
+    let scroll = scrollable(centered)
         .id(TRANSCRIPT_SCROLL_ID)
         .height(Fill)
         .width(Fill)
-        .style(theme::scrollable_paper)
+        .on_scroll(move |viewport| Message::TranscriptScrolled(session.tab, viewport))
+        .style(theme::scrollable_paper);
+
+    let jump_overlay: Element<'a, Message> = if !session.transcript_pinned {
+        let label = if session.is_busy() {
+            "↓ Jump to live output"
+        } else {
+            "↓ Jump to latest"
+        };
+        container(
+            button(text(label).font(fonts::UI_SEMIBOLD).size(13))
+                .padding([6, 14])
+                .style(theme::btn_primary)
+                .on_press(Message::JumpToLatest),
+        )
+        .width(Fill)
+        .height(Fill)
+        .align_x(Alignment::Center)
+        .align_y(Alignment::End)
+        .padding(Padding {
+            bottom: 14.0,
+            ..Padding::ZERO
+        })
         .into()
+    } else {
+        container(row![]).into()
+    };
+
+    let transcript = stack![scroll, jump_overlay].width(Fill).height(Fill);
+    if let Some(banner) = update_banner {
+        column![container(banner).padding([8, 18]), transcript]
+            .height(Fill)
+            .into()
+    } else {
+        transcript.into()
+    }
+}
+
+fn render_update_banner<'a>(
+    upd: &'a crate::session::UpdateNotice,
+    t: Tokens,
+) -> Element<'a, Message> {
+    container(
+        row![
+            status_dot(t.duck, 7.0),
+            text(format!(
+                "quack {} is available (running {}).",
+                upd.latest, upd.current
+            ))
+            .font(fonts::UI_MEDIUM)
+            .size(14)
+            .color(t.sky_ink)
+            .width(Fill),
+            button(text("Open release").font(fonts::UI_SEMIBOLD).size(13))
+                .padding([4, 10])
+                .style(theme::btn_primary)
+                .on_press_maybe(upd.url.clone().map(Message::OpenExternalUrl)),
+            button(text("Dismiss").font(fonts::UI_MEDIUM).size(13))
+                .padding([4, 6])
+                .style(theme::btn_ghost)
+                .on_press(Message::DismissUpdateBanner),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center),
+    )
+    .padding([8, 12])
+    .width(Fill)
+    .style(theme::notice_box(NoticeTone::Sky))
+    .into()
 }
 
 fn render_compat_banner<'a>(session: &'a SessionState, t: Tokens) -> Element<'a, Message> {
@@ -197,7 +273,7 @@ fn render_compat_banner<'a>(session: &'a SessionState, t: Tokens) -> Element<'a,
     .into()
 }
 
-fn empty_state<'a>(session: &'a SessionState, t: Tokens) -> Element<'a, Message> {
+fn empty_state<'a>(session: &'a SessionState, pond_phase: f32, t: Tokens) -> Element<'a, Message> {
     let (heading, lead) = if session.starting {
         (
             "Opening the survey…",
@@ -227,6 +303,7 @@ fn empty_state<'a>(session: &'a SessionState, t: Tokens) -> Element<'a, Message>
     };
 
     let mut body = column![
+        super::welcome::welcome_duck(t, pond_phase),
         text(heading)
             .font(fonts::PROSE_SEMIBOLD)
             .size(23)
@@ -357,6 +434,7 @@ fn render_item<'a>(
                                 back,
                                 conversation: true,
                                 files: false,
+                                force: false,
                             }),
                     ]
                     .spacing(6)
@@ -371,6 +449,7 @@ fn render_item<'a>(
                                     back,
                                     conversation: false,
                                     files: true,
+                                    force: false,
                                 }),
                         );
                         rewind_btns = rewind_btns.push(
@@ -385,6 +464,7 @@ fn render_item<'a>(
                                 back,
                                 conversation: true,
                                 files: true,
+                                force: false,
                             }),
                         );
                     }
@@ -905,6 +985,20 @@ fn render_tool_card<'a>(
 
         card_col = card_col.push(hairline(t.rule_soft));
         card_col = card_col.push(container(body_el).padding(8).width(Fill));
+        let copy = if output.is_empty() { body_text } else { output };
+        if !copy.is_empty() {
+            card_col = card_col.push(
+                right(
+                    button(text("Copy output").font(fonts::UI_MEDIUM).size(12.5))
+                        .padding([3, 8])
+                        .style(theme::btn_ghost)
+                        .on_press_with(move || {
+                            Message::CopyText(copy.to_owned(), "Copied tool output".to_owned())
+                        }),
+                )
+                .padding([0, 8]),
+            );
+        }
     }
 
     container(card_col)

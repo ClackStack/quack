@@ -743,6 +743,8 @@ pub fn trust_gate<'a>(trust: &'a ProjectTrustPrompt, theme: &Theme) -> Element<'
                         .padding([7, 12])
                         .style(theme::btn_danger)
                         .on_press(Message::TrustProject("ignored".to_owned())),
+                    button(text("Decide later").font(fonts::UI_MEDIUM).size(14.5))
+                        .padding([7, 12]).style(theme::btn_ghost).on_press(Message::DeferProjectTrust),
                 ]
                 .spacing(8)
                 .wrap(),
@@ -1266,6 +1268,86 @@ pub fn setup_panel<'a>(
             adv_col = adv_col.push(adv_card);
         }
     }
+    let mut expert = column![
+        hairline(t.rule_soft),
+        button(
+            row![
+                if forms.setup_env_open {
+                    icons::chevron_down(13.0, Some(t.ink_3))
+                } else {
+                    icons::chevron_right(13.0, Some(t.ink_3))
+                },
+                text("Expert setup: environment variables")
+                    .font(fonts::UI_MEDIUM)
+                    .size(14)
+                    .color(t.ink_2),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center)
+        )
+        .padding([4, 2])
+        .style(theme::btn_ghost)
+        .on_press(Message::ToggleSetupEnvironment),
+    ]
+    .spacing(6);
+    if forms.setup_env_open {
+        expert = expert.push(text("Set the provider’s environment variable in your shell, then launch quack from that shell. To use a .env file, load it into the shell first.")
+            .font(fonts::UI).size(14).color(t.ink_2));
+        let keys: Vec<_> = session
+            .services
+            .iter()
+            .filter_map(|service| {
+                service
+                    .env
+                    .as_ref()
+                    .map(|env| format!("{} · {env}", service.name))
+            })
+            .collect();
+        if !keys.is_empty() {
+            expert = expert.push(
+                text(keys.join("\n"))
+                    .font(fonts::MONO)
+                    .size(13)
+                    .color(t.ink_3),
+            );
+        }
+    }
+    if let Some(info) = &session.info {
+        for (key, label, value) in [
+            (
+                "catalog.refresh",
+                "Refresh the model catalog in the background",
+                info.egress.catalog_refresh,
+            ),
+            (
+                "updates.check",
+                "Check for quack updates in the background",
+                info.egress.updates_check,
+            ),
+        ] {
+            let enabled = info
+                .settings
+                .iter()
+                .any(|setting| setting.key == key && !setting.locked);
+            expert = expert.push(
+                row![
+                    text(label)
+                        .font(fonts::UI)
+                        .size(14)
+                        .color(t.ink_2)
+                        .width(Fill),
+                    toggler(value).on_toggle_maybe(enabled.then_some(move |next| {
+                        Message::SettingsToggleBool {
+                            key: key.to_owned(),
+                            next,
+                        }
+                    })),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            );
+        }
+    }
     let content = column![
         intro_slot,
         ready_slot,
@@ -1273,6 +1355,7 @@ pub fn setup_panel<'a>(
         srv_slot,
         custom_slot,
         adv_col,
+        container(expert).padding([12, 0]),
     ]
     .width(Fill);
 

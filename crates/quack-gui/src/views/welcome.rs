@@ -3,7 +3,7 @@
 use iced::widget::{
     button, center, column, container, image, row, scrollable, space, stack, text, text_input,
 };
-use iced::{Alignment, Element, Fill, Length, Theme};
+use iced::{Alignment, Element, Fill, Length, Padding, Theme};
 
 use crate::RecentFolder;
 use crate::assets::{self, fonts};
@@ -46,21 +46,8 @@ pub fn view<'a>(
     ]
     .padding([16, 20]);
 
-    // The Welcome pond: single gradient-as-illustration exception (`DESIGN.md`).
-    let pond = container(stack![
-        welcome_pond(t.is_dark, pond_phase),
-        center(
-            image(assets::welcome_logo())
-                .width(Length::Fixed(186.0))
-                .height(Length::Shrink)
-        )
-        .padding([14, 24]),
-    ])
-    .width(Length::Fixed(248.0))
-    .height(Length::Fixed(104.0));
-
     let hero = column![
-        pond,
+        welcome_mark(t, pond_phase, 248.0, 104.0),
         text("A terminal coding agent,\nin a window.")
             .font(fonts::PROSE_SEMIBOLD)
             .size(30)
@@ -185,4 +172,38 @@ pub fn view<'a>(
         .height(Fill)
         .style(theme::paper)
         .into()
+}
+
+pub(crate) fn welcome_mark(
+    t: Tokens,
+    phase: f32,
+    width: f32,
+    height: f32,
+) -> Element<'static, Message> {
+    container(stack![
+        welcome_pond(t.is_dark, phase),
+        center(
+            image(assets::welcome_logo())
+                .width(Length::Fixed(width * 0.75))
+                .height(Length::Shrink)
+        ),
+    ])
+    .width(Length::Fixed(width))
+    .height(Length::Fixed(height))
+    .into()
+}
+
+pub(crate) fn welcome_duck(t: Tokens, phase: f32) -> Element<'static, Message> {
+    let bob = phase.sin() * 2.5;
+    container(stack![
+        welcome_pond(t.is_dark, phase),
+        center(image(assets::duck_icon()).width(Length::Fixed(60.0))).padding(Padding {
+            top: 3.0 + bob,
+            bottom: 3.0 - bob,
+            ..Padding::ZERO
+        }),
+    ])
+    .width(Length::Fixed(158.0))
+    .height(Length::Fixed(84.0))
+    .into()
 }

@@ -503,21 +503,10 @@ impl Engine {
         });
     }
 
-    pub(super) async fn init_instructions(
-        &mut self,
-        done: &mpsc::Sender<(TurnId, Vec<Message>)>,
-        reload: &mpsc::Sender<Reload>,
-    ) -> bool {
+    pub(super) async fn init_instructions(&mut self, done: &mpsc::Sender<(TurnId, Vec<Message>)>) {
         let prompt = init_prompt(&self.config);
-        Box::pin(self.handle(
-            Op::UserTurn {
-                items: vec![InputItem::text(prompt)],
-                overrides: Default::default(),
-            },
-            done,
-            reload,
-        ))
-        .await
+        self.user_turn(vec![InputItem::text(prompt)], false, done)
+            .await;
     }
 
     pub(super) fn restart_mcp(&self, id: String) {
@@ -708,13 +697,33 @@ impl Engine {
         };
         if let Some(layer) = layer {
             let saved_id = fields.id.clone();
+            let edit_existing = fields.edit_existing;
+            let keep: Vec<_> = fields
+                .env
+                .iter()
+                .chain(&fields.headers)
+                .filter(|(_, value)| **value == McpSecretValue::Keep)
+                .map(|(key, _)| key.clone())
+                .collect();
+            if !edit_existing && !keep.is_empty() {
+                return self.warn(
+                    "existing credential bindings can only be kept when editing an MCP server"
+                        .into(),
+                );
+            }
             let spec = build_saved_mcp_server(fields);
             match spec {
                 Ok(spec) => {
                     self.apply_config_edit(
                         done,
                         reload,
-                        move |cfg| cfg.save_mcp_server(layer, spec),
+                        move |cfg| {
+                            if edit_existing {
+                                cfg.edit_mcp_server(layer, spec, &keep)
+                            } else {
+                                cfg.save_mcp_server(layer, spec)
+                            }
+                        },
                         move |engine, path| {
                             engine.emit(Event::McpServerSaved {
                                 id: saved_id,
@@ -999,6 +1008,7 @@ pub(super) struct AddMcpFields {
 
 pub(super) struct SavedMcpFields {
     pub(super) id: String,
+    pub(super) edit_existing: bool,
     pub(super) description: String,
     pub(super) command: String,
     pub(super) args: Vec<String>,
@@ -1023,7 +1033,7 @@ pub(super) fn build_saved_mcp_server(fields: SavedMcpFields) -> Result<NewMcpSer
                 env: fields
                     .env
                     .into_iter()
-                    .map(|(k, v)| (k, secret_from_mcp(v)))
+                    .filter_map(|(k, v)| secret_from_mcp(v).map(|value| (k, value)))
                     .collect(),
                 cwd: (!fields.cwd.trim().is_empty()).then(|| fields.cwd.trim().to_owned()),
                 sandbox: fields.sandbox,
@@ -1038,7 +1048,7 @@ pub(super) fn build_saved_mcp_server(fields: SavedMcpFields) -> Result<NewMcpSer
                 headers: fields
                     .headers
                     .into_iter()
-                    .map(|(k, v)| (k, secret_from_mcp(v)))
+                    .filter_map(|(k, v)| secret_from_mcp(v).map(|value| (k, value)))
                     .collect(),
             }
         }
@@ -1057,10 +1067,11 @@ pub(super) fn build_saved_mcp_server(fields: SavedMcpFields) -> Result<NewMcpSer
     })
 }
 
-pub(super) fn secret_from_mcp(value: McpSecretValue) -> Secret {
+fn secret_from_mcp(value: McpSecretValue) -> Option<Secret> {
     match value {
-        McpSecretValue::Plain { value } => Secret::Plain(value.0),
-        McpSecretValue::Env { env, format } => Secret::Env { env, format },
-        McpSecretValue::Keyring { keyring } => Secret::Keyring { keyring },
+        McpSecretValue::Keep => None,
+        McpSecretValue::Plain { value } => Some(Secret::Plain(value.0)),
+        McpSecretValue::Env { env, format } => Some(Secret::Env { env, format }),
+        McpSecretValue::Keyring { keyring } => Some(Secret::Keyring { keyring }),
     }
 }

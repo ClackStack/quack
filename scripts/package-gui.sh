@@ -141,13 +141,8 @@ EOF
 }
 
 package_dmg() {
-  local image=$stage/dmg contents=$stage/dmg/quack.app/Contents
-  mkdir -p "$contents/MacOS" "$contents/Resources"
-  install -m755 "$bin" "$contents/MacOS/quack-gui"
-  cp "$icons/icon.icns" "$root/LICENSE" "$root/NOTICE" "$contents/Resources/"
-  sed "s/@VERSION@/${version%%[-+]*}/g" "$root/packaging/macos/Info.plist" > "$contents/Info.plist"
-  # Ad-hoc signing is required for launch on arm64; this is not a Developer ID signature.
-  codesign --force --sign - "$image/quack.app"
+  local image=$stage/dmg
+  sh "$root/scripts/stage-macos-app.sh" "$bin" "$image/quack.app"
   ln -s /Applications "$image/Applications"
   hdiutil create -quiet -ov -fs HFS+ -format UDZO -volname Quack -srcfolder "$image" "$dest"
 }

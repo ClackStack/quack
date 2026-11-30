@@ -6,19 +6,33 @@ impl Engine {
     pub(super) async fn user_turn(
         &mut self,
         items: Vec<InputItem>,
+        submitted: bool,
         done: &mpsc::Sender<(TurnId, Vec<Message>)>,
     ) {
         if self.reloading {
-            self.queue_turn(items, "the config reload");
+            self.queue_turn(items, submitted, "the config reload");
         } else if self.switching {
-            self.queue_turn(items, "the planner model");
+            self.queue_turn(items, submitted, "the planner model");
         } else if !self.started {
-            self.queue_turn(items, "startup");
+            self.queue_turn(items, submitted, "startup");
         } else if self.running.is_some() {
-            self.queue_turn(items, "the current turn");
+            self.queue_turn(items, submitted, "the current turn");
         } else {
-            self.start_turn(items, done.clone()).await;
+            self.start_queued_input(items, submitted, done.clone())
+                .await;
         }
+    }
+
+    pub(super) async fn start_queued_input(
+        &mut self,
+        items: Vec<InputItem>,
+        submitted: bool,
+        done: mpsc::Sender<(TurnId, Vec<Message>)>,
+    ) {
+        if submitted {
+            self.emit(Event::UserTurnStarting);
+        }
+        self.start_turn(items, done).await;
     }
 
     pub(super) fn interrupt(&mut self) {
@@ -540,11 +554,11 @@ impl Engine {
     }
 
     /// Queue a turn that cannot start yet and tell the user what it waits for.
-    pub(super) fn queue_turn(&mut self, items: Vec<InputItem>, waiting_for: &str) {
+    fn queue_turn(&mut self, items: Vec<InputItem>, submitted: bool, waiting_for: &str) {
         self.emit(Event::TurnQueued {
             waiting_for: waiting_for.into(),
         });
-        self.queued.push_back(Queued::Turn(items));
+        self.queued.push_back(Queued::Turn { items, submitted });
     }
 
     pub(super) fn prune_context(&mut self, indices: Option<Vec<usize>>) {

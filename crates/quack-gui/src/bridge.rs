@@ -3,8 +3,10 @@
 //! Uses `iced::stream::channel` with a bidirectional command channel so every
 //! workspace engine runs on tokio while UI updates arrive as typed `BridgeEvent`s.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use futures::Stream;
 use futures::sink::SinkExt;
@@ -15,8 +17,8 @@ use quack_protocol::Op;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::{
-    OpenError, RecentFolder, Registry, SavedTab, Sink, StartupPayload, TabId, TabMessage,
-    WorkspaceSymbol,
+    LaunchTarget, OpenError, RecentFolder, Registry, SavedTab, Sink, StartupPayload, TabId,
+    TabMessage, WorkspaceSymbol,
 };
 
 /// Cloneable sender given to the `iced` app when the bridge worker starts.
@@ -85,6 +87,13 @@ pub enum BridgeCommand {
     CloseTab {
         tab: TabId,
     },
+    PasteImage {
+        tab: TabId,
+    },
+    EditMcp {
+        tab: TabId,
+        id: String,
+    },
     ListFiles {
         tab: TabId,
         limit: usize,
@@ -122,6 +131,8 @@ pub enum BridgeEvent {
     TabOpenFailed {
         cwd: String,
         error: OpenError,
+        resume_id: Option<quack_protocol::SessionId>,
+        focus: bool,
     },
     TabMessage(TabMessage),
     OpError {
@@ -136,6 +147,16 @@ pub enum BridgeEvent {
         tab: TabId,
         path: String,
         symbols: Vec<WorkspaceSymbol>,
+    },
+    LaunchForwarded(Vec<LaunchTarget>),
+    ImagePasted {
+        tab: TabId,
+        result: Result<Option<String>, String>,
+    },
+    McpEditorLoaded {
+        tab: TabId,
+        id: String,
+        result: Result<Box<crate::hooks_ui::McpEditor>, String>,
     },
     ShutdownFinished,
 }
@@ -167,6 +188,9 @@ fn worker() -> impl Stream<Item = BridgeEvent> {
         let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<BridgeCommand>();
         let (tab_tx, mut tab_rx) = mpsc::unbounded_channel::<TabMessage>();
         let (internal_tx, mut internal_rx) = mpsc::unbounded_channel::<BridgeEvent>();
+        let mut tab_ops = HashMap::<TabId, mpsc::UnboundedSender<Op>>::new();
+        let mut launch_poll = tokio::time::interval(Duration::from_millis(250));
+        launch_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
         let _ = output
             .send(BridgeEvent::Ready {
@@ -178,7 +202,17 @@ fn worker() -> impl Stream<Item = BridgeEvent> {
 
         loop {
             tokio::select! {
+                _ = launch_poll.tick() => {
+                    for targets in crate::desktop::receive_launches() {
+                        if output.send(BridgeEvent::LaunchForwarded(targets)).await.is_err() {
+                            return;
+                        }
+                    }
+                }
                 Some(msg) = tab_rx.recv() => {
+                    if matches!(&msg.payload, crate::Payload::Closed { .. }) {
+                        tab_ops.remove(&msg.tab);
+                    }
                     if output.send(BridgeEvent::TabMessage(msg)).await.is_err() {
                         break;
                     }
@@ -196,6 +230,10 @@ fn worker() -> impl Stream<Item = BridgeEvent> {
                             let out_tx = internal_tx.clone();
                             tokio::spawn(async move {
                                 let cwd_str = cwd.display().to_string();
+                                let resume_id = match &resume {
+                                    Resume::Id(id) => Some(quack_protocol::SessionId(id.clone())),
+                                    _ => None,
+                                };
                                 let sink: Arc<dyn Sink> = Arc::new(ChannelSink(tab_tx));
                                 match reg.open_for(client, cwd, resume, sink).await {
                                     Ok(tab) => {
@@ -216,21 +254,51 @@ fn worker() -> impl Stream<Item = BridgeEvent> {
                                         let _ = out_tx.send(BridgeEvent::TabOpenFailed {
                                             cwd: cwd_str,
                                             error,
+                                            resume_id,
+                                            focus,
                                         });
                                     }
                                 }
                             });
                         }
                         BridgeCommand::SendOp { tab, op } => {
+                            // Keep UI operations ordered within a workspace without
+                            // letting its backpressure hold up other tabs or events.
+                            let tx = tab_ops.entry(tab).or_insert_with(|| {
+                                let (tx, mut rx) = mpsc::unbounded_channel();
+                                let reg = Arc::clone(&registry);
+                                let out_tx = internal_tx.clone();
+                                tokio::spawn(async move {
+                                    while let Some(op) = rx.recv().await {
+                                        if let Err(message) = reg.send_typed_op_for(client, tab, op).await {
+                                            let _ = out_tx.send(BridgeEvent::OpError { tab, message });
+                                        }
+                                    }
+                                });
+                                tx
+                            });
+                            let _ = tx.send(op);
+                        }
+                        BridgeCommand::PasteImage { tab } => {
                             let reg = Arc::clone(&registry);
                             let out_tx = internal_tx.clone();
-                            tokio::spawn(async move {
-                                if let Err(message) = reg.send_typed_op_for(client, tab, op).await {
-                                    let _ = out_tx.send(BridgeEvent::OpError { tab, message });
-                                }
+                            tokio::task::spawn_blocking(move || {
+                                let result = crate::desktop::clipboard_image().and_then(|image| {
+                                    image.map(|png| reg.save_pasted_image_for(client, tab, &png)).transpose()
+                                });
+                                let _ = out_tx.send(BridgeEvent::ImagePasted { tab, result });
+                            });
+                        }
+                        BridgeCommand::EditMcp { tab, id } => {
+                            let reg = Arc::clone(&registry);
+                            let out_tx = internal_tx.clone();
+                            tokio::task::spawn_blocking(move || {
+                                let result = reg.load_mcp_editor_for(client, tab, &id).map(Box::new);
+                                let _ = out_tx.send(BridgeEvent::McpEditorLoaded { tab, id, result });
                             });
                         }
                         BridgeCommand::CloseTab { tab } => {
+                            tab_ops.remove(&tab);
                             let reg = Arc::clone(&registry);
                             tokio::spawn(async move {
                                 let _ = reg.close_for(client, tab).await;
@@ -275,18 +343,15 @@ fn worker() -> impl Stream<Item = BridgeEvent> {
                         } => {
                             let reg = Arc::clone(&registry);
                             let out_tx = internal_tx.clone();
-                            tokio::spawn(async move {
-                                match reg.resolve_workspace_path_for(client, tab, Path::new(&path))
-                                {
-                                    Ok(resolved) => {
-                                        let target = if open_file {
-                                            resolved
-                                        } else {
-                                            resolved
-                                                .parent()
-                                                .map(Path::to_path_buf)
-                                                .unwrap_or(resolved)
-                                        };
+                            tokio::task::spawn_blocking(move || {
+                                let path = Path::new(&path);
+                                let target = if open_file {
+                                    path
+                                } else {
+                                    path.parent().filter(|path| !path.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."))
+                                };
+                                match reg.resolve_workspace_path_for(client, tab, target) {
+                                    Ok(target) => {
                                         if let Err(e) = open::that_detached(&target) {
                                             let _ = out_tx.send(BridgeEvent::OpError {
                                                 tab,

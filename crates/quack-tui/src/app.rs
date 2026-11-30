@@ -371,7 +371,7 @@ impl App {
             self.quit = true;
         } else {
             self.note(
-                "quack-gui binary was not found in PATH or beside quack (build with: cargo build -p quack-gui --features desktop)"
+                "quack-gui was not found in PATH or beside quack. Install the desktop app or run cargo build --locked -p quack-gui from a checkout."
                     .into(),
             );
         }

@@ -17,8 +17,11 @@ pub mod appinfo;
 pub mod assets;
 pub mod bridge;
 pub mod coalesce;
+pub mod commands;
+pub mod desktop;
 pub mod domain;
 pub mod highlight;
+pub mod hooks_ui;
 pub mod icons;
 pub mod messages;
 #[cfg(feature = "path-env")]

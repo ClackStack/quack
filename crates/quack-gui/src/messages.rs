@@ -4,15 +4,16 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::Instant;
 
-use iced::widget::text_editor;
-use iced::{Size, keyboard, theme, window};
+use iced::widget::{scrollable, text_editor};
+use iced::{Point, Size, keyboard, theme, window};
 use quack_protocol::{
     ApprovalPolicy, CompatKind, ExportFormat, ProviderHttpVersion, SessionId, WorkMode, WriteScope,
 };
 
 use crate::TabId;
 use crate::bridge::BridgeEvent;
-use crate::domain::SettingsSection;
+use crate::domain::{JobCategory, SettingsSection};
+use crate::hooks_ui::{HookSecretMode, HookSetupState, McpBindingRow};
 use crate::theme::ThemePreference;
 use crate::widgets::markdown;
 
@@ -47,6 +48,14 @@ pub enum DiffViewMode {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DiagSeverityFilter {
+    #[default]
+    All,
+    Errors,
+    Warnings,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum MemoryScopeFilter {
     #[default]
     All,
@@ -78,6 +87,10 @@ pub enum ModalKind {
     Profiles,
     Rewind,
     Compat,
+    Keys,
+    HookSetup,
+    ProviderKey { id: String },
+    Trust,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -97,6 +110,10 @@ pub enum PaletteAction {
     ForkWorktree,
     TryAnotherModel,
     CompactContext,
+    PruneContext,
+    ProbeToolCalling,
+    CheckUpdates,
+    InitInstructions,
     UndoLast,
     ToggleWorkMode,
     ToggleApprovalPolicy,
@@ -106,12 +123,16 @@ pub enum PaletteAction {
     CycleReasoning,
     ReloadConfig,
     ExportMarkdown,
+    ExportJson,
     CopyLastReply,
     CopyLastCode,
     ZoomIn,
     ZoomOut,
     ResetZoom,
     OpenFolder,
+    SwitchTab(TabId),
+    InsertComposerText(String),
+    RunSlash(String),
 }
 
 /// Transient form/filter state shared by modals, rails, and decision plates.
@@ -139,6 +160,7 @@ pub struct UiForms {
     pub custom_url: String,
     pub custom_key: String,
     pub setup_advanced_open: bool,
+    pub setup_env_open: bool,
     pub advanced_conn_provider: String,
     pub advanced_conn_http: Option<ProviderHttpVersion>,
     pub advanced_conn_no_proxy: bool,
@@ -149,6 +171,11 @@ pub struct UiForms {
 
     // Command palette
     pub palette_query: String,
+    pub palette_selected: usize,
+
+    // Composer suggestion bar keyboard navigation
+    pub suggestion_index: usize,
+    pub suggestions_dismissed_for: Option<String>,
 
     // Egress modal
     pub egress_tab: EgressTab,
@@ -184,20 +211,42 @@ pub struct UiForms {
     pub settings_scope: Option<WriteScope>,
     pub settings_drafts: HashMap<String, String>,
     pub show_add_mcp: bool,
+    pub mcp_edit_scope: Option<WriteScope>,
+    pub mcp_edit_loading: Option<String>,
+    pub mcp_saving: bool,
+    pub mcp_error: Option<String>,
     pub mcp_id: String,
     pub mcp_desc: String,
     pub mcp_http: bool,
     pub mcp_cmd: String,
     pub mcp_args: String,
+    pub mcp_cwd: String,
+    pub mcp_sandbox: Option<bool>,
     pub mcp_url: String,
+    pub mcp_env_rows: Vec<McpBindingRow>,
+    pub mcp_header_rows: Vec<McpBindingRow>,
     pub expanded_mcp_logs: HashSet<String>,
+    pub expanded_mcp_caps: HashSet<String>,
 
-    // Sub-agents modal master-detail selection
+    // Declarative Hook Connection Setup wizard
+    pub hook_setup: HookSetupState,
+
+    // Sub-agents modal master-detail selection & step expansion
     pub tasks_selected: Option<usize>,
+    pub expanded_agent_steps: HashSet<String>,
 
-    // Transcript inline rewind & compat banner
+    // Diagnostics / LSP modal filters & log expansion
+    pub diag_severity: DiagSeverityFilter,
+    pub expanded_lsp_logs: HashSet<String>,
+
+    // Profiles & Instructions expansion state
+    pub expanded_profile_prompt: Option<String>,
+    pub expanded_instructions: HashSet<String>,
+
+    // Transcript inline rewind & banners
     pub inline_rewind_item: Option<u64>,
     pub compat_banner_dismissed: bool,
+    pub update_banner_dismissed: bool,
 
     // Composer quick popover toggles
     pub approvals_picker_open: bool,
@@ -205,6 +254,24 @@ pub struct UiForms {
 }
 
 impl UiForms {
+    pub fn reset_mcp(&mut self) {
+        self.show_add_mcp = false;
+        self.mcp_edit_scope = None;
+        self.mcp_edit_loading = None;
+        self.mcp_saving = false;
+        self.mcp_error = None;
+        self.mcp_id.clear();
+        self.mcp_desc.clear();
+        self.mcp_http = false;
+        self.mcp_cmd.clear();
+        self.mcp_args.clear();
+        self.mcp_cwd.clear();
+        self.mcp_sandbox = None;
+        self.mcp_url.clear();
+        self.mcp_env_rows.clear();
+        self.mcp_header_rows.clear();
+    }
+
     pub fn reset_approval(&mut self) {
         self.approval_feedback_open = false;
         self.approval_feedback.clear();
@@ -241,7 +308,11 @@ pub enum Message {
     Bridge(BridgeEvent),
     SystemThemeChanged(theme::Mode),
     WindowResized(Size),
+    WindowMoved(Point),
+    WindowGeometry(Option<Size>, Option<Point>, bool),
+    WindowFocused(bool),
     WindowCloseRequested(window::Id),
+    FinishWindowClose,
     Tick(Instant),
     KeyPressed(keyboard::Key, keyboard::Modifiers),
     CycleTheme,
@@ -263,6 +334,11 @@ pub enum Message {
     ReopenTab(TabId),
     ToggleProjectCollapsed(TabId),
     SetRailTab(RailTab),
+    SetJobFilter(Option<JobCategory>),
+    OpenJobAgent {
+        tab: TabId,
+        index: usize,
+    },
     ToggleLeftRail,
     ToggleContextRail,
 
@@ -278,9 +354,16 @@ pub enum Message {
     TryAnotherModel,
     RefreshSessions,
     ExportSession(ExportFormat),
+    ExportPathPicked {
+        tab: TabId,
+        session: Option<String>,
+        format: ExportFormat,
+        path: Option<PathBuf>,
+    },
     DismissActionError,
     DismissIssue(TabId),
     DismissCompatBanner,
+    DismissUpdateBanner,
 
     // Composer & turns
     DraftAction(text_editor::Action),
@@ -290,6 +373,10 @@ pub enum Message {
     HistoryStep(bool),
     PickAttachment,
     AttachmentPicked(Option<PathBuf>),
+    AttachPath(TabId, PathBuf),
+    FileDropped(PathBuf),
+    PasteComposer,
+    ComposerClipboardText(TabId, Option<String>),
     RemoveAttachedFile(usize),
     RemoveAttachedImage(usize),
     InsertMention(String),
@@ -298,6 +385,10 @@ pub enum Message {
         symbol: String,
     },
     InsertSlash(String),
+    StepSuggestion(isize),
+    AcceptSuggestion,
+    AcceptOrSubmitSuggestion,
+    DismissSuggestions,
     SetWorkMode(WorkMode),
     ToggleApprovalsPicker,
     SetApprovalPolicy(ApprovalPolicy),
@@ -310,6 +401,8 @@ pub enum Message {
     ExitPlanMode,
 
     // Transcript & markdown
+    TranscriptScrolled(TabId, scrollable::Viewport),
+    JumpToLatest,
     Markdown(markdown::Interaction),
     CodeHighlighted(u64, Option<markdown::HighlightedLines>),
     CopyText(String, String),
@@ -319,6 +412,8 @@ pub enum Message {
     OpenDiff(String),
     OpenTaskRunForCall(String),
     UndoLastEdit,
+    ForceRetryRestore,
+    DismissRestoreConflict,
     RevealFile(String, bool),
 
     // Decision plates (Approvals / Questions / Step limit / Trust)
@@ -337,6 +432,7 @@ pub enum Message {
     SubmitQuestions(bool),
     ContinueStepLimit(bool),
     TrustProject(String),
+    DeferProjectTrust,
 
     // Setup / Providers
     ToggleSetup(bool),
@@ -355,6 +451,7 @@ pub enum Message {
     CustomKeyChanged(String),
     AddCustomServer,
     ToggleSetupAdvanced,
+    ToggleSetupEnvironment,
     SelectAdvancedProvider(String),
     SetAdvancedHttpVersion(ProviderHttpVersion),
     ToggleAdvancedNoProxy(bool),
@@ -381,14 +478,21 @@ pub enum Message {
         value: String,
         scope: WriteScope,
     },
+    SaveModelBothRoles {
+        value: String,
+        scope: WriteScope,
+    },
     ClearModelRole {
         key: String,
         scope: WriteScope,
     },
     ProbeToolCalling,
     PaletteQueryChanged(String),
+    PaletteSubmit,
     RunPaletteAction(PaletteAction),
+    CheckUpdates,
     SetEgressTab(EgressTab),
+    RefreshEgress,
     ToggleOffline,
     SetSecretGuard(String),
     ToggleSecretGuardLocal(bool),
@@ -396,6 +500,7 @@ pub enum Message {
     SetStatsTab(StatsTab),
     SetDiffMode(DiffViewMode),
     SelectDiffEdit(usize),
+    JumpToDiffHunk(usize),
     MemoryFilterChanged(String),
     SetMemoryScopeFilter(MemoryScopeFilter),
     SetMemoryEditorTab(MemoryEditorTab),
@@ -419,6 +524,20 @@ pub enum Message {
     },
     SettingsDraftChanged(String, String),
     SettingsSaveRow(String),
+    SettingsSaveValue {
+        key: String,
+        value: String,
+    },
+    SettingsBrowse {
+        key: String,
+        path: String,
+    },
+    SettingsFolderPicked(TabId, String, Option<PathBuf>),
+    SettingsListAdd(String),
+    SettingsListRemove {
+        key: String,
+        item: String,
+    },
     ToggleBundle {
         id: String,
         enable: bool,
@@ -433,24 +552,56 @@ pub enum Message {
     McpLogout(String),
     CancelMcpLogin,
     ToggleMcpLog(String),
+    ToggleMcpCaps(String),
     ToggleAddMcpForm,
+    EditMcp(String),
     McpFormId(String),
     McpFormDesc(String),
     McpFormHttp(bool),
     McpFormCmd(String),
     McpFormArgs(String),
+    McpFormCwd(String),
+    McpFormSandbox(Option<bool>),
     McpFormUrl(String),
+    McpBindingAdd(bool),
+    McpBindingRemove(bool, usize),
+    McpBindingKey(bool, usize, String),
+    McpBindingCycleKind(bool, usize),
+    McpBindingValue(bool, usize, String),
+    McpBindingFormat(bool, usize, String),
     SaveCustomMcp,
     EnableHook {
         id: String,
         replace_payload: Option<bool>,
     },
+    DisableHook(String),
+    OpenHookSetup(String),
+    HookSetupAddPreset(String),
+    HookSetupSelectConn(usize),
+    HookSetupRemoveConn,
+    HookSetupToggleConnEnabled(bool),
+    HookSetupFieldChanged(String, String),
+    HookSetupSecretMode(String, HookSecretMode),
+    HookSetupSecretValue(String, String),
+    HookSetupToggleAdvanced,
+    HookSetupSampleUrl(String),
+    HookSetupCheck,
+    HookSetupCancelCheck,
+    HookSetupSave(Option<bool>),
+    HookSetupBackToSettings,
     SelectTaskRun(usize),
+    ToggleAgentStep(String),
     SelectProfile(String),
+    SaveDefaultProfile(String),
+    ToggleProfilePrompt(String),
+    ToggleInstructionExpanded(String),
+    SetDiagSeverity(DiagSeverityFilter),
+    ToggleLspLog(String),
     RewindTo {
         back: u32,
         conversation: bool,
         files: bool,
+        force: bool,
     },
     ImportCompat {
         kind: CompatKind,

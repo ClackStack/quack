@@ -481,6 +481,77 @@ impl Loaded {
         self.add_mcp_server(&spec)
     }
 
+    /// Update the editor's fields in an existing server, preserving enablement, OAuth,
+    /// tool rules and other fields the form does not edit.
+    pub fn edit_mcp_server(
+        &self,
+        layer: LayerKind,
+        mut spec: NewMcpServer,
+        keep: &[String],
+    ) -> Result<PathBuf, String> {
+        check_mcp_id(&spec.id)?;
+        validate_new_spec(self, &spec)?;
+        let dir = match layer {
+            LayerKind::User => &self.dirs.user_config,
+            LayerKind::Project if self.project == ProjectStatus::Trusted => &self.dirs.project,
+            _ => return Err("edit an MCP server in your user config or a trusted project".into()),
+        };
+        let path = dir.join("mcp.d").join(format!("{}.toml", spec.id));
+        let item = crate::load_mcp(self)
+            .into_iter()
+            .find(|item| item.id == spec.id);
+        if !item.is_some_and(|item| item.layer == layer && item.path == path) {
+            return Err(format!(
+                "MCP server `{}` is no longer in the selected layer",
+                spec.id
+            ));
+        }
+        let raw = read_text(&path).map_err(|err| err.to_string())?;
+        let mut doc: toml_edit::DocumentMut = raw
+            .parse()
+            .map_err(|err: toml_edit::TomlError| err.message().to_owned())?;
+        let old: McpServerFile = toml::from_str(&raw).map_err(|err| err.message().to_owned())?;
+        let (old_bindings, new_bindings) = match &mut spec.transport {
+            NewMcpTransport::Stdio { env, .. } if old.url.is_empty() => (old.env, env),
+            NewMcpTransport::Http { headers, .. } if old.command.is_empty() => {
+                (old.headers, headers)
+            }
+            _ => return Err("the MCP transport changed while the server was being edited".into()),
+        };
+        for name in keep {
+            let binding = old_bindings.get(name).ok_or_else(|| {
+                format!("MCP binding `{name}` changed · reopen the server editor")
+            })?;
+            new_bindings
+                .entry(name.clone())
+                .or_insert_with(|| binding.clone());
+        }
+        let mut replacement: toml_edit::DocumentMut = render_new_mcp_toml(&spec)?
+            .parse()
+            .map_err(|err: toml_edit::TomlError| err.message().to_owned())?;
+        for field in [
+            "description",
+            "command",
+            "args",
+            "cwd",
+            "sandbox",
+            "env",
+            "url",
+            "headers",
+        ] {
+            if let Some(value) = replacement.remove(field) {
+                doc[field] = value;
+            } else {
+                doc.remove(field);
+            }
+        }
+        write_atomic(&path, &doc.to_string())?;
+        if layer == LayerKind::Project {
+            self.trust_project(TrustDecision::Trusted)?;
+        }
+        Ok(path)
+    }
+
     /// Remove an MCP server TOML file from a writable layer (`user` or trusted `project`).
     pub fn remove_mcp(&self, id: &str, project_only: Option<bool>) -> Result<PathBuf, String> {
         check_mcp_id(id)?;
@@ -780,6 +851,55 @@ fn secret_to_toml_value(secret: &Secret) -> toml_edit::Value {
 mod tests {
     use super::*;
     use crate::testing::Fixture;
+
+    #[test]
+    fn editing_keeps_disabled_state_oauth_and_unchanged_credentials() {
+        let f = Fixture::with_defaults();
+        let path = "user/mcp.d/custom.toml";
+        f.write(
+            path,
+            r#"
+enabled = false
+url = "https://example.invalid/mcp"
+headers = { Authorization = { file = "/secrets/token" }, Other = "remove me" }
+defer = "always"
+[oauth]
+client_id = "existing-client"
+"#,
+        );
+        let config = f.load();
+        let spec = NewMcpServer {
+            id: "custom".to_owned(),
+            description: Some("Edited description".to_owned()),
+            transport: NewMcpTransport::Http {
+                url: "https://example.invalid/mcp".to_owned(),
+                headers: BTreeMap::new(),
+            },
+            auto_approve: Vec::new(),
+            startup_timeout_secs: None,
+            project: false,
+            overwrite: true,
+        };
+        let saved = config
+            .edit_mcp_server(LayerKind::User, spec, &["Authorization".to_owned()])
+            .expect("edit MCP settings");
+        let edited = crate::read_item_file::<McpServerFile>(&saved).expect("read edited MCP file");
+        assert!(!edited.enabled);
+        assert_eq!(edited.description, "Edited description");
+        assert_eq!(
+            edited.oauth.and_then(|oauth| oauth.client_id).as_deref(),
+            Some("existing-client")
+        );
+        assert_eq!(
+            edited.headers,
+            BTreeMap::from([(
+                "Authorization".to_owned(),
+                Secret::File {
+                    file: "/secrets/token".to_owned()
+                }
+            )])
+        );
+    }
 
     #[test]
     fn enable_defaults_copies_preserving_comments_and_reports_env_vars() {

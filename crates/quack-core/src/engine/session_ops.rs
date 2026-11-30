@@ -127,7 +127,7 @@ impl Engine {
 
     /// `/fork`: go on in a new session that starts as a copy of this one, with its undo
     /// points. The original is left as it is; `session_start` names it as `parent`.
-    pub(super) async fn fork_session(&mut self) {
+    pub(super) async fn fork_session(&mut self, title: Option<String>) {
         self.sync_log();
         let Some((entry, dir)) = self
             .log
@@ -164,7 +164,7 @@ impl Engine {
                     log.copy(r)?;
                 }
                 copy_dir(&dir.join("checkpoints"), &log.dir().join("checkpoints"))?;
-                Ok(log)
+                Ok((log, session::replay(&records).items))
             })
         })
         .await
@@ -172,8 +172,8 @@ impl Engine {
             tracing::error!("the session fork task failed: {e}");
             Err(std::io::Error::other("the session fork task failed"))
         });
-        let log = match forked {
-            Ok(log) => log,
+        let (log, items) = match forked {
+            Ok(fork) => fork,
             Err(e) => return self.warn(format!("cannot fork this session: {e}")),
         };
         let parent = std::mem::replace(&mut self.session.id, id);
@@ -182,13 +182,24 @@ impl Engine {
         }
         self.log = Some(Arc::new(Mutex::new(log)));
         self.sync_ledger_log();
-        let title = self.title.as_ref().map(|t| format!("{t} (fork)"));
+        let title = title
+            .map(|title| title.trim().to_owned())
+            .filter(|title| !title.is_empty())
+            .or_else(|| self.title.as_ref().map(|title| format!("{title} (fork)")));
         self.title_tasks = JoinSet::new();
         self.pending_title = None;
-        self.set_title(title);
+        if let Some(title) = title {
+            self.save_title(title);
+        } else {
+            self.set_title(None);
+        }
         self.sync_log();
         self.emit(Event::SessionConfigured {
             session: Box::new(self.session.clone()),
+        });
+        self.emit(Event::SessionResumed {
+            session: Box::new(self.session.clone()),
+            items: items.into_boxed_slice(),
         });
         let short: String = parent.0.chars().take(8).collect();
         self.emit(Event::Notice {

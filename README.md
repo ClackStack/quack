@@ -129,6 +129,8 @@ Keys can also be kept out of the keyring entirely: `api_key = { env = "VAR" }` i
 - **Editor integration (ACP)**: Connect quack directly into your editor panel via the Agent Client Protocol.
 - **Desktop app**: `quack-gui` runs the same engine in a native Iced window, with no browser runtime. Launch it directly, with `quack gui [PATH...]`, or with `/gui` from the TUI. It restores workspace tabs, streams Markdown and highlighted code, and offers inline approvals, rewind, a `Cmd/Ctrl-K` command palette, and inspectors for context, usage, sub-agents, and network activity. Config, defaults, sessions, memory, and prompt history are shared with the TUI. See the [desktop client plan](docs/plan/15-desktop-client.md) for implementation and remaining work.
 
+  New launches forward to the running window. Queue follow-up prompts while a turn runs, paste clipboard images or drop attachments into the workspace, and export Markdown or JSON with the native save dialog. Settings includes MCP server editing, hook connection setup, and a manual update check. The app remembers window geometry, theme, zoom, and observed model speeds, and shows desktop notifications for jobs that need attention in the background.
+
   In the desktop sidebar, **Projects** and **Jobs** scroll vertically only. The open job appears once, and separate saved conversations with the same title get short IDs. Select a file under **Files** to review its latest recorded edit or pick an earlier one. The diff opens in **Inline** or **Side by side** view with line numbers and hunk navigation; it shows what that edit changed, not the net change for the job.
 
 ---
@@ -269,9 +271,9 @@ The editor panel receives streaming replies, reasoning steps, tool diffs, sub-ag
 
 Prebuilt archives for all supported targets are published on the [Releases](https://github.com/ClackStack/quack/releases) page:
 - **Linux**: Static binaries (musl) for x64 and ARM64, `.deb` and `.rpm` packages.
-- **macOS**: Universal archives (x64 and Apple Silicon) and Homebrew tap formulas.
-- **Windows**: x64 and ARM64 WiX v5 `.msi` installers (per-machine `ALLUSERS=2` for GPO/MDM/Intune or per-user `MSIINSTALLPERUSER=1`, MST-ready `DefaultsFeature`), zip archives, and PowerShell installer.
-- **Desktop GUI (`quack-gui`)**: `.dmg` for macOS (x64 and Apple Silicon), NSIS `-setup.exe` for Windows (x64 and ARM64), and `.deb`, `.rpm`, and `.tar.gz` for glibc Linux (x64 and ARM64; musl is CLI-only). The Linux tarball replaces the AppImage for new releases; the installer still accepts older AppImages. The GUI and TUI can be installed separately and share the same on-disk `defaults/` directory. On Linux, `install.sh` prefers system packages when available and falls back to a `~/.local` installation from the archive; `--pkg deb|rpm|archive` forces a format.
+- **macOS**: Archives for Intel and Apple Silicon, and a Homebrew tap formula.
+- **Windows**: x64 and ARM64 WiX v7 `.msi` installers (per-machine `ALLUSERS=2` for GPO/MDM/Intune or per-user `MSIINSTALLPERUSER=1`, MST-ready `DefaultsFeature`), zip archives, and PowerShell installer.
+- **Desktop GUI (`quack-gui`)**: `.dmg` for macOS (x64 and Apple Silicon), NSIS `-setup.exe` for Windows (x64 and ARM64), and `.deb`, `.rpm`, and `.tar.gz` for glibc Linux (x64 built on Ubuntu 22.04, ARM64 on Ubuntu 24.04; musl is CLI-only). The Linux tarball replaces the AppImage for new releases; the installer still accepts older AppImages. Use `install.sh --gui` or `install.ps1 -Gui` to install the GUI and shared defaults without the TUI binary. If you install a GUI package or archive directly, it does not include defaults; it uses an existing bundle or your own configuration. On Linux, `install.sh` prefers system packages when available and falls back to a `~/.local` installation from the archive; `--pkg deb|rpm|archive` forces a format.
 - **Supply chain & verification**: Every release publishes `SHA256SUMS`, CycloneDX 1.5 SBOMs (`quack.cdx.json`, `quack-gui.cdx.json`), and keyless GitHub SLSA build provenance attestations (`gh attestation verify <file> --repo ClackStack/quack`).
 
 ### Minimal / Air-Gapped Installs (`--plucked`)
@@ -430,7 +432,7 @@ alias for Allow; existing flags and saved sessions still load without increasing
 | `proxy` | `""` | Proxy URL. When empty, each scheme uses `HTTP_PROXY` or `HTTPS_PROXY`, with `ALL_PROXY` as a fallback. System settings apply when no environment proxy is set. Hosts in `NO_PROXY` go direct |
 | `ca_bundle` | `""` | Path to custom PEM certificate bundle |
 | `http1_only` | `false` | Force HTTP/1.1. Try it if HTTP/2 requests stall behind a VPN or proxy |
-| `secret_guard` | `"ask"` | Pre-egress Secret Shield policy (`ask`, `redact`, or `off`) scanning prompts and tool outputs locally with `redact-secret` + resolved credentials before HTTP send (non-interactive clients fall back from `ask` to `redact`) |
+| `secret_guard` | `"ask"` | Pre-egress Secret Shield policy (`ask`, `redact`, `block`, or `off`) scanning prompts and tool outputs locally with `redact-secret` + resolved credentials before HTTP send (non-interactive clients fall back from `ask` to `redact`) |
 | `secret_guard_local` | `false` | When `true`, also applies Secret Shield to loopback destinations (`localhost`, `127.0.0.1`) |
 | `secret_allowlist` | `[]` | SHA-256 secret fingerprints explicitly allowlisted across sessions |
 
@@ -439,6 +441,8 @@ each possible secret, and what the match could expose if valid. The preview is m
 and line numbers refer to the scanned text, not necessarily a file. Choose **Redact &
 send** to replace detected matches, or withhold the flagged text. If you send it
 unredacted, later requests may include it again as part of the conversation.
+Use `block` to withhold matches automatically. A flagged prompt stops before inference,
+and flagged tool output is replaced by a notice.
 
 For a single provider, select it in TUI `/providers` and press `Ctrl-S` (or `Enter`
 when it has no API key), or open **Advanced connection settings** on the desktop
@@ -772,7 +776,9 @@ task check             # fmt, clippy, and workspace tests (including the GUI)
 task gui:check         # check only the GUI crate
 ```
 
-The desktop app builds directly with Cargo. Node.js and pnpm are only needed for the separate marketing website. On glibc Linux the app runs in a Wayland or X11 session; native file dialogs use the desktop's XDG portal.
+`task install` installs both clients even if only the TUI was installed before. On Linux it adds a **Quack** application-menu entry; on macOS it installs `quack.app` and a `quack-gui` command. On Windows use `./scripts/install.ps1 -FromSource .` for both clients and a **Quack (source)** Start Menu shortcut.
+
+`task build`, `task build-release`, and a combined source install build both packages in one Cargo invocation so the engine and other matching dependencies compile once. The outputs are still separate executables; Cargo can reuse compiled crates across builds when the profile, target, features, and compiler flags match. The GUI also needs its own Iced and windowing dependencies. Node.js and pnpm are only needed for the separate marketing website. On glibc Linux the app runs in a Wayland or X11 session; native file dialogs use the desktop's XDG portal.
 
 Direct Cargo commands (without `task`):
 

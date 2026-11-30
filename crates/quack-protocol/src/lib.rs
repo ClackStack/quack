@@ -174,6 +174,9 @@ pub enum Op {
     SaveMcpServer {
         id: String,
         scope: WriteScope,
+        /// Update fields in a writable server file while preserving its other settings.
+        #[serde(default)]
+        edit_existing: bool,
         #[serde(default)]
         description: String,
         #[serde(default)]
@@ -279,7 +282,10 @@ pub enum Op {
     },
     /// Continue in a new session that starts as a copy of this one (`/fork`); the original
     /// stays as it is, to resume later.
-    ForkSession,
+    ForkSession {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+    },
     /// Create a git worktree (`.quack/worktrees/<name>` on branch `quack/<name>`) and fork
     /// the session into it (`/fork --worktree [name]`).
     ForkWorktree {
@@ -507,6 +513,8 @@ pub enum Event {
         folders: Vec<CompatFolder>,
     },
     // turn
+    /// A submitted `UserTurn` is about to run. Internal turns do not emit this event.
+    UserTurnStarting,
     TurnStarted {
         turn: TurnId,
     },
@@ -1112,6 +1120,8 @@ pub struct McpServerInfo {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum McpSecretValue {
+    /// Keep the binding already stored under this name in the edited server file.
+    Keep,
     Plain {
         value: SecretText,
     },

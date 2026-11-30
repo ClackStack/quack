@@ -1,10 +1,19 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use iced::{Size, window};
 use quack_gui::app::QuackApp;
 use quack_gui::assets::{self, fonts};
+use quack_gui::desktop::{Preferences, claim_instance};
 
 fn main() -> iced::Result {
+    let _instance_lock = match claim_instance() {
+        Ok(Some(lock)) => Some(lock),
+        Ok(None) => return Ok(()),
+        Err(err) => {
+            tracing::warn!(%err, "desktop launch forwarding unavailable");
+            None
+        }
+    };
+
     // Recover login-shell PATH when launched from a desktop launcher/dock so
     // engines, MCP servers, LSPs and `secret-tool` match the terminal environment.
     #[cfg(feature = "path-env")]
@@ -13,23 +22,24 @@ fn main() -> iced::Result {
     #[cfg(windows)]
     let _ = quack_sandbox::available();
 
-    iced::application(QuackApp::boot, QuackApp::update, QuackApp::view)
-        .title(QuackApp::title)
-        .theme(QuackApp::theme)
-        .scale_factor(QuackApp::scale_factor)
-        .subscription(QuackApp::subscription)
-        .antialiasing(true)
-        .default_font(fonts::UI)
-        .font(assets::FONT_ARCHIVO)
-        .font(assets::FONT_BITTER)
-        .font(assets::FONT_BITTER_ITALIC)
-        .font(assets::FONT_SPLINE_MONO)
-        .window(window::Settings {
-            size: Size::new(1480.0, 900.0),
-            min_size: Some(Size::new(720.0, 480.0)),
-            icon: assets::window_icon(),
-            ..window::Settings::default()
-        })
-        .exit_on_close_request(false)
-        .run()
+    let preferences = Preferences::load();
+    let settings = preferences.window_settings();
+    iced::application(
+        move || QuackApp::boot_with_preferences(preferences.clone()),
+        QuackApp::update,
+        QuackApp::view,
+    )
+    .title(QuackApp::title)
+    .theme(QuackApp::theme)
+    .scale_factor(QuackApp::scale_factor)
+    .subscription(QuackApp::subscription)
+    .antialiasing(true)
+    .default_font(fonts::UI)
+    .font(assets::FONT_ARCHIVO)
+    .font(assets::FONT_BITTER)
+    .font(assets::FONT_BITTER_ITALIC)
+    .font(assets::FONT_SPLINE_MONO)
+    .window(settings)
+    .exit_on_close_request(false)
+    .run()
 }

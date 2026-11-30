@@ -121,7 +121,10 @@ struct TurnLaunch {
 /// Work that waits for startup or the running turn.
 #[derive(Debug)]
 enum Queued {
-    Turn(Vec<InputItem>),
+    Turn {
+        items: Vec<InputItem>,
+        submitted: bool,
+    },
     /// Resume a saved session, or start a new one with `None`.
     Switch(Option<SessionId>),
     /// `/compact`, with an optional focus.
@@ -136,7 +139,7 @@ enum Queued {
         clear_context: bool,
     },
     /// `/fork`.
-    Fork,
+    Fork(Option<String>),
     /// `/fork --worktree [name]`.
     ForkWorktree(Option<String>),
     HookSave(Box<Op>),
@@ -842,10 +845,11 @@ impl Engine {
 
     async fn queue_fork(
         &mut self,
+        title: Option<String>,
         done: &mpsc::Sender<(TurnId, Vec<Message>)>,
         reload: &mpsc::Sender<Reload>,
     ) {
-        self.queued.push_back(Queued::Fork);
+        self.queued.push_back(Queued::Fork(title));
         self.next_queued(done, reload).await;
     }
 
@@ -934,7 +938,7 @@ impl Engine {
     ) -> bool {
         tracing::debug!(op = op_name(&op), "op");
         match op {
-            Op::UserTurn { items, .. } => self.user_turn(items, done).await,
+            Op::UserTurn { items, .. } => self.user_turn(items, true, done).await,
             Op::Interrupt => self.interrupt(),
             Op::AnswerQuestions {
                 call_id,
@@ -955,7 +959,7 @@ impl Engine {
             // task has handed the history back, so they wait in the queue like turns do.
             Op::ResumeSession { id } => self.queue_switch(Some(id), done, reload).await,
             Op::NewSession => self.queue_switch(None, done, reload).await,
-            Op::ForkSession => self.queue_fork(done, reload).await,
+            Op::ForkSession { title } => self.queue_fork(title, done, reload).await,
             Op::ForkWorktree { name } => self.queue_fork_worktree(name, done, reload).await,
             Op::Export { format, path } => self.export(format, path.as_deref()).await,
             Op::Compact { focus } => self.queue_compact(focus, done, reload).await,
@@ -980,7 +984,7 @@ impl Engine {
             Op::CheckUpdates => {
                 crate::checks::check_updates_now(self.config.clone(), self.tx.clone());
             }
-            Op::InitInstructions => return self.init_instructions(done, reload).await,
+            Op::InitInstructions => self.init_instructions(done).await,
             Op::ListLsp => self.emit(Event::LspServers {
                 servers: crate::lsp::info(&self.lsp),
             }),
@@ -1030,6 +1034,7 @@ impl Engine {
             Op::SaveMcpServer {
                 id,
                 scope,
+                edit_existing,
                 description,
                 command,
                 args,
@@ -1043,6 +1048,7 @@ impl Engine {
                     scope,
                     SavedMcpFields {
                         id,
+                        edit_existing,
                         description,
                         command,
                         args,
@@ -1161,7 +1167,10 @@ impl Engine {
     ) {
         while self.started && self.running.is_none() && !self.reloading && !self.switching {
             match self.queued.pop_front() {
-                Some(Queued::Turn(items)) => self.start_turn(items, done.clone()).await,
+                Some(Queued::Turn { items, submitted }) => {
+                    self.start_queued_input(items, submitted, done.clone())
+                        .await;
+                }
                 Some(Queued::Switch(target)) => self.switch_session(target),
                 Some(Queued::Compact(focus)) => self.start_compact(focus, done.clone()),
                 Some(Queued::Prune(indices)) => self.prune_context(indices),
@@ -1170,7 +1179,7 @@ impl Engine {
                     mode,
                     clear_context,
                 }) => self.accept_plan(&mode, clear_context, done.clone()).await,
-                Some(Queued::Fork) => self.fork_session().await,
+                Some(Queued::Fork(title)) => self.fork_session(title).await,
                 Some(Queued::ForkWorktree(name)) => self.fork_worktree(name, reload.clone()).await,
                 Some(Queued::HookSave(op)) => self.begin_hook_save(*op, reload.clone()),
                 Some(Queued::ImportCompat { kind, path, save }) => {
@@ -1233,7 +1242,7 @@ fn op_name(op: &Op) -> &'static str {
         Op::DeleteMemory { .. } => "delete_memory",
         Op::SetTitle { .. } => "set_title",
         Op::SaveSetting { .. } => "save_setting",
-        Op::ForkSession => "fork_session",
+        Op::ForkSession { .. } => "fork_session",
         Op::ForkWorktree { .. } => "fork_worktree",
         Op::Export { .. } => "export",
         Op::ListRewindPoints => "list_rewind_points",

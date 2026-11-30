@@ -8,11 +8,13 @@
 use std::time::Instant;
 
 use iced::border::Radius;
+use iced::keyboard;
 use iced::widget::{button, center_x, column, container, row, space, text, text_editor};
 use iced::{Alignment, Background, Border, Color, Element, Fill, Length, Padding, Theme};
 use quack_protocol::{ApprovalPolicy, WorkMode};
 
 use crate::assets::fonts;
+use crate::commands::{ComposerSuggestion, composer_suggestions};
 use crate::domain::{compact_tokens, format_duration_ms};
 use crate::icons;
 use crate::messages::{Message, ModalKind, UiForms};
@@ -31,7 +33,7 @@ pub fn view<'a>(
     let t = Tokens::from_theme(theme);
     let busy = session.is_busy();
     let disabled = session.closed || session.starting || session.trust.is_some();
-    let can_send = !disabled && !busy && session.current_model.is_some();
+    let can_send = !disabled && session.current_model.is_some();
 
     // Group all conditional above-composer banners into a single always-present
     // slot so appearing/disappearing banners never shift `composer_card`'s child
@@ -96,9 +98,58 @@ pub fn view<'a>(
         has_banners = true;
     }
 
+    // External-edit conflict warning after Undo / Rewind, offering a force-overwrite action.
+    if !session.restore_conflicts.is_empty() && session.pending_restore.is_some() {
+        let files_list = session.restore_conflicts.join(", ");
+        let bar = container(
+            row![
+                column![
+                    text("External file edits prevented restore")
+                        .font(fonts::UI_SEMIBOLD)
+                        .size(13.5)
+                        .color(t.duck_ink),
+                    text(format!("Modified outside quack: {files_list}"))
+                        .font(fonts::MONO)
+                        .size(12.5)
+                        .color(t.ink_2)
+                        .width(Fill)
+                        .wrapping(text::Wrapping::WordOrGlyph),
+                ]
+                .spacing(2)
+                .width(Fill),
+                button(
+                    text("Overwrite external changes")
+                        .font(fonts::UI_SEMIBOLD)
+                        .size(13),
+                )
+                .padding([5, 10])
+                .style(theme::btn_danger)
+                .on_press(Message::ForceRetryRestore),
+                button(icons::close(12.0, Some(t.duck_ink)))
+                    .padding([3, 6])
+                    .style(theme::btn_ghost)
+                    .on_press(Message::DismissRestoreConflict),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        )
+        .padding([8, 12])
+        .width(Fill)
+        .style(theme::notice_box(NoticeTone::Warn));
+        top_banners = top_banners.push(bar);
+        has_banners = true;
+    }
+
     // Inline slash-command, `@file#symbol`, or `@file` suggestion bar.
     let draft_text = session.draft.text();
-    if let Some(suggestions) = build_suggestions(&draft_text, session, t) {
+    let dismissed = forms.suggestions_dismissed_for.as_deref() == Some(draft_text.as_str());
+    let suggestion_items = if dismissed {
+        Vec::new()
+    } else {
+        composer_suggestions(&draft_text, session)
+    };
+    let has_suggestions = !suggestion_items.is_empty();
+    if let Some(suggestions) = build_suggestions(&suggestion_items, forms.suggestion_index, t) {
         top_banners = top_banners.push(suggestions);
         has_banners = true;
     }
@@ -242,12 +293,13 @@ pub fn view<'a>(
     } else if session.current_model.is_none() {
         "Choose a model or connect a provider to begin…"
     } else if busy {
-        "Working… press Esc or click Stop to interrupt"
+        "Type a follow-up to queue (Enter sends), or press Esc / click Stop to interrupt…"
     } else {
         "Write field notes, ask a question, or type / for commands, @file#symbol for references… (Enter sends, Shift+Enter newline)"
     };
 
     let keep_focus_on_esc = busy
+        || has_suggestions
         || forms.approvals_picker_open
         || forms.thinking_picker_open
         || forms.inline_rewind_item.is_some();
@@ -261,9 +313,35 @@ pub fn view<'a>(
         .on_action(Message::DraftAction)
         .key_binding(move |key_press| {
             let modifiers = key_press.modifiers;
+            if has_suggestions && !modifiers.command() && !modifiers.alt() && !modifiers.control() {
+                match &key_press.key {
+                    keyboard::Key::Named(keyboard::key::Named::ArrowUp) if !modifiers.shift() => {
+                        return Some(text_editor::Binding::Custom(Message::StepSuggestion(-1)));
+                    }
+                    keyboard::Key::Named(keyboard::key::Named::ArrowDown) if !modifiers.shift() => {
+                        return Some(text_editor::Binding::Custom(Message::StepSuggestion(1)));
+                    }
+                    keyboard::Key::Named(keyboard::key::Named::Tab) if !modifiers.shift() => {
+                        return Some(text_editor::Binding::Custom(Message::AcceptSuggestion));
+                    }
+                    keyboard::Key::Named(keyboard::key::Named::Escape) => {
+                        return Some(text_editor::Binding::Custom(Message::DismissSuggestions));
+                    }
+                    _ => {}
+                }
+            }
             match text_editor::Binding::from_key_press(key_press) {
+                Some(text_editor::Binding::Paste) => {
+                    Some(text_editor::Binding::Custom(Message::PasteComposer))
+                }
                 Some(text_editor::Binding::Enter) if !modifiers.shift() && !modifiers.alt() => {
-                    Some(text_editor::Binding::Custom(Message::SubmitPrompt))
+                    if has_suggestions {
+                        Some(text_editor::Binding::Custom(
+                            Message::AcceptOrSubmitSuggestion,
+                        ))
+                    } else {
+                        Some(text_editor::Binding::Custom(Message::SubmitPrompt))
+                    }
                 }
                 // Let Esc interrupt an active turn or close inline pickers without dropping focus.
                 Some(text_editor::Binding::Unfocus) if keep_focus_on_esc => None,
@@ -281,6 +359,10 @@ pub fn view<'a>(
         TipPosition::Top,
     );
 
+    let has_content = !draft_text.trim().is_empty()
+        || !session.attached_files.is_empty()
+        || !session.attached_images.is_empty();
+
     let send_or_stop: Element<'a, Message> = if busy {
         let elapsed_ms = session
             .turn_started_at
@@ -295,24 +377,28 @@ pub fn view<'a>(
             "Stop generation (Esc)",
             TipPosition::Top,
         );
+        let mut r = row![].spacing(6).align_y(Alignment::Center);
         if elapsed_ms >= 1_000 {
-            row![
+            r = r.push(
                 text(format_duration_ms(elapsed_ms))
                     .font(fonts::MONO)
                     .size(13)
                     .color(t.ink_3),
-                stop_btn,
-            ]
-            .spacing(6)
-            .align_y(Alignment::Center)
-            .into()
-        } else {
-            stop_btn
+            );
         }
+        if can_send && has_content {
+            r = r.push(tip(
+                button(icons::send(15.0, Some(t.duck_deep_ink)))
+                    .width(Length::Fixed(34.0))
+                    .height(Length::Fixed(34.0))
+                    .style(theme::btn_send_circle)
+                    .on_press(Message::SubmitPrompt),
+                "Queue follow-up (Enter)",
+                TipPosition::Top,
+            ));
+        }
+        r.push(stop_btn).into()
     } else {
-        let has_content = !draft_text.trim().is_empty()
-            || !session.attached_files.is_empty()
-            || !session.attached_images.is_empty();
         tip(
             button(icons::send(15.0, Some(t.duck_deep_ink)))
                 .width(Length::Fixed(34.0))
@@ -543,188 +629,167 @@ fn control_strip<'a>(
 }
 
 fn build_suggestions<'a>(
-    draft: &str,
-    session: &'a SessionState,
+    items: &[ComposerSuggestion],
+    selected_index: usize,
     t: Tokens,
 ) -> Option<Element<'a, Message>> {
-    let trimmed = draft.trim_start();
-    if trimmed.starts_with('/') && !trimmed.contains('\n') && !trimmed.contains(' ') {
-        let q = trimmed[1..].to_ascii_lowercase();
-        let builtins: &[(&str, &str)] = &[
-            ("models", "Switch model or configure roles"),
-            ("context", "Inspect context window & compact"),
-            ("compact", "Summarize older conversation now"),
-            ("stats", "Session usage, cost, and timings"),
-            ("egress", "Network boundary & Secret Shield"),
-            ("memory", "View or edit shared memory notes"),
-            ("settings", "Configure settings, MCP & hooks"),
-            ("plan", "Switch to Plan mode"),
-            ("edit", "Switch to Edit mode"),
-            ("new", "Start a fresh job in this project"),
-            ("fork", "Branch this conversation"),
-            ("worktree", "Fork into a new git worktree"),
-            ("rewind", "Rewind conversation or files"),
-            ("undo", "Undo the last file edit"),
-            ("copy", "Copy last reply (`/copy code` for last code block)"),
-            (
-                "compat",
-                "Review & import compatible skills/commands folders",
-            ),
-            ("sandbox", "Toggle OS sandbox for this session"),
-            (
-                "yolo",
-                "Toggle YOLO mode (auto-approve without the OS sandbox; `/yolo off` restores)",
-            ),
-            ("doctor", "Run environment checks"),
-            ("diagnostics", "Show LSP diagnostics"),
-            ("tasks", "Inspect sub-agent runs"),
-            ("profiles", "Switch model prompt profile"),
-            ("instructions", "Inspect loaded AGENTS.md files"),
-            ("reload", "Reload workspace configuration"),
-            ("theme", "Cycle Day / Night / Auto theme"),
-        ];
-
-        let mut matches: Vec<(String, String)> = builtins
-            .iter()
-            .filter(|(cmd, _)| q.is_empty() || cmd.contains(&q))
-            .map(|(cmd, desc)| (format!("/{cmd}"), (*desc).to_owned()))
-            .collect();
-
-        for skill in &session.skills {
-            if q.is_empty() || skill.name.to_ascii_lowercase().contains(&q) {
-                matches.push((format!("/{}", skill.name), skill.description.clone()));
-            }
-        }
-        for cmd in &session.commands {
-            if q.is_empty() || cmd.name.to_ascii_lowercase().contains(&q) {
-                matches.push((format!("/{}", cmd.name), cmd.description.clone()));
-            }
-        }
-        for prompt in &session.mcp_prompts {
-            if q.is_empty() || prompt.name.to_ascii_lowercase().contains(&q) {
-                matches.push((format!("/{}", prompt.name), prompt.description.clone()));
-            }
-        }
-
-        if matches.is_empty() {
-            return None;
-        }
-        let mut list = row![].spacing(6);
-        for (cmd, desc) in matches.into_iter().take(8) {
-            let insert = cmd.clone();
-            list = list.push(tip(
-                button(text(cmd).font(fonts::MONO).size(13).color(t.sky_ink))
-                    .padding([4, 9])
-                    .style(theme::btn_default)
-                    .on_press(Message::InsertSlash(insert)),
-                desc,
-                TipPosition::Top,
-            ));
-        }
-        return Some(
-            container(list.wrap())
-                .padding([6, 10])
-                .width(Fill)
-                .style(theme::soft_card)
-                .into(),
-        );
+    if items.is_empty() {
+        return None;
     }
+    let active = selected_index.min(items.len() - 1);
+    let mut list = row![].spacing(6);
+    let mut active_hint: Option<String> = None;
 
-    // Check `@path#symbol` mention at the tail of the draft first.
-    if let Some(last_token) = draft.split_whitespace().last()
-        && let Some(rest) = last_token.strip_prefix('@')
-    {
-        if let Some((path, sym_q)) = rest.split_once('#')
-            && session.symbol_target_path.as_deref() == Some(path)
-            && !session.symbol_cache.is_empty()
-        {
-            let q = sym_q.to_ascii_lowercase();
-            let syms: Vec<_> = session
-                .symbol_cache
-                .iter()
-                .filter(|s| q.is_empty() || s.name.to_ascii_lowercase().contains(&q))
-                .take(8)
-                .collect();
-            if !syms.is_empty() {
-                let mut list = row![].spacing(6);
-                for sym in syms {
-                    let p = path.to_owned();
-                    let name = sym.name.clone();
-                    let tip_label = if sym.signature.is_empty() {
-                        format!("{} · L{}-{}", sym.kind, sym.start, sym.end)
-                    } else {
-                        format!("L{}-{} · {}", sym.start, sym.end, sym.signature)
-                    };
-                    list = list.push(tip(
-                        button(
-                            row![
-                                text(format!("#{}", sym.name))
-                                    .font(fonts::MONO_MEDIUM)
-                                    .size(13)
-                                    .color(t.sky_ink),
-                                text(&sym.kind).font(fonts::MONO).size(11.5).color(t.ink_3),
-                            ]
-                            .spacing(5)
-                            .align_y(Alignment::Center),
-                        )
-                        .padding([4, 9])
-                        .style(theme::btn_default)
-                        .on_press(Message::InsertSymbolMention {
-                            path: p,
-                            symbol: name,
-                        }),
-                        tip_label,
-                        TipPosition::Top,
-                    ));
+    for (idx, item) in items.iter().enumerate() {
+        let is_selected = idx == active;
+        match item {
+            ComposerSuggestion::Slash {
+                command,
+                description,
+                ..
+            } => {
+                if is_selected {
+                    active_hint = Some(format!("{command}: {description}"));
                 }
-                return Some(
-                    container(list.wrap())
-                        .padding([6, 10])
-                        .width(Fill)
-                        .style(theme::soft_card)
-                        .into(),
-                );
-            }
-        }
-
-        // Plain `@file` mention autocomplete.
-        if !session.workspace_files.is_empty() {
-            let q = rest.to_ascii_lowercase();
-            let files: Vec<&String> = session
-                .workspace_files
-                .iter()
-                .filter(|f| q.is_empty() || f.to_ascii_lowercase().contains(&q))
-                .take(8)
-                .collect();
-            if files.is_empty() {
-                return None;
-            }
-            let mut list = row![].spacing(6);
-            for f in files {
-                let path = f.clone();
-                list = list.push(
+                let cmd_clone = command.clone();
+                let desc_clone = description.clone();
+                let btn: Element<'a, Message> = if is_selected {
+                    button(text(command.clone()).font(fonts::MONO_BOLD).size(13))
+                        .padding([4, 9])
+                        .style(theme::btn_pill(true))
+                        .on_press(Message::InsertSlash(cmd_clone))
+                        .into()
+                } else {
                     button(
-                        text(format!("@{f}"))
+                        text(command.clone())
                             .font(fonts::MONO)
                             .size(13)
                             .color(t.sky_ink),
                     )
                     .padding([4, 9])
                     .style(theme::btn_default)
-                    .on_press(Message::InsertMention(path)),
-                );
+                    .on_press(Message::InsertSlash(cmd_clone))
+                    .into()
+                };
+                list = list.push(tip(btn, desc_clone, TipPosition::Top));
             }
-            return Some(
-                container(list.wrap())
-                    .padding([6, 10])
-                    .width(Fill)
-                    .style(theme::soft_card)
-                    .into(),
-            );
+            ComposerSuggestion::File { path } => {
+                if is_selected {
+                    active_hint = Some(format!("@{path} (tip: append #symbol or :L1-L40)"));
+                }
+                let p = path.clone();
+                let btn: Element<'a, Message> = if is_selected {
+                    button(text(format!("@{path}")).font(fonts::MONO_BOLD).size(13))
+                        .padding([4, 9])
+                        .style(theme::btn_pill(true))
+                        .on_press(Message::InsertMention(p))
+                        .into()
+                } else {
+                    button(
+                        text(format!("@{path}"))
+                            .font(fonts::MONO)
+                            .size(13)
+                            .color(t.sky_ink),
+                    )
+                    .padding([4, 9])
+                    .style(theme::btn_default)
+                    .on_press(Message::InsertMention(p))
+                    .into()
+                };
+                list = list.push(btn);
+            }
+            ComposerSuggestion::Symbol {
+                path,
+                symbol,
+                kind,
+                start,
+                end,
+                signature,
+            } => {
+                let tip_label = if signature.is_empty() {
+                    format!("{kind} · L{start}-{end}")
+                } else {
+                    format!("L{start}-{end} · {signature}")
+                };
+                if is_selected {
+                    active_hint = Some(format!("@{path}#{symbol} — {tip_label}"));
+                }
+                let content = row![
+                    text(format!("#{symbol}"))
+                        .font(if is_selected {
+                            fonts::MONO_BOLD
+                        } else {
+                            fonts::MONO_MEDIUM
+                        })
+                        .size(13)
+                        .color(if is_selected {
+                            t.duck_deep_ink
+                        } else {
+                            t.sky_ink
+                        }),
+                    text(kind.clone())
+                        .font(fonts::MONO)
+                        .size(11.5)
+                        .color(if is_selected {
+                            t.duck_deep_ink
+                        } else {
+                            t.ink_3
+                        }),
+                ]
+                .spacing(5)
+                .align_y(Alignment::Center);
+
+                let btn: Element<'a, Message> = if is_selected {
+                    button(content)
+                        .padding([4, 9])
+                        .style(theme::btn_pill(true))
+                        .on_press(Message::InsertSymbolMention {
+                            path: path.clone(),
+                            symbol: symbol.clone(),
+                        })
+                        .into()
+                } else {
+                    button(content)
+                        .padding([4, 9])
+                        .style(theme::btn_default)
+                        .on_press(Message::InsertSymbolMention {
+                            path: path.clone(),
+                            symbol: symbol.clone(),
+                        })
+                        .into()
+                };
+                list = list.push(tip(btn, tip_label, TipPosition::Top));
+            }
         }
     }
 
-    None
+    let mut col = column![list.wrap()].spacing(5).width(Fill);
+    let footer_hint = active_hint.unwrap_or_default();
+    col = col.push(
+        row![
+            text(footer_hint)
+                .font(fonts::UI)
+                .size(12)
+                .color(t.ink_2)
+                .width(Fill)
+                .wrapping(text::Wrapping::WordOrGlyph),
+            text("↑↓ select · Tab/Enter accept · Esc close")
+                .font(fonts::MONO)
+                .size(11.5)
+                .color(t.ink_3)
+                .wrapping(text::Wrapping::None),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center),
+    );
+
+    Some(
+        container(col)
+            .padding([6, 10])
+            .width(Fill)
+            .style(theme::soft_card)
+            .into(),
+    )
 }
 
 fn attachment_chip<'a>(label: String, on_remove: Message, t: Tokens) -> Element<'a, Message> {

@@ -19,20 +19,24 @@ use quack_protocol::{
     SecretText, TurnOverrides, WorkMode, WriteScope,
 };
 
+use crate::appinfo::SettingControl;
 use crate::assets::fonts;
 use crate::bridge::{self, BridgeEvent, BridgeHandle};
+use crate::commands::{ComposerSuggestion, composer_suggestions, palette_entries};
+use crate::desktop::{self, Preferences};
 use crate::domain::{
-    extract_last_code_block, format_toml_string_array, parse_memory_note_body, project_name,
-    summarize_jobs,
+    JobCategory, SettingsSection, extract_last_code_block, format_toml_string_array,
+    parse_memory_note_body, project_name, summarize_jobs,
 };
+use crate::hooks_ui::McpBindingRow;
 use crate::messages::{
     MemoryEditorTab, MemoryField, Message, ModalKind, PaletteAction, RailTab, UiForms,
 };
-use crate::session::{SessionState, TranscriptItem};
+use crate::session::{HookSetupSignal, PendingRestore, SessionState, TranscriptItem};
 use crate::theme::{self, ThemePreference, Tokens};
 use crate::views;
 use crate::widgets::markdown::{CodeHighlights, HighlightJob, highlight_to_lines};
-use crate::{OpenError, Payload, RecentFolder, SavedTab, TabId};
+use crate::{LaunchTarget, OpenError, Payload, RecentFolder, SavedTab, TabId};
 
 /// Root application state for the native `iced` desktop client.
 #[derive(Debug)]
@@ -45,9 +49,12 @@ pub struct QuackApp {
 
     // Navigation & responsive layout
     rail_tab: RailTab,
+    job_filter: Option<JobCategory>,
     collapsed_projects: HashSet<TabId>,
     closing_tabs: HashSet<TabId>,
     window_width: f32,
+    window_focused: bool,
+    preferences: Preferences,
     left_drawer_open: bool,
     context_rail_collapsed: bool,
     context_drawer_open: bool,
@@ -72,6 +79,11 @@ pub struct QuackApp {
 
 impl QuackApp {
     pub fn boot() -> (Self, Task<Message>) {
+        Self::boot_with_preferences(Preferences::default())
+    }
+
+    pub fn boot_with_preferences(preferences: Preferences) -> (Self, Task<Message>) {
+        let restore_maximized = preferences.maximized;
         let app = Self {
             bridge: None,
             sessions: Vec::new(),
@@ -79,15 +91,18 @@ impl QuackApp {
             recent: Vec::new(),
             highlights: CodeHighlights::new(),
             rail_tab: RailTab::Projects,
+            job_filter: None,
             collapsed_projects: HashSet::new(),
             closing_tabs: HashSet::new(),
-            window_width: 1480.0,
+            window_width: preferences.width,
+            window_focused: true,
             left_drawer_open: false,
             context_rail_collapsed: false,
             context_drawer_open: false,
-            theme_pref: ThemePreference::System,
+            theme_pref: preferences.theme.unwrap_or_default(),
             system_dark: false,
-            ui_scale: 1.0,
+            ui_scale: preferences.scale,
+            preferences,
             pond_phase: 0.0,
             river_phase: 0.0,
             now: Instant::now(),
@@ -100,7 +115,12 @@ impl QuackApp {
             closing_window: None,
         };
         let init_theme = system::theme().map(Message::SystemThemeChanged);
-        (app, init_theme)
+        let maximize = if restore_maximized {
+            window::oldest().and_then(|id| window::maximize(id, true))
+        } else {
+            Task::none()
+        };
+        (app, Task::batch([init_theme, maximize]))
     }
 
     pub fn scale_factor(&self) -> f32 {
@@ -127,8 +147,15 @@ impl QuackApp {
     pub fn subscription(&self) -> Subscription<Message> {
         let bridge_sub = bridge::subscription().map(Message::Bridge);
         let theme_sub = system::theme_changes().map(Message::SystemThemeChanged);
-        let resize_sub = window::resize_events().map(|(_id, size)| Message::WindowResized(size));
-        let close_sub = window::close_requests().map(Message::WindowCloseRequested);
+        let window_sub = window::events().filter_map(|(id, event)| match event {
+            window::Event::Resized(size) => Some(Message::WindowResized(size)),
+            window::Event::Moved(position) => Some(Message::WindowMoved(position)),
+            window::Event::Focused => Some(Message::WindowFocused(true)),
+            window::Event::Unfocused => Some(Message::WindowFocused(false)),
+            window::Event::FileDropped(path) => Some(Message::FileDropped(path)),
+            window::Event::CloseRequested => Some(Message::WindowCloseRequested(id)),
+            _ => None,
+        });
 
         let keys_sub = keyboard::listen().filter_map(|event| match event {
             keyboard::Event::KeyPressed {
@@ -150,7 +177,7 @@ impl QuackApp {
 
         // Smooth 60ms tick for pond ripples / paddling duck / toast expiry, or 500ms tick
         // for live elapsed timers on active turns and tool cards.
-        let tick_sub = if ((self.sessions.is_empty() || any_paddling) && !reduced_motion)
+        let tick_sub = if ((self.show_welcome_art() || any_paddling) && !reduced_motion)
             || self.toast.is_some()
         {
             time::every(Duration::from_millis(60)).map(Message::Tick)
@@ -160,9 +187,7 @@ impl QuackApp {
             Subscription::none()
         };
 
-        Subscription::batch([
-            bridge_sub, theme_sub, resize_sub, close_sub, keys_sub, tick_sub,
-        ])
+        Subscription::batch([bridge_sub, theme_sub, window_sub, keys_sub, tick_sub])
     }
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
@@ -183,11 +208,43 @@ impl QuackApp {
                 if size.width > 1180.0 {
                     self.context_drawer_open = false;
                 }
-                if had_drawer && !self.left_drawer_open && !self.context_drawer_open {
+                let focus = if had_drawer && !self.left_drawer_open && !self.context_drawer_open {
                     self.focus_composer_if_ready()
                 } else {
                     Task::none()
+                };
+                let geometry = window::oldest().and_then(move |id| {
+                    window::is_maximized(id)
+                        .map(move |maximized| Message::WindowGeometry(Some(size), None, maximized))
+                });
+                Task::batch([focus, geometry])
+            }
+
+            Message::WindowGeometry(size, position, maximized) => {
+                self.preferences.maximized = maximized;
+                if !maximized {
+                    if let Some(size) = size
+                        && size.width >= 720.0
+                        && size.height >= 480.0
+                    {
+                        self.preferences.width = size.width;
+                        self.preferences.height = size.height;
+                    }
+                    if let Some(position) = position {
+                        self.preferences.position = Some((position.x, position.y));
+                    }
                 }
+                Task::none()
+            }
+
+            Message::WindowMoved(position) => window::oldest().and_then(move |id| {
+                window::is_maximized(id)
+                    .map(move |maximized| Message::WindowGeometry(None, Some(position), maximized))
+            }),
+
+            Message::WindowFocused(focused) => {
+                self.window_focused = focused;
+                Task::none()
             }
 
             Message::WindowCloseRequested(id) => {
@@ -195,6 +252,24 @@ impl QuackApp {
                     return Task::none();
                 }
                 self.closing_window = Some(id);
+                window::is_maximized(id)
+                    .then(move |maximized| {
+                        window::size(id).then(move |size| {
+                            window::position(id).map(move |position| {
+                                Message::WindowGeometry(Some(size), position, maximized)
+                            })
+                        })
+                    })
+                    .chain(Task::done(Message::FinishWindowClose))
+            }
+
+            Message::FinishWindowClose => {
+                let Some(id) = self.closing_window else {
+                    return Task::none();
+                };
+                if let Err(err) = self.preferences.save() {
+                    tracing::warn!(%err, "could not save desktop preferences");
+                }
                 self.persist_open_tabs();
                 if let Some(handle) = &self.bridge {
                     handle.shutdown_all();
@@ -206,7 +281,7 @@ impl QuackApp {
 
             Message::Tick(now) => {
                 self.now = now;
-                if self.sessions.is_empty() {
+                if self.show_welcome_art() {
                     self.pond_phase = (self.pond_phase + 0.05) % std::f32::consts::TAU;
                 }
                 if self.sessions.iter().any(|s| s.plan.contains("[~]")) {
@@ -224,18 +299,21 @@ impl QuackApp {
 
             Message::CycleTheme => {
                 self.theme_pref = self.theme_pref.cycle();
+                self.preferences.theme = Some(self.theme_pref);
                 self.show_toast(format!("Theme: {}", self.theme_pref.label()));
                 Task::none()
             }
 
             Message::SetTheme(pref) => {
                 self.theme_pref = pref;
+                self.preferences.theme = Some(pref);
                 Task::none()
             }
 
             Message::AdjustUiScale(delta) => {
                 let next = ((self.ui_scale + delta) * 20.0).round() / 20.0;
                 self.ui_scale = next.clamp(0.85, 1.30);
+                self.preferences.scale = self.ui_scale;
                 self.show_toast(format!(
                     "Text scale: {}%",
                     (self.ui_scale * 100.0).round() as u32
@@ -245,6 +323,7 @@ impl QuackApp {
 
             Message::ResetUiScale => {
                 self.ui_scale = 1.0;
+                self.preferences.scale = self.ui_scale;
                 self.show_toast("Text scale: 100%".to_owned());
                 Task::none()
             }
@@ -293,28 +372,36 @@ impl QuackApp {
 
             Message::SelectTab(tab) => {
                 if self.sessions.iter().any(|s| s.tab == tab) {
-                    self.active_tab = Some(tab);
-                    self.active_modal = None;
-                    self.forms.renaming_title = false;
-                    self.forms.approvals_picker_open = false;
-                    self.forms.thinking_picker_open = false;
-                    self.left_drawer_open = false;
+                    self.activate_tab(Some(tab));
                     self.persist_open_tabs();
                 }
-                Task::batch([snap_transcript_end(), self.focus_composer_if_ready()])
+                let scroll = self.active_session().map_or_else(Task::none, |s| {
+                    if s.transcript_pinned {
+                        snap_transcript_end()
+                    } else {
+                        operation::scroll_to(
+                            views::transcript::TRANSCRIPT_SCROLL_ID,
+                            scrollable::AbsoluteOffset {
+                                x: 0.0,
+                                y: s.transcript_scroll_y,
+                            },
+                        )
+                    }
+                });
+                Task::batch([scroll, self.focus_composer_if_ready()])
             }
 
             Message::CloseTab(tab) => {
                 self.closing_tabs.insert(tab);
                 self.collapsed_projects.remove(&tab);
+                let next = self.sessions.iter().find(|s| s.tab != tab).map(|s| s.tab);
+                if self.active_tab == Some(tab) {
+                    self.activate_tab(next);
+                }
                 if let Some(handle) = &self.bridge {
                     handle.close_tab(tab);
                 }
                 self.sessions.retain(|s| s.tab != tab);
-                if self.active_tab == Some(tab) {
-                    self.active_tab = self.sessions.first().map(|s| s.tab);
-                    self.active_modal = None;
-                }
                 self.persist_open_tabs();
                 self.focus_composer_if_ready()
             }
@@ -327,6 +414,10 @@ impl QuackApp {
                     .map(|s| s.cwd.clone());
                 self.closing_tabs.insert(tab);
                 self.collapsed_projects.remove(&tab);
+                if self.active_tab == Some(tab) {
+                    let next = self.sessions.iter().find(|s| s.tab != tab).map(|s| s.tab);
+                    self.activate_tab(next);
+                }
                 if let Some(handle) = &self.bridge {
                     handle.close_tab(tab);
                 }
@@ -349,6 +440,17 @@ impl QuackApp {
                 self.rail_tab = tab;
                 Task::none()
             }
+            Message::SetJobFilter(filter) => {
+                self.job_filter = filter;
+                Task::none()
+            }
+            Message::OpenJobAgent { tab, index } => {
+                self.activate_tab(Some(tab));
+                self.persist_open_tabs();
+                let tasks = self.open_modal(ModalKind::Tasks);
+                self.forms.tasks_selected = Some(index);
+                tasks
+            }
 
             Message::ToggleLeftRail => {
                 self.left_drawer_open = !self.left_drawer_open;
@@ -361,7 +463,7 @@ impl QuackApp {
             }
 
             Message::ToggleContextRail => {
-                if self.window_width <= 1080.0 {
+                if self.window_width <= 1180.0 {
                     self.context_drawer_open = !self.context_drawer_open;
                     if self.context_drawer_open {
                         self.left_drawer_open = false;
@@ -418,7 +520,7 @@ impl QuackApp {
                 self.focus_composer_if_ready()
             }
             Message::ForkSession => {
-                self.send_active_op(Op::ForkSession);
+                self.send_active_op(Op::ForkSession { title: None });
                 self.send_active_op(Op::ListSessions);
                 self.focus_composer_if_ready()
             }
@@ -427,7 +529,7 @@ impl QuackApp {
                 Task::none()
             }
             Message::TryAnotherModel => {
-                self.send_active_op(Op::ForkSession);
+                self.send_active_op(Op::ForkSession { title: None });
                 self.send_active_op(Op::ListSessions);
                 self.show_toast("Forked job — choose another model".to_owned());
                 self.open_modal(ModalKind::Models)
@@ -437,8 +539,61 @@ impl QuackApp {
                 Task::none()
             }
             Message::ExportSession(format) => {
-                self.send_active_op(Op::Export { format, path: None });
-                Task::none()
+                let Some(active) = self.active_session() else {
+                    return Task::none();
+                };
+                let tab = active.tab;
+                let session = active.session_id.clone();
+                let directory = PathBuf::from(&active.cwd);
+                let (label, extension) = match format {
+                    ExportFormat::Markdown => ("Markdown", "md"),
+                    ExportFormat::Json => ("JSON", "json"),
+                };
+                Task::perform(
+                    async move {
+                        rfd::AsyncFileDialog::new()
+                            .set_title("Export session")
+                            .set_directory(directory)
+                            .set_file_name(format!("quack-session.{extension}"))
+                            .add_filter(label, &[extension])
+                            .save_file()
+                            .await
+                            .map(|file| file.path().to_path_buf())
+                    },
+                    move |path| Message::ExportPathPicked {
+                        tab,
+                        session: session.clone(),
+                        format,
+                        path,
+                    },
+                )
+            }
+            Message::ExportPathPicked {
+                tab,
+                session,
+                format,
+                path,
+            } => {
+                if let Some(path) = path {
+                    if self
+                        .sessions
+                        .iter()
+                        .any(|s| s.tab == tab && s.session_id == session)
+                    {
+                        self.send_tab_op(
+                            tab,
+                            Op::Export {
+                                format,
+                                path: Some(path.to_string_lossy().into_owned()),
+                            },
+                        );
+                    } else {
+                        self.show_toast(
+                            "The session changed while the export dialog was open".to_owned(),
+                        );
+                    }
+                }
+                self.focus_composer_if_ready()
             }
             Message::DismissActionError => {
                 if let Some(s) = self.active_session_mut() {
@@ -458,11 +613,19 @@ impl QuackApp {
                 self.forms.compat_banner_dismissed = true;
                 Task::none()
             }
+            Message::DismissUpdateBanner => {
+                self.forms.update_banner_dismissed = true;
+                Task::none()
+            }
 
             // Composer & turns
             Message::DraftAction(action) => {
+                let is_edit = action.is_edit();
+                if is_edit {
+                    self.forms.suggestion_index = 0;
+                    self.forms.suggestions_dismissed_for = None;
+                }
                 if let Some(s) = self.active_session_mut() {
-                    let is_edit = action.is_edit();
                     s.draft.perform(action);
                     if is_edit {
                         s.history_cursor = None;
@@ -492,11 +655,16 @@ impl QuackApp {
             Message::SubmitPrompt => self.submit_active_prompt(),
 
             Message::InterruptTurn => {
-                self.send_active_op(Op::Interrupt);
-                self.focus_composer_if_ready()
+                let interrupt = self
+                    .active_tab
+                    .map_or_else(Task::none, |tab| self.update(Message::InterruptTab(tab)));
+                Task::batch([interrupt, self.focus_composer_if_ready()])
             }
 
             Message::InterruptTab(tab) => {
+                if let Some(s) = self.sessions.iter_mut().find(|s| s.tab == tab) {
+                    s.cancel_queued_prompts();
+                }
                 self.send_tab_op(tab, Op::Interrupt);
                 Task::none()
             }
@@ -520,7 +688,25 @@ impl QuackApp {
             ),
 
             Message::AttachmentPicked(Some(path)) => {
-                if let Some(s) = self.active_session_mut() {
+                if let Some(tab) = self.active_tab {
+                    self.update(Message::AttachPath(tab, path))
+                } else {
+                    Task::none()
+                }
+            }
+            Message::AttachmentPicked(None) => self.focus_composer_if_ready(),
+            Message::FileDropped(path) => {
+                if let Some(tab) = self.active_tab
+                    && self.composer_accepts_focus()
+                    && path.is_file()
+                {
+                    self.update(Message::AttachPath(tab, path))
+                } else {
+                    Task::none()
+                }
+            }
+            Message::AttachPath(tab, path) => {
+                if let Some(s) = self.sessions.iter_mut().find(|s| s.tab == tab && !s.closed) {
                     let ext = path
                         .extension()
                         .and_then(|e| e.to_str())
@@ -541,9 +727,29 @@ impl QuackApp {
                         }
                     }
                 }
-                self.focus_composer_if_ready()
+                if self.active_tab == Some(tab) {
+                    self.focus_composer_if_ready()
+                } else {
+                    Task::none()
+                }
             }
-            Message::AttachmentPicked(None) => self.focus_composer_if_ready(),
+            Message::PasteComposer => self.active_tab.map_or_else(Task::none, |tab| {
+                clipboard::read().map(move |text| Message::ComposerClipboardText(tab, text))
+            }),
+            Message::ComposerClipboardText(tab, text) => {
+                if let Some(text) = text.filter(|text| !text.is_empty()) {
+                    let action = text_editor::Action::Edit(text_editor::Edit::Paste(text.into()));
+                    if self.active_tab == Some(tab) {
+                        return self.update(Message::DraftAction(action));
+                    }
+                    if let Some(s) = self.sessions.iter_mut().find(|s| s.tab == tab && !s.closed) {
+                        s.draft.perform(action);
+                    }
+                } else if let Some(handle) = &self.bridge {
+                    handle.send(bridge::BridgeCommand::PasteImage { tab });
+                }
+                Task::none()
+            }
 
             Message::RemoveAttachedFile(idx) => {
                 if let Some(s) = self.active_session_mut()
@@ -596,10 +802,40 @@ impl QuackApp {
             }
 
             Message::InsertSlash(cmd) => {
+                self.forms.suggestion_index = 0;
+                self.forms.suggestions_dismissed_for = None;
                 if let Some(s) = self.active_session_mut() {
                     s.set_draft_text(&format!("{cmd} "));
                 }
                 self.focus_composer_if_ready()
+            }
+
+            Message::StepSuggestion(delta) => {
+                if let Some(s) = self.active_session() {
+                    let items = composer_suggestions(&s.draft.text(), s);
+                    if !items.is_empty() {
+                        let len = items.len();
+                        let cur = self.forms.suggestion_index.min(len - 1);
+                        self.forms.suggestion_index = if delta < 0 {
+                            (cur + len - 1) % len
+                        } else {
+                            (cur + 1) % len
+                        };
+                    }
+                }
+                Task::none()
+            }
+
+            Message::AcceptSuggestion => self.accept_active_suggestion(false),
+
+            Message::AcceptOrSubmitSuggestion => self.accept_active_suggestion(true),
+
+            Message::DismissSuggestions => {
+                if let Some(s) = self.active_session() {
+                    self.forms.suggestions_dismissed_for = Some(s.draft.text());
+                }
+                self.forms.suggestion_index = 0;
+                Task::none()
             }
 
             Message::SetWorkMode(mode) => {
@@ -691,6 +927,22 @@ impl QuackApp {
             }
 
             // Transcript & markdown
+            Message::TranscriptScrolled(tab, viewport) => {
+                if let Some(s) = self.sessions.iter_mut().find(|s| s.tab == tab) {
+                    let content_h = viewport.content_bounds().height;
+                    let view_h = viewport.bounds().height;
+                    let dist_from_bottom = content_h - view_h - viewport.absolute_offset().y;
+                    s.transcript_scroll_y = viewport.absolute_offset().y;
+                    s.transcript_pinned = dist_from_bottom <= 24.0;
+                }
+                Task::none()
+            }
+            Message::JumpToLatest => {
+                if let Some(s) = self.active_session_mut() {
+                    s.transcript_pinned = true;
+                }
+                snap_transcript_end()
+            }
             Message::Markdown(interaction) => match interaction {
                 crate::widgets::markdown::Interaction::OpenLink(uri) => {
                     if let Err(e) = bridge::open_external_url(&uri) {
@@ -749,11 +1001,50 @@ impl QuackApp {
                 unfocus_widgets()
             }
             Message::UndoLastEdit => {
+                if let Some(s) = self.active_session_mut() {
+                    s.pending_restore = Some(PendingRestore::Undo);
+                    s.restore_conflicts.clear();
+                }
                 self.send_active_op(Op::Undo {
                     checkpoint: None,
                     force: false,
                 });
                 Task::none()
+            }
+            Message::ForceRetryRestore => {
+                let pending = self.active_session_mut().and_then(|s| {
+                    s.restore_conflicts.clear();
+                    s.pending_restore.take()
+                });
+                match pending {
+                    Some(PendingRestore::Undo) => {
+                        self.send_active_op(Op::Undo {
+                            checkpoint: None,
+                            force: true,
+                        });
+                    }
+                    Some(PendingRestore::Rewind {
+                        back,
+                        conversation,
+                        files,
+                    }) => {
+                        self.send_active_op(Op::Rewind {
+                            back,
+                            conversation,
+                            files,
+                            force: true,
+                        });
+                    }
+                    None => {}
+                }
+                self.focus_composer_if_ready()
+            }
+            Message::DismissRestoreConflict => {
+                if let Some(s) = self.active_session_mut() {
+                    s.restore_conflicts.clear();
+                    s.pending_restore = None;
+                }
+                self.focus_composer_if_ready()
             }
             Message::RevealFile(path, open_file) => {
                 if let Some(tab) = self.active_tab
@@ -856,12 +1147,22 @@ impl QuackApp {
                 self.focus_composer_if_ready()
             }
             Message::TrustProject(decision) => {
+                if self.active_modal == Some(ModalKind::Trust) {
+                    self.active_modal = None;
+                }
                 self.send_active_op(Op::TrustProject { decision });
                 Task::none()
+            }
+            Message::DeferProjectTrust => {
+                if let Some(s) = self.active_session_mut() {
+                    s.trust = None;
+                }
+                self.focus_composer_if_ready()
             }
 
             // Setup / Providers
             Message::ToggleSetup(open) => {
+                self.close_hook_setup();
                 self.active_modal = None;
                 if let Some(s) = self.active_session_mut() {
                     s.setup_open = open;
@@ -914,6 +1215,9 @@ impl QuackApp {
                             id,
                             key: SecretText(trimmed),
                         });
+                        if matches!(self.active_modal, Some(ModalKind::ProviderKey { .. })) {
+                            self.active_modal = None;
+                        }
                     }
                 }
                 Task::none()
@@ -975,6 +1279,10 @@ impl QuackApp {
                         self.forms.advanced_conn_no_proxy = first.no_proxy;
                     }
                 }
+                Task::none()
+            }
+            Message::ToggleSetupEnvironment => {
+                self.forms.setup_env_open = !self.forms.setup_env_open;
                 Task::none()
             }
             Message::SelectAdvancedProvider(id) => {
@@ -1053,6 +1361,11 @@ impl QuackApp {
             }
             Message::OpenModal(modal) => self.open_modal(modal),
             Message::CloseModal => {
+                if let Some(ModalKind::ProviderKey { id }) = &self.active_modal {
+                    self.forms.service_keys.remove(id);
+                }
+                self.close_hook_setup();
+                self.forms.reset_mcp();
                 self.active_modal = None;
                 self.forms.stats_spark_hover = None;
                 self.forms.memory_confirm_delete = false;
@@ -1082,6 +1395,16 @@ impl QuackApp {
                 });
                 Task::none()
             }
+            Message::SaveModelBothRoles { value, scope } => {
+                for key in ["model.default", "model.small"] {
+                    self.send_active_op(Op::SaveSetting {
+                        key: key.to_owned(),
+                        value: format!("\"{value}\""),
+                        scope,
+                    });
+                }
+                Task::none()
+            }
             Message::ClearModelRole { key, scope } => {
                 self.send_active_op(Op::SaveSetting {
                     key,
@@ -1096,19 +1419,50 @@ impl QuackApp {
             }
             Message::PaletteQueryChanged(val) => {
                 self.forms.palette_query = val;
-                Task::none()
+                self.forms.palette_selected = 0;
+                operation::snap_to(
+                    views::modals::PALETTE_RESULTS_ID,
+                    scrollable::RelativeOffset::START,
+                )
+            }
+            Message::PaletteSubmit => {
+                let action = self.active_session().and_then(|active| {
+                    let items = palette_entries(active, &self.sessions, &self.forms.palette_query);
+                    if items.is_empty() {
+                        None
+                    } else {
+                        let idx = self.forms.palette_selected.min(items.len() - 1);
+                        Some(items[idx].action.clone())
+                    }
+                });
+                if let Some(action) = action {
+                    self.update(Message::RunPaletteAction(action))
+                } else {
+                    Task::none()
+                }
             }
             Message::RunPaletteAction(action) => {
                 self.active_modal = None;
                 self.forms.palette_query.clear();
+                self.forms.palette_selected = 0;
                 let task = self.execute_palette_action(action);
                 Task::batch([task, self.focus_composer_if_ready()])
+            }
+            Message::CheckUpdates => {
+                self.forms.update_banner_dismissed = false;
+                self.send_active_op(Op::CheckUpdates);
+                self.show_toast("Checking for updates…".to_owned());
+                Task::none()
             }
             Message::SetEgressTab(tab) => {
                 self.forms.egress_tab = tab;
                 if tab == crate::messages::EgressTab::Ledger {
                     self.send_active_op(Op::ListEgress);
                 }
+                Task::none()
+            }
+            Message::RefreshEgress => {
+                self.send_active_op(Op::ListEgress);
                 Task::none()
             }
             Message::ToggleOffline => {
@@ -1119,7 +1473,7 @@ impl QuackApp {
                 self.send_active_op(Op::SaveSetting {
                     key: "network.offline".to_owned(),
                     value: next.to_string(),
-                    scope: WriteScope::User,
+                    scope: self.forms.settings_scope(),
                 });
                 self.send_active_op(Op::ReloadConfig);
                 Task::none()
@@ -1128,7 +1482,7 @@ impl QuackApp {
                 self.send_active_op(Op::SaveSetting {
                     key: "network.secret_guard".to_owned(),
                     value: format!("\"{mode}\""),
-                    scope: WriteScope::User,
+                    scope: self.forms.settings_scope(),
                 });
                 self.send_active_op(Op::ReloadConfig);
                 Task::none()
@@ -1137,7 +1491,7 @@ impl QuackApp {
                 self.send_active_op(Op::SaveSetting {
                     key: "network.secret_guard_local".to_owned(),
                     value: next.to_string(),
-                    scope: WriteScope::User,
+                    scope: self.forms.settings_scope(),
                 });
                 self.send_active_op(Op::ReloadConfig);
                 Task::none()
@@ -1154,7 +1508,7 @@ impl QuackApp {
                     self.send_active_op(Op::SaveSetting {
                         key: "network.secret_allowlist".to_owned(),
                         value: format_toml_string_array(&remaining),
-                        scope: WriteScope::User,
+                        scope: self.forms.settings_scope(),
                     });
                     self.send_active_op(Op::ReloadConfig);
                 }
@@ -1171,8 +1525,16 @@ impl QuackApp {
             }
             Message::SelectDiffEdit(idx) => {
                 self.forms.diff_edit_index = idx;
-                Task::none()
+                operation::snap_to(
+                    views::modals::DIFF_SCROLL_ID,
+                    scrollable::RelativeOffset::START,
+                )
             }
+            Message::JumpToDiffHunk(index) => scroll_to_child(
+                views::modals::DIFF_SCROLL_ID,
+                views::modals::diff_hunk_id(index),
+                false,
+            ),
             Message::MemoryFilterChanged(val) => {
                 self.forms.memory_filter = val;
                 Task::none()
@@ -1288,6 +1650,7 @@ impl QuackApp {
             }
             Message::SetSettingsSection(section) => {
                 self.forms.settings_section = section;
+                self.forms.settings_query.clear();
                 Task::none()
             }
             Message::SettingsQueryChanged(val) => {
@@ -1298,26 +1661,91 @@ impl QuackApp {
                 self.forms.settings_scope = Some(scope);
                 Task::none()
             }
-            Message::SettingsToggleBool { key, next } => {
-                let scope = self.forms.settings_scope();
-                self.send_active_op(Op::SaveSetting {
-                    key,
-                    value: next.to_string(),
-                    scope,
-                });
-                Task::none()
-            }
+            Message::SettingsToggleBool { key, next } => self.update(Message::SettingsSaveValue {
+                key,
+                value: next.to_string(),
+            }),
             Message::SettingsDraftChanged(key, val) => {
                 self.forms.settings_drafts.insert(key, val);
                 Task::none()
             }
             Message::SettingsSaveRow(key) => {
-                if let Some(val) = self.forms.settings_drafts.get(&key).cloned() {
-                    let scope = self.forms.settings_scope();
-                    self.send_active_op(Op::SaveSetting {
+                if let Some(mut value) = self.forms.settings_drafts.get(&key).cloned() {
+                    if self.setting_control(&key).is_some_and(|control| {
+                        matches!(control, SettingControl::Text(_) | SettingControl::Folder(_))
+                    }) {
+                        value = toml::Value::String(value).to_string();
+                    }
+                    return self.update(Message::SettingsSaveValue { key, value });
+                }
+                Task::none()
+            }
+            Message::SettingsSaveValue { key, value } => {
+                self.forms.settings_drafts.remove(&key);
+                let reload = matches!(key.as_str(), "updates.check" | "catalog.refresh");
+                self.send_active_op(Op::SaveSetting {
+                    key,
+                    value,
+                    scope: self.forms.settings_scope(),
+                });
+                if reload {
+                    self.send_active_op(Op::ReloadConfig);
+                }
+                Task::none()
+            }
+            Message::SettingsBrowse { key, path } => {
+                let Some(tab) = self.active_tab else {
+                    return Task::none();
+                };
+                Task::perform(
+                    async move {
+                        let mut dialog = rfd::AsyncFileDialog::new().set_title("Choose a folder");
+                        let path = quack_config::expand_home(&path, &|k| std::env::var_os(k));
+                        if path.is_dir() {
+                            dialog = dialog.set_directory(path);
+                        }
+                        dialog
+                            .pick_folder()
+                            .await
+                            .map(|folder| folder.path().to_path_buf())
+                    },
+                    move |path| Message::SettingsFolderPicked(tab, key.clone(), path),
+                )
+            }
+            Message::SettingsFolderPicked(tab, key, path) => {
+                if self.active_tab == Some(tab)
+                    && let Some(path) = path
+                {
+                    self.forms
+                        .settings_drafts
+                        .insert(key, path.to_string_lossy().into_owned());
+                }
+                Task::none()
+            }
+            Message::SettingsListAdd(key) => {
+                if let Some(SettingControl::List(list)) = self.setting_control(&key)
+                    && let Some(item) = self.forms.settings_drafts.get(&key).map(|item| item.trim())
+                    && !item.is_empty()
+                {
+                    let mut list = list.clone();
+                    list.push(item.to_owned());
+                    return self.update(Message::SettingsSaveValue {
                         key,
-                        value: val,
-                        scope,
+                        value: format_toml_string_array(&list),
+                    });
+                }
+                Task::none()
+            }
+            Message::SettingsListRemove { key, item } => {
+                if let Some(SettingControl::List(list)) = self.setting_control(&key) {
+                    let remaining: Vec<_> = list
+                        .iter()
+                        .filter(|value| **value != item)
+                        .cloned()
+                        .collect();
+                    return self.update(Message::SettingsSaveValue {
+                        key,
+                        value: format_toml_string_array(&remaining),
                     });
                 }
                 Task::none()
@@ -1357,6 +1785,13 @@ impl QuackApp {
                 Task::none()
             }
             Message::McpLogin(id) => {
+                if let Some(session) = self.active_session_mut() {
+                    session.signing_in = Some(crate::session::SignInState {
+                        id: format!("mcp:{id}"),
+                        url: None,
+                    });
+                    session.sign_in_error = None;
+                }
                 self.send_active_op(Op::McpLogin { id: Some(id) });
                 Task::none()
             }
@@ -1365,6 +1800,9 @@ impl QuackApp {
                 Task::none()
             }
             Message::CancelMcpLogin => {
+                if let Some(session) = self.active_session_mut() {
+                    session.signing_in = None;
+                }
                 self.send_active_op(Op::McpLogin { id: None });
                 Task::none()
             }
@@ -1374,8 +1812,24 @@ impl QuackApp {
                 }
                 Task::none()
             }
+            Message::ToggleMcpCaps(id) => {
+                if !self.forms.expanded_mcp_caps.remove(&id) {
+                    self.forms.expanded_mcp_caps.insert(id);
+                }
+                Task::none()
+            }
             Message::ToggleAddMcpForm => {
-                self.forms.show_add_mcp = !self.forms.show_add_mcp;
+                let show = !self.forms.show_add_mcp;
+                self.forms.reset_mcp();
+                self.forms.show_add_mcp = show;
+                Task::none()
+            }
+            Message::EditMcp(id) => {
+                if let (Some(tab), Some(handle)) = (self.active_tab, &self.bridge) {
+                    self.forms.reset_mcp();
+                    self.forms.mcp_edit_loading = Some(id.clone());
+                    handle.send(bridge::BridgeCommand::EditMcp { tab, id });
+                }
                 Task::none()
             }
             Message::McpFormId(v) => {
@@ -1398,11 +1852,88 @@ impl QuackApp {
                 self.forms.mcp_args = v;
                 Task::none()
             }
+            Message::McpFormCwd(v) => {
+                self.forms.mcp_cwd = v;
+                Task::none()
+            }
+            Message::McpFormSandbox(v) => {
+                self.forms.mcp_sandbox = v;
+                Task::none()
+            }
             Message::McpFormUrl(v) => {
                 self.forms.mcp_url = v;
                 Task::none()
             }
+            Message::McpBindingAdd(is_header) => {
+                let rows = if is_header {
+                    &mut self.forms.mcp_header_rows
+                } else {
+                    &mut self.forms.mcp_env_rows
+                };
+                rows.push(McpBindingRow::default());
+                Task::none()
+            }
+            Message::McpBindingRemove(is_header, idx) => {
+                let rows = if is_header {
+                    &mut self.forms.mcp_header_rows
+                } else {
+                    &mut self.forms.mcp_env_rows
+                };
+                if idx < rows.len() {
+                    rows.remove(idx);
+                }
+                Task::none()
+            }
+            Message::McpBindingKey(is_header, idx, val) => {
+                let rows = if is_header {
+                    &mut self.forms.mcp_header_rows
+                } else {
+                    &mut self.forms.mcp_env_rows
+                };
+                if let Some(row) = rows.get_mut(idx) {
+                    row.key = val;
+                }
+                Task::none()
+            }
+            Message::McpBindingCycleKind(is_header, idx) => {
+                let rows = if is_header {
+                    &mut self.forms.mcp_header_rows
+                } else {
+                    &mut self.forms.mcp_env_rows
+                };
+                if let Some(row) = rows.get_mut(idx) {
+                    row.kind = row.kind.cycle();
+                    row.value.clear();
+                    row.format.clear();
+                }
+                Task::none()
+            }
+            Message::McpBindingValue(is_header, idx, val) => {
+                let rows = if is_header {
+                    &mut self.forms.mcp_header_rows
+                } else {
+                    &mut self.forms.mcp_env_rows
+                };
+                if let Some(row) = rows.get_mut(idx) {
+                    row.value = val;
+                }
+                Task::none()
+            }
+            Message::McpBindingFormat(is_header, idx, val) => {
+                let rows = if is_header {
+                    &mut self.forms.mcp_header_rows
+                } else {
+                    &mut self.forms.mcp_env_rows
+                };
+                if let Some(row) = rows.get_mut(idx) {
+                    row.format = val;
+                }
+                Task::none()
+            }
             Message::SaveCustomMcp => {
+                if self.forms.mcp_saving {
+                    return Task::none();
+                }
                 let id = self.forms.mcp_id.trim().to_owned();
                 let is_http = self.forms.mcp_http;
                 let url = if is_http {
@@ -1415,36 +1946,66 @@ impl QuackApp {
                 } else {
                     self.forms.mcp_cmd.trim().to_owned()
                 };
+                let raw_args = self.forms.mcp_args.trim();
                 let args: Vec<String> = if is_http {
                     Vec::new()
+                } else if raw_args.starts_with('[') {
+                    match serde_json::from_str(raw_args) {
+                        Ok(args) => args,
+                        Err(_) => {
+                            self.forms.mcp_error = Some("Enter arguments as a JSON list of strings or separate simple arguments with spaces.".to_owned());
+                            return Task::none();
+                        }
+                    }
                 } else {
-                    self.forms
-                        .mcp_args
-                        .split_whitespace()
-                        .map(str::to_owned)
-                        .collect()
+                    raw_args.split_whitespace().map(str::to_owned).collect()
                 };
+                let cwd = if is_http {
+                    String::new()
+                } else {
+                    self.forms.mcp_cwd.trim().to_owned()
+                };
+                let sandbox = if is_http {
+                    None
+                } else {
+                    self.forms.mcp_sandbox
+                };
+                let mut env = BTreeMap::new();
+                if !is_http {
+                    for row in &self.forms.mcp_env_rows {
+                        if let Some((k, v)) = row.to_secret_value() {
+                            env.insert(k, v);
+                        }
+                    }
+                }
+                let mut headers = BTreeMap::new();
+                if is_http {
+                    for row in &self.forms.mcp_header_rows {
+                        if let Some((k, v)) = row.to_secret_value() {
+                            headers.insert(k, v);
+                        }
+                    }
+                }
                 if !id.is_empty() && (!url.is_empty() || !command.is_empty()) {
-                    let scope = self.forms.settings_scope();
+                    let scope = self
+                        .forms
+                        .mcp_edit_scope
+                        .unwrap_or(self.forms.settings_scope());
                     self.send_active_op(Op::SaveMcpServer {
                         id,
                         scope,
+                        edit_existing: self.forms.mcp_edit_scope.is_some(),
                         description: self.forms.mcp_desc.trim().to_owned(),
                         command,
                         args,
-                        cwd: String::new(),
+                        cwd,
                         url,
-                        sandbox: None,
-                        env: BTreeMap::new(),
-                        headers: BTreeMap::new(),
+                        sandbox,
+                        env,
+                        headers,
                     });
-                    self.forms.show_add_mcp = false;
-                    self.forms.mcp_id.clear();
-                    self.forms.mcp_desc.clear();
-                    self.forms.mcp_cmd.clear();
-                    self.forms.mcp_args.clear();
-                    self.forms.mcp_url.clear();
-                    self.show_toast("Saved MCP server".to_owned());
+                    self.forms.mcp_error = None;
+                    self.forms.mcp_saving = true;
                 }
                 Task::none()
             }
@@ -1458,8 +2019,159 @@ impl QuackApp {
                 });
                 Task::none()
             }
+            Message::DisableHook(id) => {
+                if let Some(info) = self.active_session().and_then(|s| s.info.as_ref()) {
+                    let mut disabled = info.hooks_disabled.clone();
+                    if !disabled.contains(&id) {
+                        disabled.push(id.clone());
+                    }
+                    let scope = self.forms.settings_scope();
+                    self.send_active_op(Op::SaveSetting {
+                        key: "hooks.disabled".to_owned(),
+                        value: format_toml_string_array(&disabled),
+                        scope,
+                    });
+                    self.send_active_op(Op::ReloadConfig);
+                    self.show_toast(format!("Disabled hook {id}"));
+                }
+                Task::none()
+            }
+            Message::OpenHookSetup(id) => {
+                self.close_hook_setup();
+                let request = self.forms.hook_setup.begin_inspect(id.clone());
+                self.send_active_op(Op::InspectHookSetup { id, request });
+                self.active_modal = Some(ModalKind::HookSetup);
+                unfocus_widgets()
+            }
+            Message::HookSetupAddPreset(preset_id) => {
+                self.forms.hook_setup.add_from_preset(&preset_id);
+                Task::none()
+            }
+            Message::HookSetupSelectConn(idx) => {
+                if idx < self.forms.hook_setup.connections.len() {
+                    self.forms.hook_setup.selected_conn = Some(idx);
+                    self.forms.hook_setup.check_result = None;
+                    if let Some(scope_field) = self
+                        .forms
+                        .hook_setup
+                        .info
+                        .as_ref()
+                        .map(|i| i.descriptor.scope_field.as_str())
+                        && let Some(v) = self.forms.hook_setup.connections[idx]
+                            .values
+                            .get(scope_field)
+                    {
+                        self.forms.hook_setup.sample_url = v.clone();
+                    }
+                }
+                Task::none()
+            }
+            Message::HookSetupRemoveConn => {
+                self.forms.hook_setup.remove_selected();
+                Task::none()
+            }
+            Message::HookSetupToggleConnEnabled(enabled) => {
+                if let Some(idx) = self.forms.hook_setup.selected_conn
+                    && let Some(conn) = self.forms.hook_setup.connections.get_mut(idx)
+                {
+                    conn.enabled = enabled;
+                }
+                Task::none()
+            }
+            Message::HookSetupFieldChanged(field_id, val) => {
+                self.forms.hook_setup.update_field_value(&field_id, val);
+                Task::none()
+            }
+            Message::HookSetupSecretMode(field_id, mode) => {
+                if let Some(idx) = self.forms.hook_setup.selected_conn
+                    && let Some(conn) = self.forms.hook_setup.connections.get_mut(idx)
+                {
+                    let entry = conn.credentials.entry(field_id).or_default();
+                    if entry.mode != mode {
+                        entry.mode = mode;
+                        entry.value.clear();
+                    }
+                }
+                Task::none()
+            }
+            Message::HookSetupSecretValue(field_id, val) => {
+                if let Some(idx) = self.forms.hook_setup.selected_conn
+                    && let Some(conn) = self.forms.hook_setup.connections.get_mut(idx)
+                {
+                    conn.credentials.entry(field_id).or_default().value = val;
+                }
+                Task::none()
+            }
+            Message::HookSetupToggleAdvanced => {
+                self.forms.hook_setup.show_advanced = !self.forms.hook_setup.show_advanced;
+                Task::none()
+            }
+            Message::HookSetupSampleUrl(url) => {
+                self.forms.hook_setup.sample_url = url;
+                Task::none()
+            }
+            Message::HookSetupCheck => {
+                if let Some(idx) = self.forms.hook_setup.selected_conn
+                    && let Some(conn) = self.forms.hook_setup.connections.get(idx).cloned()
+                    && let Some(info) = &self.forms.hook_setup.info
+                {
+                    let id = info.id.clone();
+                    let revision = info.revision.clone();
+                    let url = self.forms.hook_setup.sample_url.trim().to_owned();
+                    let request = self.forms.hook_setup.next_request();
+                    self.forms.hook_setup.checking_request = Some(request);
+                    self.forms.hook_setup.check_result = None;
+                    self.forms.hook_setup.error = None;
+                    self.send_active_op(Op::CheckHookSetup {
+                        id,
+                        request,
+                        revision,
+                        connection: conn.to_protocol_draft(),
+                        url,
+                    });
+                }
+                Task::none()
+            }
+            Message::HookSetupCancelCheck => {
+                if let Some(request) = self.forms.hook_setup.checking_request.take() {
+                    self.send_active_op(Op::CancelHookCheck { request });
+                }
+                Task::none()
+            }
+            Message::HookSetupSave(enable) => {
+                if let Some(info) = &self.forms.hook_setup.info {
+                    let id = info.id.clone();
+                    let revision = info.revision.clone();
+                    let connections = self.forms.hook_setup.build_drafts();
+                    let request = self.forms.hook_setup.next_request();
+                    self.forms.hook_setup.active_request = Some(request);
+                    self.forms.hook_setup.saving = true;
+                    self.forms.hook_setup.error = None;
+                    self.forms.hook_setup.note = None;
+                    self.send_active_op(Op::SaveHookSetup {
+                        id,
+                        request,
+                        revision,
+                        connections,
+                        enable,
+                        replace_payload: None,
+                    });
+                }
+                Task::none()
+            }
+            Message::HookSetupBackToSettings => {
+                self.close_hook_setup();
+                self.forms.settings_section = SettingsSection::Extensions;
+                self.open_modal(ModalKind::Settings)
+            }
             Message::SelectTaskRun(idx) => {
                 self.forms.tasks_selected = Some(idx);
+                Task::none()
+            }
+            Message::ToggleAgentStep(id) => {
+                if !self.forms.expanded_agent_steps.remove(&id) {
+                    self.forms.expanded_agent_steps.insert(id);
+                }
                 Task::none()
             }
             Message::SelectProfile(id) => {
@@ -1467,18 +2179,63 @@ impl QuackApp {
                 self.send_active_op(Op::ListProfiles);
                 Task::none()
             }
+            Message::SaveDefaultProfile(id) => {
+                self.send_active_op(Op::SaveSetting {
+                    key: "model.profile".to_owned(),
+                    value: format!("\"{id}\""),
+                    scope: self.forms.settings_scope(),
+                });
+                Task::none()
+            }
+            Message::ToggleProfilePrompt(id) => {
+                if self.forms.expanded_profile_prompt.as_ref() == Some(&id) {
+                    self.forms.expanded_profile_prompt = None;
+                } else {
+                    self.forms.expanded_profile_prompt = Some(id);
+                }
+                Task::none()
+            }
+            Message::ToggleInstructionExpanded(path) => {
+                if !self.forms.expanded_instructions.remove(&path) {
+                    self.forms.expanded_instructions.insert(path);
+                }
+                Task::none()
+            }
+            Message::SetDiagSeverity(severity) => {
+                self.forms.diag_severity = severity;
+                Task::none()
+            }
+            Message::ToggleLspLog(id) => {
+                if !self.forms.expanded_lsp_logs.remove(&id) {
+                    self.forms.expanded_lsp_logs.insert(id);
+                }
+                Task::none()
+            }
             Message::RewindTo {
                 back,
                 conversation,
                 files,
+                force,
             } => {
                 self.active_modal = None;
                 self.forms.inline_rewind_item = None;
+                if let Some(s) = self.active_session_mut() {
+                    s.restore_conflicts.clear();
+                    s.pending_restore = if files && !force {
+                        Some(PendingRestore::Rewind {
+                            back,
+                            conversation,
+                            files,
+                        })
+                    } else {
+                        None
+                    };
+                }
                 self.send_active_op(Op::Rewind {
                     back,
                     conversation,
                     files,
-                    force: false,
+                    force,
                 });
                 self.focus_composer_if_ready()
             }
@@ -1499,6 +2256,7 @@ impl QuackApp {
                 Task::none()
             }
             Message::RefreshDiagnostics => {
+                self.send_active_op(Op::ListLsp);
                 self.send_active_op(Op::ListLspDiagnostics { server_id: None });
                 Task::none()
             }
@@ -1552,7 +2310,14 @@ impl QuackApp {
             views::plates::setup_panel(active, &self.forms, &theme)
         } else {
             let chat_pane = column![
-                views::transcript::view(active, &self.forms, &self.highlights, self.now, &theme),
+                views::transcript::view(
+                    active,
+                    &self.forms,
+                    &self.highlights,
+                    self.now,
+                    self.pond_phase,
+                    &theme
+                ),
                 views::composer::view(active, &self.forms, self.now, &theme),
             ]
             .width(Fill)
@@ -1588,6 +2353,7 @@ impl QuackApp {
                 &self.recent,
                 &self.collapsed_projects,
                 self.rail_tab,
+                self.job_filter,
                 self.opening,
                 self.river_phase,
                 &theme,
@@ -1612,6 +2378,7 @@ impl QuackApp {
                                 &self.recent,
                                 &self.collapsed_projects,
                                 self.rail_tab,
+                                self.job_filter,
                                 self.opening,
                                 self.river_phase,
                                 &theme,
@@ -1705,6 +2472,7 @@ impl QuackApp {
             layers = layers.push(views::modals::view(
                 modal,
                 active,
+                &self.sessions,
                 &self.forms,
                 &self.highlights,
                 self.theme_pref,
@@ -1760,6 +2528,16 @@ impl QuackApp {
         self.sessions.iter_mut().find(|s| s.tab == tab)
     }
 
+    fn setting_control(&self, key: &str) -> Option<&SettingControl> {
+        self.active_session()?
+            .info
+            .as_ref()?
+            .settings
+            .iter()
+            .find(|row| row.key == key)
+            .map(|row| &row.control)
+    }
+
     fn composer_accepts_focus(&self) -> bool {
         if self.active_modal.is_some()
             || self.forms.renaming_title
@@ -1776,6 +2554,11 @@ impl QuackApp {
             && !session.setup_open
             && session.trust.is_none()
             && !session.awaiting_decision()
+    }
+
+    fn show_welcome_art(&self) -> bool {
+        self.active_session()
+            .is_none_or(|s| s.items.is_empty() && s.trust.is_none() && !s.setup_open && !s.closed)
     }
 
     fn focus_composer_if_ready(&self) -> Task<Message> {
@@ -1858,16 +2641,17 @@ impl QuackApp {
                 startup,
             } => {
                 self.recent = recent;
-                for target in startup.targets {
-                    let resume = match target.resume {
-                        Some(id) => Resume::Id(id),
-                        None => Resume::Latest,
-                    };
-                    handle.open_folder(PathBuf::from(target.path), resume, target.focus);
-                    self.opening = true;
-                }
                 self.bridge = Some(handle);
+                self.open_launch_targets(startup.targets);
                 Task::none()
+            }
+            BridgeEvent::LaunchForwarded(targets) => {
+                if self.closing_window.is_some() {
+                    return Task::none();
+                }
+                self.open_launch_targets(targets);
+                window::oldest()
+                    .and_then(|id| window::minimize(id, false).chain(window::gain_focus(id)))
             }
             BridgeEvent::RecentFolders(folders) => {
                 self.recent = folders;
@@ -1879,10 +2663,14 @@ impl QuackApp {
                 if let Some(existing) = self.sessions.iter_mut().find(|s| s.tab == tab) {
                     existing.cwd = cwd;
                 } else {
-                    self.sessions.push(SessionState::new(tab, cwd));
+                    let mut session = SessionState::new(tab, cwd);
+                    session
+                        .model_speeds
+                        .clone_from(&self.preferences.model_speeds);
+                    self.sessions.push(session);
                 }
-                if focus || self.active_tab.is_none() {
-                    self.active_tab = Some(tab);
+                if (focus || self.active_tab.is_none()) && self.active_tab != Some(tab) {
+                    self.activate_tab(Some(tab));
                 }
                 self.persist_open_tabs();
                 self.refresh_tab_inspectors(tab);
@@ -1892,13 +2680,38 @@ impl QuackApp {
                     Task::none()
                 }
             }
-            BridgeEvent::TabOpenFailed { cwd, error } => {
+            BridgeEvent::TabOpenFailed {
+                cwd,
+                error,
+                resume_id,
+                focus,
+            } => {
                 self.opening = false;
                 match error {
                     OpenError::AlreadyOpen { tab } => {
-                        self.active_tab = Some(tab);
                         self.open_error = None;
-                        self.focus_composer_if_ready()
+                        if let Some(id) = resume_id {
+                            let session = self.sessions.iter_mut().find(|s| s.tab == tab);
+                            if session.is_none_or(|s| {
+                                if s.session_id.as_deref() == Some(id.0.as_str()) {
+                                    return false;
+                                }
+                                s.switching = true;
+                                true
+                            }) {
+                                self.send_tab_op(tab, Op::ResumeSession { id });
+                            }
+                        }
+                        if focus {
+                            if self.sessions.iter().any(|s| s.tab == tab) {
+                                self.update(Message::SelectTab(tab))
+                            } else {
+                                self.activate_tab(Some(tab));
+                                Task::none()
+                            }
+                        } else {
+                            Task::none()
+                        }
                     }
                     other => {
                         let msg = format!("{cwd}: {other}");
@@ -1920,7 +2733,11 @@ impl QuackApp {
                 }
                 if !self.sessions.iter().any(|s| s.tab == tab) {
                     if let Payload::Info { info } = &msg.payload {
-                        self.sessions.push(SessionState::new(tab, info.cwd.clone()));
+                        let mut session = SessionState::new(tab, info.cwd.clone());
+                        session
+                            .model_speeds
+                            .clone_from(&self.preferences.model_speeds);
+                        self.sessions.push(session);
                         if self.active_tab.is_none() {
                             self.active_tab = Some(tab);
                         }
@@ -1965,16 +2782,93 @@ impl QuackApp {
 
                 let mut tasks = Vec::new();
                 if let Some(theme_str) = outcome.theme_from_config
-                    && self.theme_pref == ThemePreference::System
+                    && self.preferences.theme.is_none()
                 {
-                    let parsed = ThemePreference::from_config(&theme_str);
-                    if parsed != ThemePreference::System {
-                        self.theme_pref = parsed;
+                    self.theme_pref = ThemePreference::from_config(&theme_str);
+                }
+                if let Some(sample) = outcome.model_speed_sample
+                    && sample.is_finite()
+                    && sample > 0.0
+                    && let Some(model) = self
+                        .sessions
+                        .iter()
+                        .find(|s| s.tab == tab)
+                        .and_then(|s| s.current_model.clone())
+                {
+                    let average = self
+                        .preferences
+                        .model_speeds
+                        .entry(model.clone())
+                        .or_insert(sample);
+                    *average = 0.75 * *average + 0.25 * sample;
+                    for session in &mut self.sessions {
+                        session.model_speeds.insert(model.clone(), *average);
                     }
                 }
                 if outcome.refresh_inspectors {
                     self.refresh_tab_inspectors(tab);
                     self.persist_open_tabs();
+                }
+                if outcome.refresh_mcp {
+                    self.send_tab_op(tab, Op::ListMcp);
+                }
+                if is_active && self.forms.mcp_saving {
+                    if outcome.mcp_saved.as_deref() == Some(self.forms.mcp_id.trim()) {
+                        self.forms.reset_mcp();
+                        self.show_toast("Saved MCP server".to_owned());
+                    } else if let Some(error) = outcome.error {
+                        self.forms.mcp_error = Some(error);
+                        self.forms.mcp_saving = false;
+                    }
+                }
+                if let Some(sig) = outcome.hook_event
+                    && is_active
+                {
+                    match sig {
+                        HookSetupSignal::Loaded { request, info } => {
+                            if self.forms.hook_setup.active_request == Some(request) {
+                                self.forms.hook_setup.load_info(*info, None);
+                            }
+                        }
+                        HookSetupSignal::Saved {
+                            request,
+                            info,
+                            note,
+                        } => {
+                            if self.forms.hook_setup.active_request == Some(request) {
+                                self.forms.hook_setup.load_info(*info, note);
+                                self.show_toast("Saved hook configuration".to_owned());
+                            }
+                        }
+                        HookSetupSignal::Pending { request } => {
+                            if self.forms.hook_setup.active_request == Some(request) {
+                                self.forms.hook_setup.note = Some(
+                                    "Waiting for active turn to finish before reloading hook…"
+                                        .to_owned(),
+                                );
+                            }
+                        }
+                        HookSetupSignal::Failed { request, message } => {
+                            if self.forms.hook_setup.active_request == Some(request)
+                                || self.forms.hook_setup.checking_request == Some(request)
+                            {
+                                self.forms.hook_setup.loading = false;
+                                self.forms.hook_setup.saving = false;
+                                self.forms.hook_setup.checking_request = None;
+                                self.forms.hook_setup.error = Some(message);
+                            }
+                        }
+                        HookSetupSignal::CheckResult {
+                            request,
+                            status,
+                            message,
+                        } => {
+                            if self.forms.hook_setup.checking_request == Some(request) {
+                                self.forms.hook_setup.checking_request = None;
+                                self.forms.hook_setup.check_result = Some((status, message));
+                            }
+                        }
+                    }
                 }
                 if let Some(url) = outcome.open_url {
                     let _ = bridge::open_external_url(&url);
@@ -1984,13 +2878,26 @@ impl QuackApp {
                 {
                     handle.open_folder(PathBuf::from(path), Resume::Id(session_id), true);
                 }
-                if outcome.request_attention {
+                if let Some(title) = outcome.attention
+                    && (!is_active || !self.window_focused)
+                    && let Some(session) = self.sessions.iter().find(|s| s.tab == tab)
+                {
+                    let project = project_name(&session.cwd);
+                    let body = if session.title.trim().is_empty() {
+                        project
+                    } else {
+                        format!("{} · {project}", session.title)
+                    };
                     tasks.push(window::oldest().and_then(|id| {
                         window::request_user_attention(
                             id,
                             Some(window::UserAttention::Informational),
                         )
                     }));
+                    tasks.push(Task::perform(
+                        async move { desktop::notify(title, &body).await },
+                        |_| Message::Noop,
+                    ));
                 }
                 if outcome.markdown_changed
                     && let Some(session) = self.sessions.iter().find(|s| s.tab == tab)
@@ -2006,10 +2913,24 @@ impl QuackApp {
                             jobs.extend(self.highlights.scan_markdown(markdown, *streaming));
                         }
                     }
+                    for run in &session.agents {
+                        jobs.extend(
+                            self.highlights
+                                .scan_markdown(&run.markdown, run.ok.is_none()),
+                        );
+                    }
                     tasks.push(self.spawn_highlight_jobs(jobs));
                 }
                 if is_active {
-                    if outcome.scroll_to_end {
+                    if outcome.model_switched_with_efforts {
+                        self.forms.thinking_picker_open = true;
+                    }
+                    let is_pinned = self
+                        .sessions
+                        .iter()
+                        .find(|s| s.tab == tab)
+                        .is_none_or(|s| s.transcript_pinned);
+                    if outcome.scroll_to_end && is_pinned {
                         tasks.push(snap_transcript_end());
                     }
                     if (!was_awaiting && now_awaiting)
@@ -2048,6 +2969,42 @@ impl QuackApp {
                 }
                 Task::none()
             }
+            BridgeEvent::ImagePasted { tab, result } => match result {
+                Ok(Some(path)) => self.update(Message::AttachPath(tab, PathBuf::from(path))),
+                Ok(None) => Task::none(),
+                Err(err) => {
+                    if let Some(session) = self.sessions.iter_mut().find(|s| s.tab == tab) {
+                        session.action_error = Some(format!("Could not paste image · {err}"));
+                    }
+                    Task::none()
+                }
+            },
+            BridgeEvent::McpEditorLoaded { tab, id, result } => {
+                if self.active_tab == Some(tab)
+                    && self.active_modal == Some(ModalKind::Settings)
+                    && self.forms.mcp_edit_loading.as_ref() == Some(&id)
+                {
+                    self.forms.mcp_edit_loading = None;
+                    match result {
+                        Ok(editor) => {
+                            self.forms.show_add_mcp = true;
+                            self.forms.mcp_edit_scope = Some(editor.scope);
+                            self.forms.mcp_id = id;
+                            self.forms.mcp_desc = editor.description;
+                            self.forms.mcp_http = !editor.url.is_empty();
+                            self.forms.mcp_cmd = editor.command;
+                            self.forms.mcp_args = editor.args;
+                            self.forms.mcp_cwd = editor.cwd;
+                            self.forms.mcp_sandbox = editor.sandbox;
+                            self.forms.mcp_url = editor.url;
+                            self.forms.mcp_env_rows = editor.env;
+                            self.forms.mcp_header_rows = editor.headers;
+                        }
+                        Err(err) => self.forms.mcp_error = Some(err),
+                    }
+                }
+                Task::none()
+            }
             BridgeEvent::ShutdownFinished => {
                 if let Some(id) = self.closing_window.take() {
                     window::close(id)
@@ -2056,6 +3013,48 @@ impl QuackApp {
                 }
             }
         }
+    }
+
+    fn open_launch_targets(&mut self, targets: Vec<LaunchTarget>) {
+        if let Some(handle) = &self.bridge {
+            self.opening |= !targets.is_empty();
+            for target in targets {
+                let resume = match target.resume {
+                    Some(id) => Resume::Id(id),
+                    None if target.continue_latest => Resume::Latest,
+                    None => Resume::New,
+                };
+                handle.open_folder(PathBuf::from(target.path), resume, target.focus);
+            }
+        }
+    }
+
+    fn close_hook_setup(&mut self) {
+        if let Some(request) = self.forms.hook_setup.checking_request.take() {
+            self.send_active_op(Op::CancelHookCheck { request });
+        }
+        let request_seq = self.forms.hook_setup.request_seq;
+        self.forms.hook_setup = crate::hooks_ui::HookSetupState {
+            request_seq,
+            ..Default::default()
+        };
+    }
+
+    fn activate_tab(&mut self, tab: Option<TabId>) {
+        self.close_hook_setup();
+        self.forms.reset_mcp();
+        self.forms.service_keys.clear();
+        self.forms.settings_drafts.clear();
+        self.forms.renaming_title = false;
+        self.forms.approvals_picker_open = false;
+        self.forms.thinking_picker_open = false;
+        self.forms.tasks_selected = None;
+        self.forms.suggestion_index = 0;
+        self.forms.suggestions_dismissed_for = None;
+        self.forms.inline_rewind_item = None;
+        self.left_drawer_open = false;
+        self.active_tab = tab;
+        self.active_modal = None;
     }
 
     fn refresh_tab_inspectors(&self, tab: TabId) {
@@ -2073,7 +3072,11 @@ impl QuackApp {
     }
 
     fn open_modal(&mut self, modal: ModalKind) -> Task<Message> {
+        if self.active_modal == Some(ModalKind::HookSetup) {
+            self.close_hook_setup();
+        }
         let focus_task = match &modal {
+            ModalKind::ProviderKey { .. } => operation::focus(views::modals::PROVIDER_KEY_ID),
             ModalKind::Models => {
                 self.forms.model_search.clear();
                 self.send_active_op(Op::ListModels);
@@ -2093,6 +3096,7 @@ impl QuackApp {
             }
             ModalKind::Palette => {
                 self.forms.palette_query.clear();
+                self.forms.palette_selected = 0;
                 operation::focus(views::modals::PALETTE_SEARCH_ID)
             }
             ModalKind::Memory => {
@@ -2133,7 +3137,11 @@ impl QuackApp {
                 }
                 unfocus_widgets()
             }
-            ModalKind::Diff { .. } | ModalKind::Compat => unfocus_widgets(),
+            ModalKind::Diff { .. }
+            | ModalKind::Compat
+            | ModalKind::Keys
+            | ModalKind::HookSetup
+            | ModalKind::Trust => unfocus_widgets(),
         };
         self.active_modal = Some(modal);
         focus_task
@@ -2155,7 +3163,11 @@ impl QuackApp {
         let Some(session) = self.active_session_mut() else {
             return Task::none();
         };
-        if session.closed || session.starting || session.is_busy() || session.trust.is_some() {
+        if session.closed
+            || session.starting
+            || session.trust.is_some()
+            || session.awaiting_decision()
+        {
             return Task::none();
         }
         let raw = session.draft.text();
@@ -2206,13 +3218,90 @@ impl QuackApp {
                 text: trimmed.clone(),
             });
         }
-        session.push_user_message(trimmed, files, images);
+        session.submit_user_message(trimmed, files, images);
+        let pinned = session.transcript_pinned;
 
         self.send_active_op(Op::UserTurn {
             items,
             overrides: TurnOverrides::default(),
         });
-        Task::batch([snap_transcript_end(), self.focus_composer_if_ready()])
+        let scroll = if pinned {
+            snap_transcript_end()
+        } else {
+            Task::none()
+        };
+        Task::batch([scroll, self.focus_composer_if_ready()])
+    }
+
+    fn accept_active_suggestion(&mut self, submit_if_complete: bool) -> Task<Message> {
+        let Some(session) = self.active_session() else {
+            return Task::none();
+        };
+        let draft = session.draft.text();
+        let dismissed = self.forms.suggestions_dismissed_for.as_deref() == Some(draft.as_str());
+        let items = if dismissed {
+            Vec::new()
+        } else {
+            composer_suggestions(&draft, session)
+        };
+        if items.is_empty() {
+            return if submit_if_complete {
+                self.submit_active_prompt()
+            } else {
+                Task::none()
+            };
+        }
+        let idx = self.forms.suggestion_index.min(items.len() - 1);
+        let picked = items[idx].clone();
+        self.forms.suggestion_index = 0;
+        self.forms.suggestions_dismissed_for = None;
+
+        match picked {
+            ComposerSuggestion::Slash {
+                command,
+                append_space,
+                builtin,
+                ..
+            } => {
+                if submit_if_complete && builtin && !append_space {
+                    if let Some(s) = self.active_session_mut() {
+                        s.set_draft_text(&command);
+                    }
+                    self.submit_active_prompt()
+                } else {
+                    if let Some(s) = self.active_session_mut() {
+                        s.set_draft_text(&format!("{command} "));
+                    }
+                    self.focus_composer_if_ready()
+                }
+            }
+            ComposerSuggestion::File { path } => self.update(Message::InsertMention(path)),
+            ComposerSuggestion::Symbol { path, symbol, .. } => {
+                self.update(Message::InsertSymbolMention { path, symbol })
+            }
+        }
+    }
+
+    fn send_user_text_turn(&mut self, text: String) -> Task<Message> {
+        let Some(session) = self.active_session_mut() else {
+            return Task::none();
+        };
+        if session.current_model.is_none() {
+            session.setup_open = true;
+            return unfocus_widgets();
+        }
+        session.submit_user_message(text.clone(), Vec::new(), Vec::new());
+        let pinned = session.transcript_pinned;
+        self.send_active_op(Op::UserTurn {
+            items: vec![InputItem::Text { text }],
+            overrides: TurnOverrides::default(),
+        });
+        let scroll = if pinned {
+            snap_transcript_end()
+        } else {
+            Task::none()
+        };
+        Task::batch([scroll, self.focus_composer_if_ready()])
     }
 
     fn try_handle_slash_command(&mut self, input: &str) -> Option<Task<Message>> {
@@ -2220,25 +3309,180 @@ impl QuackApp {
         let cmd = parts.next()?.trim().to_ascii_lowercase();
         let arg = parts.next().map(str::trim).unwrap_or("");
         match cmd.as_str() {
-            "/models" | "/model" => Some(self.open_modal(ModalKind::Models)),
-            "/context" => Some(self.open_modal(ModalKind::Context)),
-            "/compact" => {
+            "/models" | "/model" => {
+                if let Some((provider, model)) = arg.split_once('/')
+                    && !provider.is_empty()
+                    && !model.is_empty()
+                {
+                    self.send_active_op(Op::SetModel {
+                        provider: ProviderId::from(provider.to_owned()),
+                        model: ModelId::from(model.to_owned()),
+                    });
+                    self.show_toast(format!("Switched model to {provider}/{model}"));
+                    return Some(Task::none());
+                }
+                let task = self.open_modal(ModalKind::Models);
+                if !arg.is_empty() {
+                    self.forms.model_search = arg.to_owned();
+                }
+                Some(task)
+            }
+            "/context" | "/ctx" => Some(self.open_modal(ModalKind::Context)),
+            "/compact" | "/summarize" | "/summary" => {
                 let focus = (!arg.is_empty()).then(|| arg.to_owned());
                 self.send_active_op(Op::Compact { focus });
                 Some(Task::none())
             }
-            "/stats" => Some(self.open_modal(ModalKind::Stats)),
-            "/egress" => Some(self.open_modal(ModalKind::Egress)),
+            "/prune" => Some(self.update(Message::PruneContext(None))),
+            "/probe" => {
+                let task = self.open_modal(ModalKind::Models);
+                self.send_active_op(Op::ProbeToolCalling);
+                Some(task)
+            }
+            "/stats" | "/usage" | "/cost" => Some(self.open_modal(ModalKind::Stats)),
+            "/egress" | "/shield" | "/network" => Some(self.open_modal(ModalKind::Egress)),
             "/memory" => Some(self.open_modal(ModalKind::Memory)),
-            "/settings" => Some(self.open_modal(ModalKind::Settings)),
+            "/settings" | "/config" => {
+                if !arg.is_empty() {
+                    self.forms.settings_section = match arg.to_ascii_lowercase().as_str() {
+                        "paths" | "storage" => SettingsSection::Paths,
+                        "models" | "model" | "setup" => SettingsSection::Models,
+                        "agent" | "context" | "tools" => SettingsSection::Agent,
+                        "network" | "telemetry" | "egress" => SettingsSection::Network,
+                        "security" | "sandbox" | "permissions" | "bundles" => {
+                            SettingsSection::Security
+                        }
+                        "extensions" | "mcp" | "hooks" => SettingsSection::Extensions,
+                        "interface" | "ui" | "toml" => SettingsSection::Interface,
+                        _ => self.forms.settings_section,
+                    };
+                }
+                Some(self.open_modal(ModalKind::Settings))
+            }
+            "/mcp" | "/hooks" => {
+                self.forms.settings_section = SettingsSection::Extensions;
+                Some(self.open_modal(ModalKind::Settings))
+            }
+            "/bundles" => {
+                self.forms.settings_section = SettingsSection::Security;
+                Some(self.open_modal(ModalKind::Settings))
+            }
+            "/scope" => {
+                let next = match arg.to_ascii_lowercase().as_str() {
+                    "project" | ".quack" => WriteScope::Project,
+                    "user" | "global" => WriteScope::User,
+                    _ => match self.forms.settings_scope() {
+                        WriteScope::User => WriteScope::Project,
+                        _ => WriteScope::User,
+                    },
+                };
+                self.forms.settings_scope = Some(next);
+                self.forms.model_write_scope = Some(next);
+                let lbl = if next == WriteScope::Project {
+                    "Project (.quack/)"
+                } else {
+                    "User config"
+                };
+                self.show_toast(format!("Save scope: {lbl}"));
+                Some(Task::none())
+            }
+            "/key" if !arg.is_empty() => {
+                Some(self.open_modal(ModalKind::ProviderKey { id: arg.to_owned() }))
+            }
+            "/providers" | "/setup" | "/key" => Some(self.update(Message::ToggleSetup(true))),
             "/doctor" => Some(self.open_modal(ModalKind::Doctor)),
-            "/diagnostics" | "/lsp" => Some(self.open_modal(ModalKind::Diagnostics)),
-            "/tasks" => Some(self.open_modal(ModalKind::Tasks)),
-            "/profiles" => Some(self.open_modal(ModalKind::Profiles)),
-            "/instructions" => Some(self.open_modal(ModalKind::Instructions)),
-            "/rewind" => Some(self.open_modal(ModalKind::Rewind)),
+            "/diagnostics" | "/diag" | "/lsp" => Some(self.open_modal(ModalKind::Diagnostics)),
+            "/tasks" | "/subagents" => Some(self.open_modal(ModalKind::Tasks)),
+            "/profiles" | "/profile" => {
+                if !arg.is_empty() {
+                    self.send_active_op(Op::SetProfile { id: arg.to_owned() });
+                    self.send_active_op(Op::ListProfiles);
+                    self.show_toast(format!("Profile: {arg}"));
+                    return Some(Task::none());
+                }
+                Some(self.open_modal(ModalKind::Profiles))
+            }
+            "/instructions" | "/agents" => Some(self.open_modal(ModalKind::Instructions)),
+            "/init" => Some(self.update(Message::InitInstructions)),
+            "/rewind" => {
+                if arg.is_empty() {
+                    return Some(self.open_modal(ModalKind::Rewind));
+                }
+                let mut back: Option<u32> = None;
+                let mut conversation = true;
+                let mut files = true;
+                let mut force = false;
+                for tok in arg.split_whitespace() {
+                    match tok.to_ascii_lowercase().as_str() {
+                        "--force" | "-f" => force = true,
+                        "conversation" | "chat" => {
+                            conversation = true;
+                            files = false;
+                        }
+                        "files" => {
+                            conversation = false;
+                            files = true;
+                        }
+                        "both" => {
+                            conversation = true;
+                            files = true;
+                        }
+                        other => {
+                            if let Ok(n) = other.parse::<u32>()
+                                && n >= 1
+                                && back.is_none()
+                            {
+                                back = Some(n);
+                            } else {
+                                self.show_toast(
+                                    "Usage: /rewind [n] [both|conversation|files] [--force]"
+                                        .to_owned(),
+                                );
+                                return Some(Task::none());
+                            }
+                        }
+                    }
+                }
+                let back = back.unwrap_or(1);
+                Some(self.update(Message::RewindTo {
+                    back,
+                    conversation,
+                    files,
+                    force,
+                }))
+            }
             "/compat" => Some(self.open_modal(ModalKind::Compat)),
-            "/sandbox" => Some(self.update(Message::ToggleSandbox)),
+            "/skills" => {
+                self.context_rail_collapsed = false;
+                if self.window_width <= 1180.0 {
+                    self.context_drawer_open = true;
+                }
+                if let Some(s) = self.active_session_mut() {
+                    s.skills_drawer_open = true;
+                }
+                self.show_toast("Opened Skills in Context rail".to_owned());
+                Some(Task::none())
+            }
+            "/commands" => {
+                let task = self.open_modal(ModalKind::Palette);
+                self.forms.palette_query = "/".to_owned();
+                Some(task)
+            }
+            "/sandbox" => match arg.to_ascii_lowercase().as_str() {
+                "" => Some(self.update(Message::ToggleSandbox)),
+                "on" | "true" => {
+                    self.send_active_op(Op::SetSandbox { off: false });
+                    Some(Task::none())
+                }
+                "off" | "false" => {
+                    self.send_active_op(Op::SetSandbox { off: true });
+                    Some(Task::none())
+                }
+                _ => {
+                    self.show_toast("Usage: /sandbox [on|off]".to_owned());
+                    Some(Task::none())
+                }
+            },
             "/yolo" => {
                 let explicit = match arg.to_ascii_lowercase().as_str() {
                     "on" => Some(true),
@@ -2270,83 +3514,271 @@ impl QuackApp {
                 }
             }
             "/plan" => {
-                self.send_active_op(Op::SetWorkMode {
-                    mode: WorkMode::Plan,
-                });
-                Some(Task::none())
+                let lower = arg.to_ascii_lowercase();
+                match lower.as_str() {
+                    "" => {
+                        self.send_active_op(Op::SetWorkMode {
+                            mode: WorkMode::Plan,
+                        });
+                        Some(Task::none())
+                    }
+                    "off" | "exit" => {
+                        self.send_active_op(Op::SetWorkMode {
+                            mode: WorkMode::Edit,
+                        });
+                        Some(Task::none())
+                    }
+                    "accept" | "go" => Some(self.update(Message::AcceptPlan(false))),
+                    "accept fresh" | "accept clean" | "fresh" => {
+                        Some(self.update(Message::AcceptPlan(true)))
+                    }
+                    _ => {
+                        self.send_active_op(Op::SetWorkMode {
+                            mode: WorkMode::Plan,
+                        });
+                        Some(self.send_user_text_turn(arg.to_owned()))
+                    }
+                }
             }
             "/edit" => {
                 self.send_active_op(Op::SetWorkMode {
                     mode: WorkMode::Edit,
                 });
-                Some(Task::none())
+                if arg.is_empty() {
+                    Some(Task::none())
+                } else {
+                    Some(self.send_user_text_turn(arg.to_owned()))
+                }
             }
-            "/permissions" => {
-                let policy = match arg.to_ascii_lowercase().as_str() {
-                    "allow" | "full-auto" => ApprovalPolicy::Allow,
-                    "yolo" => ApprovalPolicy::Yolo,
-                    "auto-edit" => ApprovalPolicy::AutoEdit,
-                    "read-only" => ApprovalPolicy::ReadOnly,
-                    _ => ApprovalPolicy::Ask,
-                };
-                Some(self.update(Message::SetApprovalPolicy(policy)))
+            "/permissions" | "/mode" | "/approvals" => {
+                let lower = arg.to_ascii_lowercase();
+                if lower.is_empty() {
+                    let next = match self.active_session().map(|s| s.approvals) {
+                        Some(ApprovalPolicy::Ask) => ApprovalPolicy::Allow,
+                        _ => ApprovalPolicy::Ask,
+                    };
+                    return Some(self.update(Message::SetApprovalPolicy(next)));
+                }
+                match lower.as_str() {
+                    "plan" => {
+                        self.send_active_op(Op::SetWorkMode {
+                            mode: WorkMode::Plan,
+                        });
+                        Some(Task::none())
+                    }
+                    "edit" => {
+                        self.send_active_op(Op::SetWorkMode {
+                            mode: WorkMode::Edit,
+                        });
+                        Some(Task::none())
+                    }
+                    "allow" | "full-auto" => {
+                        Some(self.update(Message::SetApprovalPolicy(ApprovalPolicy::Allow)))
+                    }
+                    "yolo" => Some(self.update(Message::SetApprovalPolicy(ApprovalPolicy::Yolo))),
+                    "auto-edit" => {
+                        Some(self.update(Message::SetApprovalPolicy(ApprovalPolicy::AutoEdit)))
+                    }
+                    "read-only" => {
+                        Some(self.update(Message::SetApprovalPolicy(ApprovalPolicy::ReadOnly)))
+                    }
+                    "ask" => Some(self.update(Message::SetApprovalPolicy(ApprovalPolicy::Ask))),
+                    _ => {
+                        self.show_toast(format!("Unknown approval policy: {arg}"));
+                        Some(Task::none())
+                    }
+                }
             }
-            "/new" => {
+            "/new" | "/clear" => {
+                if self.active_session().is_some_and(SessionState::is_busy) {
+                    self.show_toast("Wait for the active turn or press Esc first".to_owned());
+                    return Some(Task::none());
+                }
                 self.send_active_op(Op::NewSession);
                 self.send_active_op(Op::ListSessions);
                 Some(Task::none())
             }
-            "/fork" => {
-                self.send_active_op(Op::ForkSession);
+            "/resume" | "/sessions" | "/session" => {
+                if !arg.is_empty() {
+                    return Some(
+                        self.update(Message::ResumeSession(quack_protocol::SessionId(
+                            arg.to_owned(),
+                        ))),
+                    );
+                }
+                self.send_active_op(Op::ListSessions);
+                self.rail_tab = RailTab::Projects;
+                if self.window_width <= 960.0 {
+                    self.left_drawer_open = true;
+                }
+                self.show_toast("Refreshed saved jobs in left rail".to_owned());
                 Some(Task::none())
             }
-            "/worktree" => {
+            "/fork" => {
+                let mut toks = arg.split_whitespace();
+                if toks.next() == Some("--worktree") {
+                    let rest = toks.collect::<Vec<_>>().join(" ");
+                    let name = (!rest.is_empty()).then_some(rest);
+                    self.send_active_op(Op::ForkWorktree { name });
+                    self.send_active_op(Op::ListSessions);
+                    return Some(Task::none());
+                }
+                self.send_active_op(Op::ForkSession {
+                    title: (!arg.is_empty()).then(|| arg.to_owned()),
+                });
+                self.send_active_op(Op::ListSessions);
+                Some(Task::none())
+            }
+            "/worktree" | "/wt" => {
                 let name = (!arg.is_empty()).then(|| arg.to_owned());
                 self.send_active_op(Op::ForkWorktree { name });
                 Some(Task::none())
             }
-            "/undo" => {
-                self.send_active_op(Op::Undo {
-                    checkpoint: None,
-                    force: false,
-                });
-                Some(Task::none())
+            "/title" => {
+                if arg.is_empty() {
+                    Some(self.update(Message::StartRename))
+                } else {
+                    self.send_active_op(Op::SetTitle {
+                        title: arg.to_owned(),
+                    });
+                    self.show_toast(format!("Renamed job to {arg}"));
+                    Some(Task::none())
+                }
             }
+            "/undo" => match arg {
+                "" => Some(self.update(Message::UndoLastEdit)),
+                "--force" | "-f" => {
+                    if let Some(s) = self.active_session_mut() {
+                        s.pending_restore = None;
+                        s.restore_conflicts.clear();
+                    }
+                    self.send_active_op(Op::Undo {
+                        checkpoint: None,
+                        force: true,
+                    });
+                    Some(Task::none())
+                }
+                _ => {
+                    self.show_toast("Usage: /undo [--force]".to_owned());
+                    Some(Task::none())
+                }
+            },
             "/reload" => {
                 self.send_active_op(Op::ReloadConfig);
                 Some(Task::none())
             }
+            "/trust" => {
+                let lower = arg.to_ascii_lowercase();
+                match lower.as_str() {
+                    "" => Some(self.open_modal(ModalKind::Trust)),
+                    "later" => Some(self.update(Message::DeferProjectTrust)),
+                    "trusted" | "settings-only" | "ignored" => {
+                        Some(self.update(Message::TrustProject(lower)))
+                    }
+                    _ => {
+                        self.show_toast(
+                            "Usage: /trust trusted | settings-only | ignored".to_owned(),
+                        );
+                        Some(Task::none())
+                    }
+                }
+            }
             "/export" => {
-                let format = if arg.eq_ignore_ascii_case("json") {
-                    ExportFormat::Json
-                } else {
-                    ExportFormat::Markdown
+                let (first, rest) = arg.split_once(char::is_whitespace).unwrap_or((arg, ""));
+                let unquote = |value: &str| {
+                    let value = value.trim();
+                    value
+                        .strip_prefix('"')
+                        .and_then(|v| v.strip_suffix('"'))
+                        .unwrap_or(value)
+                        .to_owned()
                 };
-                self.send_active_op(Op::Export { format, path: None });
-                Some(Task::none())
+                let (format, path) = match first.to_ascii_lowercase().as_str() {
+                    "json" => (ExportFormat::Json, unquote(rest)),
+                    "md" | "markdown" => (ExportFormat::Markdown, unquote(rest)),
+                    _ => {
+                        let path = unquote(arg);
+                        let format = if path.to_ascii_lowercase().ends_with(".json") {
+                            ExportFormat::Json
+                        } else {
+                            ExportFormat::Markdown
+                        };
+                        (format, path)
+                    }
+                };
+                if !path.is_empty() {
+                    self.send_active_op(Op::Export {
+                        format,
+                        path: Some(path),
+                    });
+                    Some(Task::none())
+                } else {
+                    Some(self.update(Message::ExportSession(format)))
+                }
             }
             "/theme" => {
-                self.theme_pref = match arg {
+                self.theme_pref = match arg.to_ascii_lowercase().as_str() {
                     "light" | "day" => ThemePreference::Light,
                     "dark" | "night" => ThemePreference::Dark,
                     "auto" | "system" => ThemePreference::System,
                     _ => self.theme_pref.cycle(),
                 };
+                self.preferences.theme = Some(self.theme_pref);
                 self.show_toast(format!("Theme: {}", self.theme_pref.label()));
                 Some(Task::none())
             }
-            "/thinking" => {
-                if let Some(s) = self.active_session_mut() {
-                    s.show_reasoning = match arg {
-                        "hide" | "hidden" => crate::session::ShowReasoningMode::Hidden,
-                        "show" | "expanded" => crate::session::ShowReasoningMode::Expanded,
-                        "collapsed" => crate::session::ShowReasoningMode::Collapsed,
-                        _ => s.show_reasoning.cycle(),
-                    };
+            "/thinking" | "/think" | "/reasoning" => {
+                let lower = arg.to_ascii_lowercase();
+                if lower.is_empty() {
+                    let has_efforts = self
+                        .active_session()
+                        .is_some_and(|s| !s.reasoning_efforts.is_empty());
+                    if has_efforts {
+                        return Some(self.update(Message::ToggleThinkingPicker));
+                    }
+                    return Some(self.update(Message::CycleShowReasoning));
+                }
+                match lower.as_str() {
+                    "hide" | "hidden" | "off" => {
+                        if let Some(s) = self.active_session_mut() {
+                            s.show_reasoning = crate::session::ShowReasoningMode::Hidden;
+                        }
+                        self.show_toast("Field thoughts: hidden".to_owned());
+                    }
+                    "show" | "expanded" | "on" => {
+                        if let Some(s) = self.active_session_mut() {
+                            s.show_reasoning = crate::session::ShowReasoningMode::Expanded;
+                        }
+                        self.show_toast("Field thoughts: expanded".to_owned());
+                    }
+                    "collapsed" => {
+                        if let Some(s) = self.active_session_mut() {
+                            s.show_reasoning = crate::session::ShowReasoningMode::Collapsed;
+                        }
+                        self.show_toast("Field thoughts: collapsed".to_owned());
+                    }
+                    "default" => {
+                        return Some(self.update(Message::SetReasoningEffort(None)));
+                    }
+                    _ => {
+                        let effort = lower
+                            .strip_prefix("level ")
+                            .map(str::trim)
+                            .unwrap_or(&lower)
+                            .to_owned();
+                        if !effort.is_empty() {
+                            return Some(self.update(Message::SetReasoningEffort(Some(effort))));
+                        }
+                    }
                 }
                 Some(Task::none())
             }
-            "/help" => Some(self.open_modal(ModalKind::Palette)),
+            "/update" => Some(self.update(Message::CheckUpdates)),
+            "/keys" => Some(self.open_modal(ModalKind::Keys)),
+            "/help" | "/?" => Some(self.open_modal(ModalKind::Palette)),
+            "/quit" | "/exit" => {
+                Some(window::oldest().and_then(|id| Task::done(Message::WindowCloseRequested(id))))
+            }
             _ => None,
         }
     }
@@ -2360,6 +3792,14 @@ impl QuackApp {
             PaletteAction::ForkWorktree => self.update(Message::ForkWorktree),
             PaletteAction::TryAnotherModel => self.update(Message::TryAnotherModel),
             PaletteAction::CompactContext => self.update(Message::CompactContext),
+            PaletteAction::PruneContext => self.update(Message::PruneContext(None)),
+            PaletteAction::ProbeToolCalling => {
+                let task = self.open_modal(ModalKind::Models);
+                self.send_active_op(Op::ProbeToolCalling);
+                task
+            }
+            PaletteAction::CheckUpdates => self.update(Message::CheckUpdates),
+            PaletteAction::InitInstructions => self.update(Message::InitInstructions),
             PaletteAction::UndoLast => self.update(Message::UndoLastEdit),
             PaletteAction::ToggleWorkMode => {
                 let next = match self.active_session().map(|s| s.work_mode) {
@@ -2383,6 +3823,7 @@ impl QuackApp {
             PaletteAction::ExportMarkdown => {
                 self.update(Message::ExportSession(ExportFormat::Markdown))
             }
+            PaletteAction::ExportJson => self.update(Message::ExportSession(ExportFormat::Json)),
             PaletteAction::CopyLastReply => {
                 if let Some(reply) = self
                     .active_session()
@@ -2413,10 +3854,68 @@ impl QuackApp {
             PaletteAction::ZoomOut => self.update(Message::AdjustUiScale(-0.05)),
             PaletteAction::ResetZoom => self.update(Message::ResetUiScale),
             PaletteAction::OpenFolder => self.update(Message::PickFolder),
+            PaletteAction::SwitchTab(tab) => self.update(Message::SelectTab(tab)),
+            PaletteAction::InsertComposerText(text) => {
+                if let Some(s) = self.active_session_mut() {
+                    s.set_draft_text(&text);
+                }
+                self.focus_composer_if_ready()
+            }
+            PaletteAction::RunSlash(raw) => {
+                if let Some(task) = self.try_handle_slash_command(&raw) {
+                    task
+                } else {
+                    self.send_user_text_turn(raw)
+                }
+            }
         }
     }
 
     fn handle_key(&mut self, key: keyboard::Key, modifiers: keyboard::Modifiers) -> Task<Message> {
+        // Command Palette keyboard navigation (Up / Down).
+        if self.active_modal == Some(ModalKind::Palette)
+            && !modifiers.command()
+            && !modifiers.alt()
+            && !modifiers.control()
+        {
+            match &key {
+                keyboard::Key::Named(keyboard::key::Named::ArrowDown) => {
+                    if let Some(active) = self.active_session() {
+                        let len =
+                            palette_entries(active, &self.sessions, &self.forms.palette_query)
+                                .len();
+                        if len > 0 {
+                            self.forms.palette_selected = (self.forms.palette_selected + 1) % len;
+                            return scroll_to_child(
+                                views::modals::PALETTE_RESULTS_ID,
+                                views::modals::palette_row_id(self.forms.palette_selected),
+                                true,
+                            );
+                        }
+                    }
+                    return Task::none();
+                }
+                keyboard::Key::Named(keyboard::key::Named::ArrowUp) => {
+                    if let Some(active) = self.active_session() {
+                        let len =
+                            palette_entries(active, &self.sessions, &self.forms.palette_query)
+                                .len();
+                        if len > 0 {
+                            let cur = self.forms.palette_selected.min(len - 1);
+                            self.forms.palette_selected = (cur + len - 1) % len;
+                            return scroll_to_child(
+                                views::modals::PALETTE_RESULTS_ID,
+                                views::modals::palette_row_id(self.forms.palette_selected),
+                                true,
+                            );
+                        }
+                    }
+                    return Task::none();
+                }
+                _ => {}
+            }
+        }
+
         // Ctrl/Cmd + = / - / 0 adjusts UI text scale.
         if modifiers.command() {
             match &key {
@@ -2438,8 +3937,7 @@ impl QuackApp {
         {
             if self.active_session().is_some_and(|s| s.trust.is_none()) {
                 if self.active_modal == Some(ModalKind::Palette) {
-                    self.active_modal = None;
-                    return self.focus_composer_if_ready();
+                    return self.update(Message::CloseModal);
                 } else {
                     return self.open_modal(ModalKind::Palette);
                 }
@@ -2527,9 +4025,8 @@ impl QuackApp {
                 return self.focus_composer_if_ready();
             }
             if self.active_modal.is_some() {
-                self.active_modal = None;
                 self.last_esc_at = None;
-                return self.focus_composer_if_ready();
+                return self.update(Message::CloseModal);
             }
             if self.forms.approvals_picker_open {
                 self.forms.approvals_picker_open = false;
@@ -2547,9 +4044,8 @@ impl QuackApp {
                 return self.focus_composer_if_ready();
             }
             if self.active_session().is_some_and(SessionState::is_busy) {
-                self.send_active_op(Op::Interrupt);
                 self.last_esc_at = None;
-                return self.focus_composer_if_ready();
+                return self.update(Message::InterruptTurn);
             }
             let now = Instant::now();
             if let Some(prev) = self.last_esc_at
@@ -2576,6 +4072,70 @@ fn snap_transcript_end() -> Task<Message> {
         views::transcript::TRANSCRIPT_SCROLL_ID,
         scrollable::RelativeOffset::END,
     )
+}
+
+struct ScrollToChild {
+    scroll_id: iced::advanced::widget::Id,
+    child_id: iced::advanced::widget::Id,
+    viewport: Option<(f32, f32, f32)>,
+    offset: Option<f32>,
+    keep_visible: bool,
+}
+
+fn scroll_to_child(scroll_id: &'static str, child_id: String, keep_visible: bool) -> Task<Message> {
+    iced::advanced::widget::operate(ScrollToChild {
+        scroll_id: scroll_id.into(),
+        child_id: child_id.into(),
+        viewport: None,
+        offset: None,
+        keep_visible,
+    })
+    .then(move |y| operation::scroll_to(scroll_id, scrollable::AbsoluteOffset { x: 0.0, y }))
+}
+
+impl iced::advanced::widget::Operation<f32> for ScrollToChild {
+    fn traverse(
+        &mut self,
+        operate: &mut dyn FnMut(&mut dyn iced::advanced::widget::Operation<f32>),
+    ) {
+        if self.offset.is_none() {
+            operate(self);
+        }
+    }
+
+    fn scrollable(
+        &mut self,
+        id: Option<&iced::advanced::widget::Id>,
+        viewport: iced::Rectangle,
+        content: iced::Rectangle,
+        translation: iced::Vector,
+        _: &mut dyn iced::advanced::widget::operation::Scrollable,
+    ) {
+        if id == Some(&self.scroll_id) {
+            self.viewport = Some((content.y, translation.y, viewport.height));
+        }
+    }
+
+    fn container(&mut self, id: Option<&iced::advanced::widget::Id>, bounds: iced::Rectangle) {
+        if id == Some(&self.child_id)
+            && let Some((top, current, height)) = self.viewport
+        {
+            let start = (bounds.y - top).max(0.0);
+            let end = start + bounds.height;
+            self.offset = if !self.keep_visible || start < current {
+                Some(start)
+            } else if end > current + height {
+                Some(end - height)
+            } else {
+                None
+            };
+        }
+    }
+
+    fn finish(&self) -> iced::advanced::widget::operation::Outcome<f32> {
+        use iced::advanced::widget::operation::Outcome;
+        self.offset.map_or(Outcome::None, Outcome::Some)
+    }
 }
 
 fn focus_composer() -> Task<Message> {

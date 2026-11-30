@@ -8,7 +8,7 @@
 //! sub-agent inspector), Doctor, Instructions, Profiles, and Rewind.
 
 use iced::widget::{
-    button, center, column, container, mouse_area, opaque, row, scrollable, space, text,
+    button, center, column, container, mouse_area, opaque, pick_list, row, scrollable, space, text,
     text_editor, text_input, toggler,
 };
 use iced::{Alignment, Background, Element, Fill, Length, Theme};
@@ -17,17 +17,21 @@ use quack_protocol::{
 };
 
 use crate::AppInfo;
-use crate::appinfo::{EgressEndpoint, SettingRowView};
+use crate::appinfo::{EgressEndpoint, SettingControl, SettingRowView};
 use crate::assets::fonts;
+use crate::commands::palette_entries;
 use crate::domain::{
     DiffLineKind, SettingsSection, TimeSliceKind, classify_setting_section, compact_tokens,
     compute_spark_details, compute_time_breakdown, format_duration_ms, format_usd,
     split_diff_lines,
 };
+use crate::hooks_ui::{
+    HookSecretMode, HookSetupState, McpBindingKind, field_choices, field_visible, format_key_source,
+};
 use crate::icons;
 use crate::messages::{
-    DiffViewMode, EgressTab, MemoryEditorTab, MemoryField, MemoryScopeFilter, Message, ModalKind,
-    PaletteAction, StatsTab, UiForms,
+    DiagSeverityFilter, DiffViewMode, EgressTab, MemoryEditorTab, MemoryField, MemoryScopeFilter,
+    Message, ModalKind, StatsTab, UiForms,
 };
 use crate::session::SessionState;
 use crate::theme::{self, NoticeTone, ThemePreference, Tokens};
@@ -35,15 +39,40 @@ use crate::widgets::markdown::CodeHighlights;
 use crate::widgets::{
     badge,
     canvas::{context_gauge, meter_bar, usage_sparkline},
-    hairline, kicker, status_dot,
+    hairline, kbd_chip, kicker, status_dot,
 };
 
 pub const MODELS_SEARCH_ID: &str = "quack-models-search";
 pub const PALETTE_SEARCH_ID: &str = "quack-palette-search";
+pub const PALETTE_RESULTS_ID: &str = "quack-palette-results";
+pub const PROVIDER_KEY_ID: &str = "quack-provider-key";
+pub const DIFF_SCROLL_ID: &str = "quack-diff";
 
+pub fn diff_hunk_id(index: usize) -> String {
+    format!("quack-diff-hunk-{index}")
+}
+
+pub fn palette_row_id(index: usize) -> String {
+    format!("quack-palette-result-{index}")
+}
+
+#[derive(Clone, PartialEq)]
+struct HunkChoice {
+    index: usize,
+    label: String,
+}
+
+impl std::fmt::Display for HunkChoice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} · {}", self.index + 1, self.label)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn view<'a>(
     modal: &'a ModalKind,
     session: &'a SessionState,
+    sessions: &'a [SessionState],
     forms: &'a UiForms,
     highlights: &'a CodeHighlights,
     theme_pref: ThemePreference,
@@ -70,7 +99,11 @@ pub fn view<'a>(
             860.0,
             diff_body(session, path, forms, t),
         ),
-        ModalKind::Palette => ("Command Palette", 580.0, palette_body(session, forms, t)),
+        ModalKind::Palette => (
+            "Command Palette",
+            620.0,
+            palette_body(session, sessions, forms, t),
+        ),
         ModalKind::Memory => (
             "Shared Memory Notes",
             820.0,
@@ -81,15 +114,23 @@ pub fn view<'a>(
             880.0,
             settings_body(session, forms, theme_pref, ui_scale, t),
         ),
-        ModalKind::Diagnostics => ("LSP Diagnostics", 720.0, diagnostics_body(session, t)),
-        ModalKind::Tasks => ("Sub-Agent Runs", 820.0, tasks_body(session, forms, t)),
+        ModalKind::Diagnostics => (
+            "LSP Diagnostics",
+            720.0,
+            diagnostics_body(session, forms, t),
+        ),
+        ModalKind::Tasks => (
+            "Sub-Agent Runs",
+            820.0,
+            tasks_body(session, forms, highlights, theme, t),
+        ),
         ModalKind::Doctor => ("Environment Doctor", 680.0, doctor_body(session, t)),
         ModalKind::Instructions => (
             "Loaded Instruction Files",
             700.0,
-            instructions_body(session, t),
+            instructions_body(session, forms, t),
         ),
-        ModalKind::Profiles => ("Model Profiles", 700.0, profiles_body(session, t)),
+        ModalKind::Profiles => ("Model Profiles", 700.0, profiles_body(session, forms, t)),
         ModalKind::Rewind => (
             "Rewind Conversation & Files",
             680.0,
@@ -100,6 +141,16 @@ pub fn view<'a>(
             680.0,
             compat_body(session, t),
         ),
+        ModalKind::Keys => ("Keyboard Shortcuts", 640.0, keys_body(t)),
+        ModalKind::HookSetup => (
+            "Configure Hook Connections",
+            860.0,
+            hook_setup_body(&forms.hook_setup, t),
+        ),
+        ModalKind::ProviderKey { id } => {
+            ("Provider API Key", 500.0, provider_key_body(id, forms, t))
+        }
+        ModalKind::Trust => ("Workspace Trust", 580.0, trust_body(session, t)),
     };
 
     let header = row![
@@ -135,6 +186,71 @@ pub fn view<'a>(
         )
         .on_press(Message::CloseModal),
     )
+}
+
+fn provider_key_body<'a>(id: &'a str, forms: &'a UiForms, t: Tokens) -> Element<'a, Message> {
+    let key = forms
+        .service_keys
+        .get(id)
+        .map(String::as_str)
+        .unwrap_or_default();
+    let save = Message::SaveServiceKey(id.to_owned());
+    column![
+        text(id).font(fonts::MONO).size(14).color(t.sky_ink),
+        text_input("API key", key)
+            .id(PROVIDER_KEY_ID)
+            .secure(true)
+            .font(fonts::MONO)
+            .size(14)
+            .padding([6, 10])
+            .style(theme::field_input)
+            .on_input(move |key| Message::ServiceKeyChanged(id.to_owned(), key))
+            .on_submit(save.clone()),
+        button(text("Save key").font(fonts::UI_MEDIUM).size(14))
+            .padding([5, 10])
+            .style(theme::btn_primary)
+            .on_press_maybe((!key.trim().is_empty()).then_some(save)),
+    ]
+    .spacing(8)
+    .into()
+}
+
+fn trust_body<'a>(session: &'a SessionState, t: Tokens) -> Element<'a, Message> {
+    let mut body = column![].spacing(8);
+    if let Some(info) = &session.info {
+        body = body.push(
+            text(&info.paths.project)
+                .font(fonts::MONO)
+                .size(14)
+                .color(t.sky_ink),
+        );
+        body = body.push(
+            text(format!("Project config · {}", info.project_status))
+                .font(fonts::UI)
+                .size(14)
+                .color(t.ink_2),
+        );
+    }
+    body = body.push(
+        text("Project files can configure MCP servers, hooks and tool permissions.")
+            .font(fonts::UI)
+            .size(14)
+            .color(t.ink_2),
+    );
+    let mut decisions = row![].spacing(8);
+    for (decision, label) in [
+        ("trusted", "Trust project"),
+        ("settings-only", "Settings only"),
+        ("ignored", "Ignore .quack/"),
+    ] {
+        decisions = decisions.push(
+            button(text(label).font(fonts::UI_MEDIUM).size(14))
+                .padding([5, 10])
+                .style(theme::btn_default)
+                .on_press(Message::TrustProject(decision.to_owned())),
+        );
+    }
+    body.push(decisions).into()
 }
 
 // ---------------------------------------------------------------------------
@@ -239,14 +355,29 @@ fn models_body<'a>(
     if let Some(probe) = &session.tool_probe {
         let mut pcol = column![
             text(format!(
-                "Tool probe for {}: {} (recommended: {})",
-                probe.model, probe.summary, probe.recommended_mode
+                "Tool probe for {} · {}",
+                probe.model, probe.summary
             ))
             .font(fonts::UI_SEMIBOLD)
             .size(14)
             .color(t.sky_ink),
+            text(format!(
+                "Configured {} · Recommended {}",
+                probe.configured_mode, probe.recommended_mode
+            ))
+            .font(fonts::MONO)
+            .size(13)
+            .color(t.ink_2),
         ]
         .spacing(4);
+        if let Some(format) = &probe.recommended_text_format {
+            pcol = pcol.push(
+                text(format!("Recommended text format · {format}"))
+                    .font(fonts::MONO)
+                    .size(13)
+                    .color(t.ink_2),
+            );
+        }
         for case in &probe.cases {
             pcol = pcol.push(
                 text(format!(
@@ -392,7 +523,7 @@ fn models_body<'a>(
                             .style(theme::btn_ghost)
                             .on_press_maybe((!default_locked).then_some(Message::SaveModelRole {
                                 key: "model.default".to_owned(),
-                                value: full_def,
+                                value: full_def.clone(),
                                 scope: write_scope,
                             })),
                         button(text("Small").font(fonts::UI).size(12.5))
@@ -403,6 +534,15 @@ fn models_body<'a>(
                                 value: full_small,
                                 scope: write_scope,
                             })),
+                        button(text("Both").font(fonts::UI).size(12.5))
+                            .padding([4, 7])
+                            .style(theme::btn_ghost)
+                            .on_press_maybe((!default_locked && !small_locked).then_some(
+                                Message::SaveModelBothRoles {
+                                    value: full_def,
+                                    scope: write_scope,
+                                }
+                            )),
                         button(text("Planner").font(fonts::UI).size(12.5))
                             .padding([4, 7])
                             .style(theme::btn_ghost)
@@ -667,6 +807,11 @@ fn egress_body<'a>(
         .padding([6, 14])
         .style(theme::btn_pill(forms.egress_tab == EgressTab::Ledger))
         .on_press(Message::SetEgressTab(EgressTab::Ledger)),
+        space::horizontal(),
+        button(text("Check for updates").font(fonts::UI_MEDIUM).size(13))
+            .padding([6, 10])
+            .style(theme::btn_default)
+            .on_press(Message::CheckUpdates),
     ]
     .spacing(8);
 
@@ -676,6 +821,25 @@ fn egress_body<'a>(
             if let Some(info) = &session.info {
                 let eg = &info.egress;
                 let sb = &info.sandbox;
+                let scope = forms.settings_scope();
+                list = list.push(
+                    row![
+                        text("Save policy to")
+                            .font(fonts::UI_MEDIUM)
+                            .size(14)
+                            .color(t.ink_2),
+                        button(text("User").font(fonts::UI).size(13))
+                            .padding([4, 9])
+                            .style(theme::btn_pill(scope == WriteScope::User))
+                            .on_press(Message::SettingsScopeChanged(WriteScope::User)),
+                        button(text("Project").font(fonts::UI).size(13))
+                            .padding([4, 9])
+                            .style(theme::btn_pill(scope == WriteScope::Project))
+                            .on_press(Message::SettingsScopeChanged(WriteScope::Project)),
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center),
+                );
 
                 list = list.push(
                     container(
@@ -711,6 +875,7 @@ fn egress_body<'a>(
                     row![
                         for_guard_btn("ask", &eg.secret_guard),
                         for_guard_btn("redact", &eg.secret_guard),
+                        for_guard_btn("block", &eg.secret_guard),
                         for_guard_btn("off", &eg.secret_guard),
                     ]
                     .spacing(6),
@@ -785,7 +950,26 @@ fn egress_body<'a>(
                 list = list.push(
                     container(
                         column![
-                            kicker("OS SANDBOX", t.sky_ink),
+                            row![
+                                kicker("OS SANDBOX", t.sky_ink),
+                                space::horizontal(),
+                                button(
+                                    text(if session.sandbox_off {
+                                        "Enable sandbox"
+                                    } else {
+                                        "Disable sandbox"
+                                    })
+                                    .font(fonts::UI)
+                                    .size(13)
+                                )
+                                .padding([4, 9])
+                                .style(theme::btn_default)
+                                .on_press_maybe(
+                                    (!sb.locked && sb.os_supported)
+                                        .then_some(Message::ToggleSandbox)
+                                ),
+                            ]
+                            .align_y(Alignment::Center),
                             text(format!("Mode: {} · {}", sb.mode, sb.status_detail))
                                 .font(fonts::MONO)
                                 .size(13.5)
@@ -808,6 +992,12 @@ fn egress_body<'a>(
                         list = list.push(endpoint_row(ep, t));
                     }
                 }
+                if !eg.egress_allow.is_empty() {
+                    list = list.push(kicker("ALLOWED HOSTS", t.ink_3));
+                    for host in &eg.egress_allow {
+                        list = list.push(text(host).font(fonts::MONO).size(13.5).color(t.ink_2));
+                    }
+                }
             }
             scrollable(list)
                 .height(Length::Fixed(440.0))
@@ -822,6 +1012,10 @@ fn egress_body<'a>(
                 stat_tile("Remote", st.remote_requests.to_string(), t),
                 stat_tile("Redacted", st.redacted_count.to_string(), t),
                 stat_tile("Blocked", st.blocked_count.to_string(), t),
+                button(text("Refresh").font(fonts::UI_MEDIUM).size(13))
+                    .padding([5, 9])
+                    .style(theme::btn_default)
+                    .on_press(Message::RefreshEgress),
             ]
             .spacing(8);
 
@@ -837,38 +1031,55 @@ fn egress_body<'a>(
                     EgressKind::BlockedEgress => "blocked",
                 };
                 let blocked = entry.blocked_reason.is_some();
-                list = list.push(
-                    container(
-                        row![
-                            badge(
-                                kind_label,
-                                if blocked { t.fail_soft } else { t.bg_soft },
-                                if blocked { t.fail } else { t.rule_soft },
-                                if blocked { t.fail } else { t.ink_2 },
-                                true,
-                            ),
-                            text(format!("{}{}", entry.host, entry.path))
-                                .font(fonts::MONO)
-                                .size(13)
-                                .color(t.ink)
-                                .width(Fill)
-                                .wrapping(text::Wrapping::None),
-                            text(
-                                entry
-                                    .status
-                                    .map(|s| s.to_string())
-                                    .unwrap_or_else(|| "—".to_owned())
-                            )
+                let mut transaction = column![
+                    row![
+                        badge(
+                            kind_label,
+                            if blocked { t.fail_soft } else { t.bg_soft },
+                            if blocked { t.fail } else { t.rule_soft },
+                            if blocked { t.fail } else { t.ink_2 },
+                            true,
+                        ),
+                        text(format!("{}{}", entry.host, entry.path))
                             .font(fonts::MONO)
                             .size(13)
-                            .color(t.ink_3),
-                        ]
-                        .spacing(8)
-                        .align_y(Alignment::Center),
-                    )
-                    .padding([6, 10])
-                    .width(Fill)
-                    .style(theme::tool_card),
+                            .color(t.ink)
+                            .width(Fill)
+                            .wrapping(text::Wrapping::WordOrGlyph),
+                        text(
+                            entry
+                                .status
+                                .map(|s| s.to_string())
+                                .unwrap_or_else(|| "—".to_owned())
+                        )
+                        .font(fonts::MONO)
+                        .size(13)
+                        .color(t.ink_3),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+                    text(format!(
+                        "{} · {} · {} B sent · {} B received · {} redactions",
+                        quack_store::time::rfc3339(entry.timestamp_ms / 1000),
+                        entry.protocol,
+                        entry.bytes_sent,
+                        entry.bytes_received,
+                        entry.redactions,
+                    ))
+                    .font(fonts::MONO)
+                    .size(12)
+                    .color(t.ink_3),
+                ]
+                .spacing(4);
+                if let Some(reason) = &entry.blocked_reason {
+                    transaction =
+                        transaction.push(text(reason).font(fonts::UI).size(13).color(t.fail));
+                }
+                list = list.push(
+                    container(transaction)
+                        .padding([6, 10])
+                        .width(Fill)
+                        .style(theme::tool_card),
                 );
             }
             if session.egress_entries.is_empty() {
@@ -890,7 +1101,11 @@ fn egress_body<'a>(
         }
     };
 
-    column![tabs, body].spacing(12).width(Fill).into()
+    let mut content = column![tabs].spacing(10).width(Fill);
+    if let Some(status) = &session.update_status {
+        content = content.push(text(status).font(fonts::UI).size(13).color(t.ink_2));
+    }
+    content.push(body).into()
 }
 
 fn flag_badge<'a>(label: &'a str, on: bool, t: Tokens) -> Element<'a, Message> {
@@ -1373,70 +1588,102 @@ fn diff_body<'a>(
         }
     }
 
+    let hunks: Vec<_> = edit
+        .sections
+        .iter()
+        .flat_map(|section| &section.hunks)
+        .collect();
     let mut diff_col = column![].spacing(4).width(Fill);
-    for section in &edit.sections {
-        for hunk in &section.hunks {
-            diff_col = diff_col.push(
-                container(text(&hunk.header).font(fonts::MONO).size(13).color(t.ink_3))
-                    .padding([4, 8])
-                    .width(Fill)
-                    .style(theme::soft_card),
-            );
-            match forms.diff_mode {
-                DiffViewMode::Inline => {
-                    for line in &hunk.lines {
-                        let (sign, bg, fg) = match line.kind {
-                            DiffLineKind::Add => ("+", Some(t.add_wash()), t.ok),
-                            DiffLineKind::Remove => ("−", Some(t.del_wash()), t.fail),
-                            DiffLineKind::Context => (" ", None, t.ink_2),
-                        };
-                        let lno = line
-                            .before
-                            .map(|n| format!("{n:>4}"))
-                            .unwrap_or_else(|| "    ".to_owned());
-                        let rno = line
-                            .after
-                            .map(|n| format!("{n:>4}"))
-                            .unwrap_or_else(|| "    ".to_owned());
-                        diff_col =
-                            diff_col.push(
-                                container(
-                                    row![
-                                        text(format!("{lno} {rno}"))
-                                            .font(fonts::MONO)
-                                            .size(12.5)
-                                            .color(t.ink_3),
-                                        text(sign).font(fonts::MONO_BOLD).size(13.5).color(fg),
-                                        text(&line.text).font(fonts::MONO).size(13.5).color(fg),
-                                    ]
-                                    .spacing(8),
-                                )
-                                .padding([1, 8])
-                                .width(Fill)
-                                .style(move |_theme: &Theme| container::Style {
-                                    background: bg.map(Background::Color),
-                                    ..Default::default()
-                                }),
-                            );
-                    }
+    for (index, hunk) in hunks.iter().enumerate() {
+        diff_col = diff_col.push(
+            container(text(&hunk.header).font(fonts::MONO).size(13).color(t.ink_3))
+                .id(diff_hunk_id(index))
+                .padding([4, 8])
+                .width(Fill)
+                .style(theme::soft_card),
+        );
+        match forms.diff_mode {
+            DiffViewMode::Inline => {
+                for line in &hunk.lines {
+                    let (sign, bg, fg) = match line.kind {
+                        DiffLineKind::Add => ("+", Some(t.add_wash()), t.ok),
+                        DiffLineKind::Remove => ("−", Some(t.del_wash()), t.fail),
+                        DiffLineKind::Context => (" ", None, t.ink_2),
+                    };
+                    let lno = line
+                        .before
+                        .map(|n| format!("{n:>4}"))
+                        .unwrap_or_else(|| "    ".to_owned());
+                    let rno = line
+                        .after
+                        .map(|n| format!("{n:>4}"))
+                        .unwrap_or_else(|| "    ".to_owned());
+                    diff_col = diff_col.push(
+                        container(
+                            row![
+                                text(format!("{lno} {rno}"))
+                                    .font(fonts::MONO)
+                                    .size(12.5)
+                                    .color(t.ink_3),
+                                text(sign).font(fonts::MONO_BOLD).size(13.5).color(fg),
+                                text(&line.text).font(fonts::MONO).size(13.5).color(fg),
+                            ]
+                            .spacing(8),
+                        )
+                        .padding([1, 8])
+                        .width(Fill)
+                        .style(move |_theme: &Theme| container::Style {
+                            background: bg.map(Background::Color),
+                            ..Default::default()
+                        }),
+                    );
                 }
-                DiffViewMode::SideBySide => {
-                    for pair in split_diff_lines(&hunk.lines) {
-                        let left_cell = diff_half_cell(pair.left.as_ref(), true, t);
-                        let right_cell = diff_half_cell(pair.right.as_ref(), false, t);
-                        diff_col =
-                            diff_col.push(row![left_cell, right_cell].spacing(4).width(Fill));
-                    }
+            }
+            DiffViewMode::SideBySide => {
+                for pair in split_diff_lines(&hunk.lines) {
+                    let left_cell = diff_half_cell(pair.left.as_ref(), true, t);
+                    let right_cell = diff_half_cell(pair.right.as_ref(), false, t);
+                    diff_col = diff_col.push(row![left_cell, right_cell].spacing(4).width(Fill));
                 }
             }
         }
     }
 
+    let hunk_picker = pick_list(
+        hunks
+            .iter()
+            .enumerate()
+            .map(|(index, hunk)| HunkChoice {
+                index,
+                label: hunk.header.clone(),
+            })
+            .collect::<Vec<_>>(),
+        None::<HunkChoice>,
+        |hunk| Message::JumpToDiffHunk(hunk.index),
+    )
+    .placeholder("Jump to hunk…")
+    .font(fonts::MONO)
+    .text_size(13);
     column![
         top,
         scrollable(diff_col)
+            .id(DIFF_SCROLL_ID)
             .height(Length::Fixed(460.0))
             .style(theme::scrollable_paper),
+        row![
+            hunk_picker,
+            space::horizontal(),
+            button(text("Reveal in folder").font(fonts::UI).size(13))
+                .padding([4, 8])
+                .style(theme::btn_default)
+                .on_press(Message::RevealFile(path.to_owned(), false)),
+            button(text("Open file").font(fonts::UI).size(13))
+                .padding([4, 8])
+                .style(theme::btn_default)
+                .on_press(Message::RevealFile(path.to_owned(), true)),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center),
     ]
     .spacing(10)
     .width(Fill)
@@ -1485,227 +1732,174 @@ fn diff_half_cell<'a>(
 
 fn palette_body<'a>(
     session: &'a SessionState,
+    sessions: &'a [SessionState],
     forms: &'a UiForms,
     t: Tokens,
 ) -> Element<'a, Message> {
-    let q = forms.palette_query.trim().to_ascii_lowercase();
-    let mut entries: Vec<(&str, &str, PaletteAction)> = vec![
-        (
-            "Switch model",
-            "Choose model or set default / small / planner",
-            PaletteAction::OpenModal(ModalKind::Models),
-        ),
-        (
-            "Try another model (fork & switch)",
-            "Fork this session and pick a different model",
-            PaletteAction::TryAnotherModel,
-        ),
-        (
-            "Inspect context window",
-            "View cached prefix, prune tail, or compact",
-            PaletteAction::OpenModal(ModalKind::Context),
-        ),
-        (
-            "Compact context now",
-            "Summarize older turns into a carry",
-            PaletteAction::CompactContext,
-        ),
-        (
-            "Network boundary & Secret Shield",
-            "Inspect egress ledger, Secret Shield, and offline mode",
-            PaletteAction::OpenModal(ModalKind::Egress),
-        ),
-        (
-            "Session telemetry & stats",
-            "Cost, 3-band sparkline, timings & tools",
-            PaletteAction::OpenModal(ModalKind::Stats),
-        ),
-        (
-            "Shared memory notes",
-            "View, create, or edit persistent notes",
-            PaletteAction::OpenModal(ModalKind::Memory),
-        ),
-        (
-            "Settings",
-            "Paths, bundles, MCP servers, hooks, zoom & TOML",
-            PaletteAction::OpenModal(ModalKind::Settings),
-        ),
-        (
-            "Providers & local servers",
-            "Scan localhost, set keys, or configure HTTP/proxy",
-            PaletteAction::OpenSetup,
-        ),
-        (
-            "New job",
-            "Start a fresh session in this project",
-            PaletteAction::NewJob,
-        ),
-        (
-            "Branch conversation",
-            "Fork this conversation into a copy",
-            PaletteAction::ForkSession,
-        ),
-        (
-            "Fork into git worktree",
-            "Create a new branch worktree and open it",
-            PaletteAction::ForkWorktree,
-        ),
-        (
-            "Toggle Plan / Edit mode",
-            "Switch work mode (Shift+Tab)",
-            PaletteAction::ToggleWorkMode,
-        ),
-        (
-            "Toggle Ask / Allow approvals",
-            "Switch approval policy (Ctrl+Y)",
-            PaletteAction::ToggleApprovalPolicy,
-        ),
-        (
-            "Toggle YOLO mode",
-            "Auto-approve edits and commands without the OS sandbox (Plan & deny rules still apply)",
-            PaletteAction::ToggleYolo,
-        ),
-        (
-            "Toggle OS sandbox",
-            "Turn shell command sandbox on or off for this session",
-            PaletteAction::ToggleSandbox,
-        ),
-        (
-            "Cycle Field Thoughts visibility",
-            "Hidden / Collapsed / Expanded (Ctrl+T)",
-            PaletteAction::CycleReasoning,
-        ),
-        (
-            "Rewind conversation or files",
-            "Restore to an earlier prompt checkpoint (Esc Esc)",
-            PaletteAction::OpenModal(ModalKind::Rewind),
-        ),
-        (
-            "Undo last file edit",
-            "Revert files changed by the last edit call",
-            PaletteAction::UndoLast,
-        ),
-        (
-            "Copy last assistant reply",
-            "Copy the latest full Markdown reply (/copy)",
-            PaletteAction::CopyLastReply,
-        ),
-        (
-            "Copy last code block",
-            "Copy the last fenced code block (/copy code)",
-            PaletteAction::CopyLastCode,
-        ),
-        (
-            "Sub-agent runs",
-            "Inspect background agent traces & reports",
-            PaletteAction::OpenModal(ModalKind::Tasks),
-        ),
-        (
-            "LSP diagnostics",
-            "Review language server errors and warnings",
-            PaletteAction::OpenModal(ModalKind::Diagnostics),
-        ),
-        (
-            "Model profiles",
-            "Inspect or override prompt profile",
-            PaletteAction::OpenModal(ModalKind::Profiles),
-        ),
-        (
-            "Loaded instructions",
-            "Inspect AGENTS.md files seen by the model",
-            PaletteAction::OpenModal(ModalKind::Instructions),
-        ),
-        (
-            "Environment doctor",
-            "Run config and runtime diagnostics",
-            PaletteAction::OpenModal(ModalKind::Doctor),
-        ),
-        (
-            "Reload configuration",
-            "Re-read TOML layers and rebuild session",
-            PaletteAction::ReloadConfig,
-        ),
-        (
-            "Export field notes (Markdown)",
-            "Write transcript to a markdown file",
-            PaletteAction::ExportMarkdown,
-        ),
-        (
-            "Cycle Day / Night / Auto theme",
-            "Switch survey color palette",
-            PaletteAction::CycleTheme,
-        ),
-        (
-            "Increase UI text scale",
-            "Zoom interface larger (Ctrl/Cmd + =)",
-            PaletteAction::ZoomIn,
-        ),
-        (
-            "Decrease UI text scale",
-            "Zoom interface smaller (Ctrl/Cmd + -)",
-            PaletteAction::ZoomOut,
-        ),
-        (
-            "Reset UI text scale",
-            "Reset interface zoom to 100% (Ctrl/Cmd + 0)",
-            PaletteAction::ResetZoom,
-        ),
-        (
-            "Open another project folder…",
-            "Pick a folder from disk",
-            PaletteAction::OpenFolder,
-        ),
-    ];
-
-    if !session.compat_folders.is_empty() {
-        entries.insert(
-            6,
-            (
-                "Import compatible folders",
-                "Load discovered skills/commands from other coding agents",
-                PaletteAction::OpenModal(ModalKind::Compat),
-            ),
-        );
-    }
+    let entries = palette_entries(session, sessions, &forms.palette_query);
+    let selected_idx = if entries.is_empty() {
+        0
+    } else {
+        forms.palette_selected.min(entries.len() - 1)
+    };
 
     let mut list = column![].spacing(4).width(Fill);
-    for (title, desc, action) in entries {
-        if !q.is_empty()
-            && !title.to_ascii_lowercase().contains(&q)
-            && !desc.to_ascii_lowercase().contains(&q)
-        {
-            continue;
-        }
+    if entries.is_empty() {
         list = list.push(
-            button(
-                column![
-                    text(title).font(fonts::UI_SEMIBOLD).size(14.5).color(t.ink),
-                    text(desc).font(fonts::UI).size(13).color(t.ink_3),
-                ]
-                .spacing(2),
-            )
-            .width(Fill)
-            .padding([8, 12])
-            .style(theme::btn_ghost)
-            .on_press(Message::RunPaletteAction(action)),
+            text("No matching commands, tabs, skills, or prompts.")
+                .font(fonts::PROSE_ITALIC)
+                .size(14.5)
+                .color(t.ink_3),
         );
+    } else {
+        for (idx, entry) in entries.into_iter().enumerate() {
+            let is_selected = idx == selected_idx;
+            let mut head = row![
+                text(entry.title)
+                    .font(fonts::UI_SEMIBOLD)
+                    .size(14.5)
+                    .color(if is_selected { t.duck_deep_ink } else { t.ink })
+                    .width(Fill),
+                badge(
+                    entry.category,
+                    if is_selected { t.duck_soft } else { t.bg_soft },
+                    if is_selected {
+                        t.duck_line
+                    } else {
+                        t.rule_soft
+                    },
+                    if is_selected { t.duck_ink } else { t.ink_3 },
+                    true,
+                ),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center);
+            if let Some(sc) = entry.shortcut {
+                head = head.push(kbd_chip(sc, is_selected, t));
+            }
+            let inner = column![
+                head,
+                text(entry.description)
+                    .font(fonts::UI)
+                    .size(12.5)
+                    .color(if is_selected {
+                        t.duck_deep_ink
+                    } else {
+                        t.ink_3
+                    })
+                    .width(Fill)
+                    .wrapping(text::Wrapping::WordOrGlyph),
+            ]
+            .spacing(2)
+            .width(Fill);
+
+            let btn: Element<'a, Message> = if is_selected {
+                button(inner)
+                    .width(Fill)
+                    .padding([8, 12])
+                    .style(theme::btn_pill(true))
+                    .on_press(Message::RunPaletteAction(entry.action))
+                    .into()
+            } else {
+                button(inner)
+                    .width(Fill)
+                    .padding([8, 12])
+                    .style(theme::btn_ghost)
+                    .on_press(Message::RunPaletteAction(entry.action))
+                    .into()
+            };
+            list = list.push(container(btn).id(palette_row_id(idx)));
+        }
     }
 
     column![
-        text_input("Type a command…", &forms.palette_query)
-            .id(PALETTE_SEARCH_ID)
-            .font(fonts::UI)
-            .size(15)
-            .padding([8, 12])
-            .style(theme::field_input)
-            .on_input(Message::PaletteQueryChanged),
+        text_input(
+            "Type a command, /slash args, skill, or workspace name…",
+            &forms.palette_query,
+        )
+        .id(PALETTE_SEARCH_ID)
+        .font(fonts::UI)
+        .size(15)
+        .padding([8, 12])
+        .style(theme::field_input)
+        .on_input(Message::PaletteQueryChanged)
+        .on_submit(Message::PaletteSubmit),
+        text("↑↓ navigate · Enter run · Esc close")
+            .font(fonts::MONO)
+            .size(11.5)
+            .color(t.ink_3),
         scrollable(list)
-            .height(Length::Fixed(420.0))
+            .id(PALETTE_RESULTS_ID)
+            .height(Length::Fixed(400.0))
             .style(theme::scrollable_paper),
     ]
-    .spacing(10)
+    .spacing(8)
     .width(Fill)
     .into()
+}
+
+fn keys_body<'a>(t: Tokens) -> Element<'a, Message> {
+    let shortcuts: &[(&str, &str)] = &[
+        ("Enter", "Send prompt (or queue follow-up while busy)"),
+        (
+            "Shift+Enter / Alt+Enter",
+            "Insert a new line in the composer",
+        ),
+        (
+            "Tab / Enter",
+            "Accept highlighted /command or @file#symbol suggestion",
+        ),
+        (
+            "↑ / ↓",
+            "Navigate composer suggestions or Command Palette entries",
+        ),
+        ("Alt+↑ / Alt+↓", "Step through workspace prompt history"),
+        ("Ctrl/Cmd+K", "Open or close Command Palette"),
+        ("Shift+Tab", "Toggle Plan / Edit work mode"),
+        ("Ctrl+Y", "Toggle Ask / Allow approval policy"),
+        (
+            "Ctrl+T",
+            "Cycle Field Thoughts visibility (collapsed / expanded / hidden)",
+        ),
+        ("Esc", "Dismiss modal/picker or interrupt an active turn"),
+        ("Esc Esc", "Double-tap Escape to open Rewind checkpoints"),
+        (
+            "Enter (on approval)",
+            "Approve once (or Redact & send on Secret Shield)",
+        ),
+        ("Esc (on approval)", "Deny pending approval"),
+        (
+            "Ctrl/Cmd + = / - / 0",
+            "Zoom UI scale in, out, or reset to 100%",
+        ),
+    ];
+
+    let mut list = column![].spacing(6).width(Fill);
+    for (keys, desc) in shortcuts {
+        list = list.push(
+            container(
+                row![
+                    kbd_chip(keys, false, t),
+                    text(*desc)
+                        .font(fonts::UI)
+                        .size(14)
+                        .color(t.ink)
+                        .width(Fill)
+                        .wrapping(text::Wrapping::WordOrGlyph),
+                ]
+                .spacing(12)
+                .align_y(Alignment::Center),
+            )
+            .padding([7, 10])
+            .width(Fill)
+            .style(theme::tool_card),
+        );
+    }
+
+    scrollable(list)
+        .height(Length::Fixed(440.0))
+        .style(theme::scrollable_paper)
+        .into()
 }
 
 // ---------------------------------------------------------------------------
@@ -2061,7 +2255,7 @@ fn settings_body<'a>(
 
     // Right pane: global search bar + section content.
     let search_bar = text_input(
-        "Search all TOML settings, keys, and descriptions…",
+        "Search settings, MCP servers, or hooks…",
         &forms.settings_query,
     )
     .font(fonts::UI)
@@ -2074,6 +2268,22 @@ fn settings_body<'a>(
     let mut content = column![].spacing(10).width(Fill);
 
     if let Some(info) = &session.info {
+        let matches_mcp = |mcp: &&crate::appinfo::McpRow| {
+            q.is_empty()
+                || "mcp server".contains(&q)
+                || [&mcp.id, &mcp.description, &mcp.target]
+                    .iter()
+                    .any(|value| value.to_ascii_lowercase().contains(&q))
+        };
+        let matches_hook = |hook: &&crate::appinfo::HookRow| {
+            q.is_empty()
+                || "hook".contains(&q)
+                || [&hook.id, &hook.description]
+                    .iter()
+                    .any(|value| value.to_ascii_lowercase().contains(&q))
+        };
+        let extensions_match = info.mcp.iter().any(|mcp| matches_mcp(&mcp))
+            || info.hooks.iter().any(|hook| matches_hook(&hook));
         if !q.is_empty() {
             content = content.push(kicker("MATCHING SETTINGS", t.sky_ink));
             let mut found = 0usize;
@@ -2084,7 +2294,7 @@ fn settings_body<'a>(
                 found += 1;
                 content = content.push(setting_row_card(row_item, forms, t));
             }
-            if found == 0 {
+            if found == 0 && !extensions_match {
                 content = content.push(
                     text("No settings match your filter.")
                         .font(fonts::PROSE_ITALIC)
@@ -2092,8 +2302,13 @@ fn settings_body<'a>(
                         .color(t.ink_3),
                 );
             }
-        } else {
-            match active_sec {
+        }
+        if q.is_empty() || extensions_match {
+            match if q.is_empty() {
+                active_sec
+            } else {
+                SettingsSection::Extensions
+            } {
                 SettingsSection::Paths => {
                     content = content.push(kicker("RESOLVED PATHS", t.sky_ink));
                     let p = &info.paths;
@@ -2207,9 +2422,17 @@ fn settings_body<'a>(
                             .padding([5, 11])
                             .style(theme::btn_default)
                             .on_press(Message::OpenModal(ModalKind::Egress)),
+                            button(text("Check for updates").font(fonts::UI_MEDIUM).size(13.5))
+                                .padding([5, 11])
+                                .style(theme::btn_default)
+                                .on_press(Message::CheckUpdates),
                         ]
                         .spacing(8),
                     );
+                    if let Some(status) = &session.update_status {
+                        content =
+                            content.push(text(status).font(fonts::UI).size(13).color(t.ink_2));
+                    }
                     content =
                         push_section_settings(content, info, SettingsSection::Network, forms, t);
                 }
@@ -2341,16 +2564,38 @@ fn settings_body<'a>(
                         .align_y(Alignment::Center),
                     );
 
+                    if let Some(id) = &forms.mcp_edit_loading {
+                        content = content.push(
+                            text(format!("Loading {id}…"))
+                                .font(fonts::UI)
+                                .size(13)
+                                .color(t.ink_2),
+                        );
+                    }
                     if forms.show_add_mcp {
                         content = content.push(render_add_mcp_form(forms, t));
+                    } else if let Some(error) = &forms.mcp_error {
+                        content = content.push(text(error).font(fonts::UI).size(13).color(t.fail));
                     }
 
-                    for mcp in &info.mcp {
+                    for mcp in info.mcp.iter().filter(matches_mcp) {
                         let live = session.mcp_servers.iter().find(|s| s.id == mcp.id);
                         let id = mcp.id.clone();
                         let id_restart = mcp.id.clone();
                         let id_log = mcp.id.clone();
+                        let id_caps = mcp.id.clone();
                         let log_open = forms.expanded_mcp_logs.contains(&mcp.id);
+                        let caps_open = forms.expanded_mcp_caps.contains(&mcp.id);
+                        let mcp_sign_key = format!("mcp:{}", mcp.id);
+                        let is_signing = session
+                            .signing_in
+                            .as_ref()
+                            .is_some_and(|s| s.id == mcp_sign_key);
+                        let sign_err = session
+                            .sign_in_error
+                            .as_ref()
+                            .filter(|(sid, _)| *sid == mcp_sign_key)
+                            .map(|(_, err)| err.as_str());
                         let state_badge = match live.map(|l| l.state) {
                             Some(McpServerState::Ready) => {
                                 badge("ready", t.ok_soft, t.ok, t.ok, true)
@@ -2366,20 +2611,39 @@ fn settings_body<'a>(
 
                         let mut actions = row![].spacing(5).align_y(Alignment::Center);
                         if mcp.oauth {
-                            let lid = mcp.id.clone();
-                            let lout = mcp.id.clone();
-                            actions = actions.push(
-                                button(text("Sign in").font(fonts::UI_MEDIUM).size(12.5))
-                                    .padding([3, 8])
-                                    .style(theme::btn_primary)
-                                    .on_press(Message::McpLogin(lid)),
-                            );
-                            actions = actions.push(
-                                button(text("Sign out").font(fonts::UI).size(12.5))
-                                    .padding([3, 8])
-                                    .style(theme::btn_ghost)
-                                    .on_press(Message::McpLogout(lout)),
-                            );
+                            if is_signing {
+                                if let Some(u) =
+                                    session.signing_in.as_ref().and_then(|s| s.url.clone())
+                                {
+                                    actions = actions.push(
+                                        button(text("Open link").font(fonts::UI_MEDIUM).size(12.5))
+                                            .padding([3, 8])
+                                            .style(theme::btn_primary)
+                                            .on_press(Message::OpenExternalUrl(u)),
+                                    );
+                                }
+                                actions = actions.push(
+                                    button(text("Cancel").font(fonts::UI_MEDIUM).size(12.5))
+                                        .padding([3, 8])
+                                        .style(theme::btn_danger)
+                                        .on_press(Message::CancelMcpLogin),
+                                );
+                            } else {
+                                let lid = mcp.id.clone();
+                                let lout = mcp.id.clone();
+                                actions = actions.push(
+                                    button(text("Sign in").font(fonts::UI_MEDIUM).size(12.5))
+                                        .padding([3, 8])
+                                        .style(theme::btn_primary)
+                                        .on_press(Message::McpLogin(lid)),
+                                );
+                                actions = actions.push(
+                                    button(text("Sign out").font(fonts::UI).size(12.5))
+                                        .padding([3, 8])
+                                        .style(theme::btn_ghost)
+                                        .on_press(Message::McpLogout(lout)),
+                                );
+                            }
                         }
                         if mcp.enabled {
                             actions = actions.push(
@@ -2387,6 +2651,20 @@ fn settings_body<'a>(
                                     .padding([3, 8])
                                     .style(theme::btn_default)
                                     .on_press(Message::RestartMcp(id_restart)),
+                            );
+                        }
+                        if live.is_some_and(|l| {
+                            !l.tools.is_empty() || !l.prompts.is_empty() || !l.resources.is_empty()
+                        }) {
+                            actions = actions.push(
+                                button(
+                                    text(if caps_open { "Hide tools" } else { "Details" })
+                                        .font(fonts::MONO)
+                                        .size(12),
+                                )
+                                .padding([3, 7])
+                                .style(theme::btn_ghost)
+                                .on_press(Message::ToggleMcpCaps(id_caps)),
                             );
                         }
                         if live.is_some_and(|l| !l.log.is_empty()) {
@@ -2399,6 +2677,16 @@ fn settings_body<'a>(
                                 .padding([3, 7])
                                 .style(theme::btn_ghost)
                                 .on_press(Message::ToggleMcpLog(id_log)),
+                            );
+                        }
+                        if matches!(mcp.layer.as_str(), "user" | "project")
+                            && !mcp.blocked_by_policy
+                        {
+                            actions = actions.push(
+                                button(text("Edit").font(fonts::UI_MEDIUM).size(12.5))
+                                    .padding([3, 8])
+                                    .style(theme::btn_default)
+                                    .on_press(Message::EditMcp(mcp.id.clone())),
                             );
                         }
                         actions = actions.push(
@@ -2415,24 +2703,30 @@ fn settings_body<'a>(
                             })),
                         );
 
+                        let mut badges_row = row![
+                            text(&mcp.id).font(fonts::MONO_BOLD).size(14).color(t.ink),
+                            state_badge,
+                        ]
+                        .spacing(6)
+                        .align_y(Alignment::Center);
+                        if let Some(tr) = &mcp.transport {
+                            badges_row =
+                                badges_row.push(badge(tr, t.bg_soft, t.rule_soft, t.ink_3, true));
+                        }
+                        if live.is_some_and(|l| l.deferred) {
+                            badges_row = badges_row
+                                .push(badge("deferred", t.sky_soft, t.sky, t.sky_ink, true));
+                        }
+
                         let mut card_col = column![
                             row![
                                 column![
-                                    row![
-                                        text(&mcp.id).font(fonts::MONO_BOLD).size(14).color(t.ink),
-                                        state_badge,
-                                        if let Some(tr) = &mcp.transport {
-                                            badge(tr, t.bg_soft, t.rule_soft, t.ink_3, true)
-                                        } else {
-                                            Element::from(space::horizontal().width(0))
-                                        },
-                                    ]
-                                    .spacing(6)
-                                    .align_y(Alignment::Center),
+                                    badges_row,
                                     text(&mcp.target)
                                         .font(fonts::MONO)
                                         .size(12.5)
-                                        .color(t.ink_3),
+                                        .color(t.ink_3)
+                                        .wrapping(text::Wrapping::WordOrGlyph),
                                 ]
                                 .spacing(2)
                                 .width(Fill),
@@ -2442,6 +2736,23 @@ fn settings_body<'a>(
                             .align_y(Alignment::Center),
                         ]
                         .spacing(5);
+
+                        if is_signing {
+                            card_col = card_col.push(
+                                text("Waiting for browser OAuth sign-in…")
+                                    .font(fonts::UI)
+                                    .size(12.5)
+                                    .color(t.duck_ink),
+                            );
+                        }
+                        if let Some(err) = sign_err {
+                            card_col = card_col.push(
+                                text(format!("Sign-in failed: {err}"))
+                                    .font(fonts::MONO)
+                                    .size(12.5)
+                                    .color(t.fail),
+                            );
+                        }
 
                         if let Some(l) = live {
                             let counts = format!(
@@ -2455,7 +2766,50 @@ fn settings_body<'a>(
                                 .push(text(counts).font(fonts::MONO).size(12).color(t.ink_2));
                             if !l.error.is_empty() {
                                 card_col = card_col.push(
-                                    text(&l.error).font(fonts::MONO).size(12.5).color(t.fail),
+                                    text(&l.error)
+                                        .font(fonts::MONO)
+                                        .size(12.5)
+                                        .color(t.fail)
+                                        .wrapping(text::Wrapping::WordOrGlyph),
+                                );
+                            }
+                            if caps_open {
+                                let mut cap_col = column![].spacing(4).width(Fill);
+                                if !l.tools.is_empty() {
+                                    cap_col = cap_col.push(
+                                        text(format!("Tools: {}", l.tools.join(", ")))
+                                            .font(fonts::MONO)
+                                            .size(12)
+                                            .color(t.ink_2)
+                                            .width(Fill)
+                                            .wrapping(text::Wrapping::WordOrGlyph),
+                                    );
+                                }
+                                if !l.prompts.is_empty() {
+                                    cap_col = cap_col.push(
+                                        text(format!("Prompts: {}", l.prompts.join(", ")))
+                                            .font(fonts::MONO)
+                                            .size(12)
+                                            .color(t.sky_ink)
+                                            .width(Fill)
+                                            .wrapping(text::Wrapping::WordOrGlyph),
+                                    );
+                                }
+                                if !l.resources.is_empty() {
+                                    cap_col = cap_col.push(
+                                        text(format!("Resources: {}", l.resources.join(", ")))
+                                            .font(fonts::MONO)
+                                            .size(12)
+                                            .color(t.ink_3)
+                                            .width(Fill)
+                                            .wrapping(text::Wrapping::WordOrGlyph),
+                                    );
+                                }
+                                card_col = card_col.push(
+                                    container(cap_col)
+                                        .padding([6, 8])
+                                        .width(Fill)
+                                        .style(theme::soft_card),
                                 );
                             }
                             if log_open && !l.log.is_empty() {
@@ -2464,7 +2818,9 @@ fn settings_body<'a>(
                                         text(l.log.join("\n"))
                                             .font(fonts::MONO)
                                             .size(12.5)
-                                            .color(t.term_text),
+                                            .color(t.term_text)
+                                            .width(Fill)
+                                            .wrapping(text::Wrapping::WordOrGlyph),
                                     )
                                     .padding([6, 8])
                                     .width(Fill)
@@ -2541,36 +2897,70 @@ fn settings_body<'a>(
                                 .color(t.ink_3),
                         );
                     } else {
-                        for hook in &info.hooks {
+                        for hook in info.hooks.iter().filter(matches_hook) {
                             let hid = hook.id.clone();
+                            let hid_cfg = hook.id.clone();
+                            let mut h_badges = row![
+                                text(&hook.id).font(fonts::MONO_BOLD).size(14).color(t.ink),
+                                badge(
+                                    &hook.state,
+                                    if hook.enabled { t.ok_soft } else { t.bg_soft },
+                                    if hook.enabled { t.ok } else { t.rule_soft },
+                                    if hook.enabled { t.ok } else { t.ink_3 },
+                                    true,
+                                ),
+                            ]
+                            .spacing(6)
+                            .align_y(Alignment::Center);
+                            if let Some(ev) = &hook.event {
+                                h_badges =
+                                    h_badges.push(badge(ev, t.sky_soft, t.sky, t.sky_ink, true));
+                            }
+                            if hook.connections_count > 0 {
+                                h_badges = h_badges.push(badge(
+                                    format!("{} conn", hook.connections_count),
+                                    t.bg_soft,
+                                    t.rule_soft,
+                                    t.ink_2,
+                                    true,
+                                ));
+                            }
+
+                            let mut h_actions = row![].spacing(6).align_y(Alignment::Center);
+                            if hook.has_setup {
+                                h_actions = h_actions.push(
+                                    button(text("Configure…").font(fonts::UI_MEDIUM).size(12.5))
+                                        .padding([4, 9])
+                                        .style(theme::btn_default)
+                                        .on_press(Message::OpenHookSetup(hid_cfg)),
+                                );
+                            }
+                            if hook.can_toggle {
+                                if hook.enabled {
+                                    h_actions = h_actions.push(
+                                        button(text("Disable").font(fonts::UI_MEDIUM).size(12.5))
+                                            .padding([4, 9])
+                                            .style(theme::btn_default)
+                                            .on_press(Message::DisableHook(hid)),
+                                    );
+                                } else {
+                                    h_actions = h_actions.push(
+                                        button(text("Enable").font(fonts::UI_SEMIBOLD).size(12.5))
+                                            .padding([4, 10])
+                                            .style(theme::btn_primary)
+                                            .on_press(Message::EnableHook {
+                                                id: hid,
+                                                replace_payload: None,
+                                            }),
+                                    );
+                                }
+                            }
+
                             content = content.push(
                                 container(
                                     row![
                                         column![
-                                            row![
-                                                text(&hook.id)
-                                                    .font(fonts::MONO_BOLD)
-                                                    .size(14)
-                                                    .color(t.ink),
-                                                badge(
-                                                    &hook.state,
-                                                    if hook.enabled {
-                                                        t.ok_soft
-                                                    } else {
-                                                        t.bg_soft
-                                                    },
-                                                    if hook.enabled { t.ok } else { t.rule_soft },
-                                                    if hook.enabled { t.ok } else { t.ink_3 },
-                                                    true,
-                                                ),
-                                                if let Some(ev) = &hook.event {
-                                                    badge(ev, t.sky_soft, t.sky, t.sky_ink, true)
-                                                } else {
-                                                    Element::from(space::horizontal().width(0))
-                                                },
-                                            ]
-                                            .spacing(6)
-                                            .align_y(Alignment::Center),
+                                            h_badges,
                                             if !hook.description.is_empty() {
                                                 text(&hook.description)
                                                     .font(fonts::UI)
@@ -2585,18 +2975,7 @@ fn settings_body<'a>(
                                         ]
                                         .spacing(2)
                                         .width(Fill),
-                                        if !hook.enabled && hook.can_toggle {
-                                            button(text("Enable").font(fonts::UI_SEMIBOLD).size(13))
-                                                .padding([4, 10])
-                                                .style(theme::btn_primary)
-                                                .on_press(Message::EnableHook {
-                                                    id: hid,
-                                                    replace_payload: None,
-                                                })
-                                                .into()
-                                        } else {
-                                            Element::from(space::horizontal().width(0))
-                                        },
+                                        h_actions,
                                     ]
                                     .spacing(8)
                                     .align_y(Alignment::Center),
@@ -2611,29 +2990,47 @@ fn settings_body<'a>(
                     if !session.hook_runs.is_empty() {
                         content = content.push(kicker("RECENT HOOK RUNS", t.ink_3));
                         for run in session.hook_runs.iter().rev().take(8) {
-                            content = content.push(
-                                row![
-                                    text(&run.id).font(fonts::MONO_MEDIUM).size(13).color(t.ink),
-                                    badge(&run.on, t.bg_soft, t.rule_soft, t.ink_2, true),
-                                    badge(&run.outcome, t.sky_soft, t.sky, t.sky_ink, true),
-                                    text(format!("{}ms", run.ms))
-                                        .font(fonts::MONO)
-                                        .size(12.5)
-                                        .color(t.ink_3),
-                                    text(run.message.as_deref().unwrap_or(""))
-                                        .font(fonts::UI)
-                                        .size(13)
-                                        .color(t.ink_2)
-                                        .width(Fill),
-                                ]
-                                .spacing(6)
-                                .align_y(Alignment::Center),
+                            let mut run_row = row![
+                                text(&run.id).font(fonts::MONO_MEDIUM).size(13).color(t.ink),
+                                badge(&run.on, t.bg_soft, t.rule_soft, t.ink_2, true),
+                                badge(&run.outcome, t.sky_soft, t.sky, t.sky_ink, true),
+                                text(format!("{}ms", run.ms))
+                                    .font(fonts::MONO)
+                                    .size(12.5)
+                                    .color(t.ink_3),
+                            ]
+                            .spacing(6)
+                            .align_y(Alignment::Center);
+                            if run.context_tokens > 0 {
+                                run_row = run_row.push(badge(
+                                    format!("+{} tok", run.context_tokens),
+                                    t.duck_soft,
+                                    t.duck_line,
+                                    t.duck_ink,
+                                    true,
+                                ));
+                            }
+                            run_row = run_row.push(
+                                text(run.message.as_deref().unwrap_or(""))
+                                    .font(fonts::UI)
+                                    .size(13)
+                                    .color(t.ink_2)
+                                    .width(Fill)
+                                    .wrapping(text::Wrapping::WordOrGlyph),
                             );
+                            content = content.push(run_row);
                         }
                     }
 
-                    content =
-                        push_section_settings(content, info, SettingsSection::Extensions, forms, t);
+                    if q.is_empty() {
+                        content = push_section_settings(
+                            content,
+                            info,
+                            SettingsSection::Extensions,
+                            forms,
+                            t,
+                        );
+                    }
                 }
 
                 SettingsSection::Interface => {
@@ -2751,82 +3148,162 @@ fn push_section_settings<'a>(
 }
 
 fn setting_row_card<'a>(
-    row_item: &'a SettingRowView,
+    setting: &'a SettingRowView,
     forms: &'a UiForms,
     t: Tokens,
 ) -> Element<'a, Message> {
-    let key = row_item.key.clone();
-    let control: Element<'a, Message> = if row_item.is_bool {
-        let current = row_item.value.trim() == "true";
-        toggler(current)
-            .on_toggle_maybe((!row_item.locked).then_some(move |next| {
+    let key = &setting.key;
+    let editable = !setting.locked;
+    let draft = forms.settings_drafts.get(key);
+    let mut card = column![
+        row![
+            text(key).font(fonts::MONO_MEDIUM).size(13.5).color(t.ink),
+            badge(&setting.origin, t.bg_soft, t.rule_soft, t.ink_3, true),
+            space::horizontal(),
+            button(text("Reset").font(fonts::UI).size(12.5))
+                .padding([3, 8])
+                .style(theme::btn_ghost)
+                .on_press_maybe(editable.then(|| Message::SettingsSaveValue {
+                    key: key.clone(),
+                    value: "null".to_owned()
+                })),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center),
+        text(&setting.description)
+            .font(fonts::UI)
+            .size(13)
+            .color(t.ink_3),
+    ]
+    .spacing(5);
+    if setting.is_bool {
+        card = card.push(
+            toggler(setting.value == "true").on_toggle_maybe(editable.then_some(move |next| {
                 Message::SettingsToggleBool {
                     key: key.clone(),
                     next,
                 }
-            }))
-            .into()
+            })),
+        );
     } else {
-        let val = forms
-            .settings_drafts
-            .get(&row_item.key)
-            .map(String::as_str)
-            .unwrap_or(&row_item.value);
-        let k_in = key.clone();
-        let k_save = key.clone();
-        row![
-            text_input("", val)
-                .font(fonts::MONO)
-                .size(13.5)
-                .padding([4, 8])
-                .width(Length::Fixed(168.0))
-                .style(theme::field_input)
-                .on_input_maybe(
-                    (!row_item.locked)
-                        .then_some(move |v| Message::SettingsDraftChanged(k_in.clone(), v))
-                )
-                .on_submit(Message::SettingsSaveRow(key.clone())),
-            button(text("Save").font(fonts::UI_MEDIUM).size(13))
-                .padding([4, 9])
-                .style(theme::btn_default)
-                .on_press_maybe((!row_item.locked).then_some(Message::SettingsSaveRow(k_save))),
-        ]
-        .spacing(6)
-        .align_y(Alignment::Center)
-        .into()
-    };
-
-    container(
-        row![
-            column![
-                row![
-                    text(&row_item.key)
-                        .font(fonts::MONO_MEDIUM)
-                        .size(13.5)
-                        .color(t.ink),
-                    badge(&row_item.origin, t.bg_soft, t.rule_soft, t.ink_3, true),
+        match &setting.control {
+            SettingControl::Choice { selected, options } if editable => {
+                card = card.push(
+                    pick_list(options.as_slice(), Some(selected), move |value: String| {
+                        Message::SettingsSaveValue {
+                            key: key.clone(),
+                            value: toml::Value::String(value).to_string(),
+                        }
+                    })
+                    .font(fonts::MONO)
+                    .text_size(13),
+                );
+            }
+            SettingControl::List(items) => {
+                if !items.is_empty() {
+                    let mut chips = row![].spacing(5);
+                    for item in items {
+                        chips = chips.push(
+                            button(
+                                row![
+                                    text(item)
+                                        .font(fonts::MONO)
+                                        .size(12.5)
+                                        .wrapping(text::Wrapping::WordOrGlyph),
+                                    icons::close(10.0, Some(t.ink_3)),
+                                ]
+                                .spacing(5)
+                                .align_y(Alignment::Center),
+                            )
+                            .padding([3, 7])
+                            .style(theme::btn_default)
+                            .on_press_maybe(editable.then(|| Message::SettingsListRemove {
+                                key: key.clone(),
+                                item: item.clone(),
+                            })),
+                        );
+                    }
+                    card = card.push(chips.wrap());
+                }
+                if editable {
+                    let value = draft.map(String::as_str).unwrap_or_default();
+                    let add = Message::SettingsListAdd(key.clone());
+                    card = card.push(
+                        row![
+                            text_input("Add an item…", value)
+                                .font(fonts::MONO)
+                                .size(13)
+                                .padding([5, 8])
+                                .style(theme::field_input)
+                                .on_input(move |value| Message::SettingsDraftChanged(
+                                    key.clone(),
+                                    value
+                                ))
+                                .on_submit(add.clone()),
+                            button(text("Add").font(fonts::UI_MEDIUM).size(13))
+                                .padding([5, 8])
+                                .style(theme::btn_default)
+                                .on_press_maybe((!value.trim().is_empty()).then_some(add)),
+                        ]
+                        .spacing(6)
+                        .align_y(Alignment::Center),
+                    );
+                }
+            }
+            control => {
+                let original = match control {
+                    SettingControl::Folder(value) | SettingControl::Text(value) => value,
+                    _ => &setting.value,
+                };
+                let value = draft.unwrap_or(original);
+                let mut entry = row![
+                    text_input("", value)
+                        .font(fonts::MONO)
+                        .size(13)
+                        .padding([5, 8])
+                        .style(theme::field_input)
+                        .on_input_maybe(editable.then_some(move |value| {
+                            Message::SettingsDraftChanged(key.clone(), value)
+                        }))
+                        .on_submit(Message::SettingsSaveRow(key.clone()))
                 ]
-                .spacing(6),
-                text(&row_item.description)
-                    .font(fonts::UI)
-                    .size(13)
-                    .color(t.ink_3),
-            ]
-            .spacing(2)
-            .width(Fill),
-            control,
-        ]
-        .spacing(10)
-        .align_y(Alignment::Center),
-    )
-    .padding([7, 10])
-    .width(Fill)
-    .style(theme::tool_card)
-    .into()
+                .spacing(6)
+                .align_y(Alignment::Center);
+                if matches!(control, SettingControl::Folder(_)) {
+                    entry = entry.push(
+                        button(text("Browse…").font(fonts::UI).size(13))
+                            .padding([5, 8])
+                            .style(theme::btn_default)
+                            .on_press_maybe(editable.then(|| Message::SettingsBrowse {
+                                key: key.clone(),
+                                path: value.clone(),
+                            })),
+                    );
+                }
+                entry = entry.push(
+                    button(text("Save").font(fonts::UI_MEDIUM).size(13))
+                        .padding([5, 8])
+                        .style(theme::btn_default)
+                        .on_press_maybe(
+                            (editable && draft.is_some())
+                                .then(|| Message::SettingsSaveRow(key.clone())),
+                        ),
+                );
+                card = card.push(entry);
+            }
+        }
+    }
+    container(card)
+        .padding([8, 10])
+        .width(Fill)
+        .style(theme::tool_card)
+        .into()
 }
 
 fn render_add_mcp_form<'a>(forms: &'a UiForms, t: Tokens) -> Element<'a, Message> {
-    let can_save = !forms.mcp_id.trim().is_empty()
+    let editing = forms.mcp_edit_scope.is_some();
+    let can_save = !forms.mcp_saving
+        && !forms.mcp_id.trim().is_empty()
         && if forms.mcp_http {
             !forms.mcp_url.trim().is_empty()
         } else {
@@ -2842,11 +3319,11 @@ fn render_add_mcp_form<'a>(forms: &'a UiForms, t: Tokens) -> Element<'a, Message
             button(text("stdio (command)").font(fonts::MONO).size(13))
                 .padding([3, 9])
                 .style(theme::btn_pill(!forms.mcp_http))
-                .on_press(Message::McpFormHttp(false)),
+                .on_press_maybe((!editing).then_some(Message::McpFormHttp(false))),
             button(text("http (remote URL)").font(fonts::MONO).size(13))
                 .padding([3, 9])
                 .style(theme::btn_pill(forms.mcp_http))
-                .on_press(Message::McpFormHttp(true)),
+                .on_press_maybe((!editing).then_some(Message::McpFormHttp(true))),
         ]
         .spacing(6)
         .align_y(Alignment::Center),
@@ -2857,7 +3334,7 @@ fn render_add_mcp_form<'a>(forms: &'a UiForms, t: Tokens) -> Element<'a, Message
                 .padding([6, 9])
                 .width(Length::Fixed(180.0))
                 .style(theme::field_input)
-                .on_input(Message::McpFormId),
+                .on_input_maybe((!editing).then_some(Message::McpFormId)),
             text_input("Description (optional)", &forms.mcp_desc)
                 .font(fonts::UI)
                 .size(13.5)
@@ -2879,6 +3356,74 @@ fn render_add_mcp_form<'a>(forms: &'a UiForms, t: Tokens) -> Element<'a, Message
                 .style(theme::field_input)
                 .on_input(Message::McpFormUrl),
         );
+        form = form.push(
+            row![
+                kicker("HTTP HEADERS (AUTH / CUSTOM)", t.ink_3),
+                space::horizontal(),
+                button(text("+ Add header").font(fonts::UI_MEDIUM).size(12))
+                    .padding([3, 8])
+                    .style(theme::btn_default)
+                    .on_press(Message::McpBindingAdd(true)),
+            ]
+            .align_y(Alignment::Center),
+        );
+        for (idx, binding) in forms.mcp_header_rows.iter().enumerate() {
+            let mut r = row![
+                text_input("Header (e.g. Authorization)", &binding.key)
+                    .font(fonts::MONO)
+                    .size(12.5)
+                    .padding([5, 7])
+                    .width(Length::Fixed(165.0))
+                    .style(theme::field_input)
+                    .on_input_maybe(
+                        (binding.kind != McpBindingKind::Keep)
+                            .then_some(move |v| Message::McpBindingKey(true, idx, v))
+                    ),
+                button(text(binding.kind.label()).font(fonts::MONO).size(12))
+                    .padding([4, 8])
+                    .style(theme::btn_default)
+                    .on_press(Message::McpBindingCycleKind(true, idx)),
+                text_input(
+                    match binding.kind {
+                        McpBindingKind::Env => "ENV_VAR",
+                        McpBindingKind::Keyring => "keyring-entry",
+                        McpBindingKind::Plain => "secret value",
+                        McpBindingKind::Keep => "Existing value",
+                    },
+                    &binding.value,
+                )
+                .secure(binding.kind == McpBindingKind::Plain)
+                .font(fonts::MONO)
+                .size(12.5)
+                .padding([5, 7])
+                .width(Fill)
+                .style(theme::field_input)
+                .on_input_maybe(
+                    (binding.kind != McpBindingKind::Keep)
+                        .then_some(move |v| Message::McpBindingValue(true, idx, v))
+                ),
+            ]
+            .spacing(5)
+            .align_y(Alignment::Center);
+            if binding.kind == McpBindingKind::Env {
+                r = r.push(
+                    text_input("Format (e.g. Bearer {})", &binding.format)
+                        .font(fonts::MONO)
+                        .size(12.5)
+                        .padding([5, 7])
+                        .width(Length::Fixed(140.0))
+                        .style(theme::field_input)
+                        .on_input(move |v| Message::McpBindingFormat(true, idx, v)),
+                );
+            }
+            r = r.push(
+                button(icons::close(11.0, Some(t.ink_3)))
+                    .padding([4, 6])
+                    .style(theme::btn_ghost)
+                    .on_press(Message::McpBindingRemove(true, idx)),
+            );
+            form = form.push(r);
+        }
     } else {
         form = form.push(
             row![
@@ -2889,7 +3434,7 @@ fn render_add_mcp_form<'a>(forms: &'a UiForms, t: Tokens) -> Element<'a, Message
                     .width(Length::Fixed(180.0))
                     .style(theme::field_input)
                     .on_input(Message::McpFormCmd),
-                text_input("Arguments (space-separated)", &forms.mcp_args)
+                text_input("Arguments (space-separated or JSON list)", &forms.mcp_args)
                     .font(fonts::MONO)
                     .size(13.5)
                     .padding([6, 9])
@@ -2899,14 +3444,110 @@ fn render_add_mcp_form<'a>(forms: &'a UiForms, t: Tokens) -> Element<'a, Message
             ]
             .spacing(6),
         );
+        form = form.push(
+            row![
+                text_input("Working directory (optional)", &forms.mcp_cwd)
+                    .font(fonts::MONO)
+                    .size(13)
+                    .padding([5, 8])
+                    .width(Fill)
+                    .style(theme::field_input)
+                    .on_input(Message::McpFormCwd),
+                text("Sandbox:")
+                    .font(fonts::UI_MEDIUM)
+                    .size(12.5)
+                    .color(t.ink_2),
+                button(text("Inherit").font(fonts::MONO).size(12))
+                    .padding([3, 7])
+                    .style(theme::btn_pill(forms.mcp_sandbox.is_none()))
+                    .on_press(Message::McpFormSandbox(None)),
+                button(text("On").font(fonts::MONO).size(12))
+                    .padding([3, 7])
+                    .style(theme::btn_pill(forms.mcp_sandbox == Some(true)))
+                    .on_press(Message::McpFormSandbox(Some(true))),
+                button(text("Off").font(fonts::MONO).size(12))
+                    .padding([3, 7])
+                    .style(theme::btn_pill(forms.mcp_sandbox == Some(false)))
+                    .on_press(Message::McpFormSandbox(Some(false))),
+            ]
+            .spacing(5)
+            .align_y(Alignment::Center),
+        );
+        form = form.push(
+            row![
+                kicker("ENVIRONMENT VARIABLES", t.ink_3),
+                space::horizontal(),
+                button(text("+ Add env var").font(fonts::UI_MEDIUM).size(12))
+                    .padding([3, 8])
+                    .style(theme::btn_default)
+                    .on_press(Message::McpBindingAdd(false)),
+            ]
+            .align_y(Alignment::Center),
+        );
+        for (idx, binding) in forms.mcp_env_rows.iter().enumerate() {
+            form = form.push(
+                row![
+                    text_input("VAR_NAME", &binding.key)
+                        .font(fonts::MONO)
+                        .size(12.5)
+                        .padding([5, 7])
+                        .width(Length::Fixed(150.0))
+                        .style(theme::field_input)
+                        .on_input_maybe(
+                            (binding.kind != McpBindingKind::Keep)
+                                .then_some(move |v| Message::McpBindingKey(false, idx, v))
+                        ),
+                    button(text(binding.kind.label()).font(fonts::MONO).size(12))
+                        .padding([4, 8])
+                        .style(theme::btn_default)
+                        .on_press(Message::McpBindingCycleKind(false, idx)),
+                    text_input(
+                        match binding.kind {
+                            McpBindingKind::Env => "HOST_ENV_VAR",
+                            McpBindingKind::Keyring => "keyring-entry",
+                            McpBindingKind::Plain => "literal value",
+                            McpBindingKind::Keep => "Existing value",
+                        },
+                        &binding.value,
+                    )
+                    .secure(binding.kind == McpBindingKind::Plain)
+                    .font(fonts::MONO)
+                    .size(12.5)
+                    .padding([5, 7])
+                    .width(Fill)
+                    .style(theme::field_input)
+                    .on_input_maybe(
+                        (binding.kind != McpBindingKind::Keep)
+                            .then_some(move |v| Message::McpBindingValue(false, idx, v))
+                    ),
+                    button(icons::close(11.0, Some(t.ink_3)))
+                        .padding([4, 6])
+                        .style(theme::btn_ghost)
+                        .on_press(Message::McpBindingRemove(false, idx)),
+                ]
+                .spacing(5)
+                .align_y(Alignment::Center),
+            );
+        }
     }
 
+    if let Some(error) = &forms.mcp_error {
+        form = form.push(text(error).font(fonts::UI).size(13).color(t.fail));
+    }
     form = form.push(row![
         space::horizontal(),
-        button(text("Save server").font(fonts::UI_SEMIBOLD).size(13.5))
-            .padding([5, 12])
-            .style(theme::btn_primary)
-            .on_press_maybe(can_save.then_some(Message::SaveCustomMcp)),
+        button(
+            text(if forms.mcp_saving {
+                "Saving…"
+            } else {
+                "Save server"
+            })
+            .font(fonts::UI_SEMIBOLD)
+            .size(13.5)
+        )
+        .padding([5, 12])
+        .style(theme::btn_primary)
+        .on_press_maybe(can_save.then_some(Message::SaveCustomMcp)),
     ]);
 
     container(form)
@@ -3021,7 +3662,11 @@ fn compat_body<'a>(session: &'a SessionState, t: Tokens) -> Element<'a, Message>
 // Secondary Inspector Modals (Diagnostics, Tasks master-detail, Doctor, Instructions, Profiles, Rewind)
 // ---------------------------------------------------------------------------
 
-fn diagnostics_body<'a>(session: &'a SessionState, t: Tokens) -> Element<'a, Message> {
+fn diagnostics_body<'a>(
+    session: &'a SessionState,
+    forms: &'a UiForms,
+    t: Tokens,
+) -> Element<'a, Message> {
     let mut list = column![
         row![
             text(format!(
@@ -3042,15 +3687,111 @@ fn diagnostics_body<'a>(session: &'a SessionState, t: Tokens) -> Element<'a, Mes
     .spacing(8)
     .width(Fill);
 
-    if session.lsp_diagnostics.is_empty() {
+    for server in &session.lsp_servers {
+        let log_open = forms.expanded_lsp_logs.contains(&server.id);
+        let mut server_card = column![
+            row![
+                text(&server.id)
+                    .font(fonts::MONO_BOLD)
+                    .size(14)
+                    .color(t.ink)
+                    .width(Fill),
+                text(format!(
+                    "{} · {} errors · {} warnings",
+                    server.state.label(),
+                    server.errors,
+                    server.warnings
+                ))
+                .font(fonts::UI)
+                .size(13)
+                .color(t.ink_2),
+                button(
+                    text(if log_open {
+                        "Hide stderr"
+                    } else {
+                        "Show stderr"
+                    })
+                    .font(fonts::UI)
+                    .size(13)
+                )
+                .padding([3, 8])
+                .style(theme::btn_ghost)
+                .on_press_maybe(
+                    (!server.log.is_empty()).then(|| Message::ToggleLspLog(server.id.clone()))
+                ),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+            text(&server.command)
+                .font(fonts::MONO)
+                .size(13)
+                .color(t.ink_2),
+            text(format!("Extensions · {}", server.extensions.join(", ")))
+                .font(fonts::MONO)
+                .size(12.5)
+                .color(t.ink_3),
+        ]
+        .spacing(4);
+        if !server.root.is_empty() {
+            server_card = server_card.push(
+                text(format!("Root · {}", server.root))
+                    .font(fonts::MONO)
+                    .size(12.5)
+                    .color(t.ink_3),
+            );
+        }
+        if !server.detail.is_empty() {
+            server_card =
+                server_card.push(text(&server.detail).font(fonts::UI).size(13).color(t.ink_2));
+        }
+        if log_open {
+            server_card = server_card.push(
+                text(server.log.join("\n"))
+                    .font(fonts::MONO)
+                    .size(12.5)
+                    .color(t.ink_2)
+                    .wrapping(text::Wrapping::WordOrGlyph),
+            );
+        }
         list = list.push(
-            text("No active LSP diagnostics reported.")
+            container(server_card)
+                .padding([8, 10])
+                .width(Fill)
+                .style(theme::tool_card),
+        );
+    }
+    let mut filters = row![].spacing(6);
+    for (filter, label) in [
+        (DiagSeverityFilter::All, "All"),
+        (DiagSeverityFilter::Errors, "Errors"),
+        (DiagSeverityFilter::Warnings, "Warnings"),
+    ] {
+        filters = filters.push(
+            button(text(label).font(fonts::UI_MEDIUM).size(13))
+                .padding([4, 9])
+                .style(theme::btn_pill(forms.diag_severity == filter))
+                .on_press(Message::SetDiagSeverity(filter)),
+        );
+    }
+    list = list.push(filters);
+    let mut diagnostics = session
+        .lsp_diagnostics
+        .iter()
+        .filter(|item| match forms.diag_severity {
+            DiagSeverityFilter::All => true,
+            DiagSeverityFilter::Errors => item.severity == "error",
+            DiagSeverityFilter::Warnings => item.severity == "warning",
+        })
+        .peekable();
+    if diagnostics.peek().is_none() {
+        list = list.push(
+            text("No diagnostics in this view.")
                 .font(fonts::PROSE_ITALIC)
                 .size(15.5)
                 .color(t.ink_3),
         );
     } else {
-        for item in &session.lsp_diagnostics {
+        for item in diagnostics {
             let sev_col = match item.severity.as_str() {
                 "error" => t.fail,
                 "warning" => t.warn,
@@ -3064,10 +3805,16 @@ fn diagnostics_body<'a>(session: &'a SessionState, t: Tokens) -> Element<'a, Mes
                                 .font(fonts::MONO_BOLD)
                                 .size(13)
                                 .color(sev_col),
-                            text(format!("{}:{}:{}", item.path, item.line, item.column))
-                                .font(fonts::MONO)
-                                .size(13)
-                                .color(t.ink_2),
+                            button(
+                                text(format!("{}:{}:{}", item.path, item.line, item.column))
+                                    .font(fonts::MONO)
+                                    .size(13)
+                                    .color(t.sky_ink)
+                                    .wrapping(text::Wrapping::WordOrGlyph)
+                            )
+                            .padding([2, 4])
+                            .style(theme::btn_ghost)
+                            .on_press(Message::RevealFile(item.path.clone(), true)),
                             space::horizontal(),
                             text(&item.server)
                                 .font(fonts::MONO)
@@ -3075,7 +3822,13 @@ fn diagnostics_body<'a>(session: &'a SessionState, t: Tokens) -> Element<'a, Mes
                                 .color(t.ink_3),
                         ]
                         .spacing(8),
-                        text(&item.message).font(fonts::UI).size(14).color(t.ink),
+                        text(item.code.as_ref().map_or_else(
+                            || item.message.clone(),
+                            |code| format!("{} ({code})", item.message)
+                        ))
+                        .font(fonts::UI)
+                        .size(14)
+                        .color(t.ink),
                     ]
                     .spacing(3),
                 )
@@ -3095,6 +3848,8 @@ fn diagnostics_body<'a>(session: &'a SessionState, t: Tokens) -> Element<'a, Mes
 fn tasks_body<'a>(
     session: &'a SessionState,
     forms: &'a UiForms,
+    highlights: &'a CodeHighlights,
+    theme: &Theme,
     t: Tokens,
 ) -> Element<'a, Message> {
     if session.agents.is_empty() {
@@ -3174,6 +3929,10 @@ fn tasks_body<'a>(
                 .size(17)
                 .color(t.ink),
             badge(status_lbl, t.bg_soft, t.rule_soft, t.ink_2, true),
+            text(elapsed_label(run.started_at, run.duration_ms))
+                .font(fonts::MONO)
+                .size(12.5)
+                .color(t.ink_3),
             space::horizontal(),
             text(&run.model).font(fonts::MONO).size(13).color(t.ink_3),
         ]
@@ -3210,14 +3969,56 @@ fn tasks_body<'a>(
                 }
                 _ => format!("{mark} {}", step.summary),
             };
-            detail = detail.push(
+            let trace = row![
                 text(line)
                     .font(fonts::MONO)
                     .size(13)
                     .color(col)
                     .width(Fill)
                     .wrapping(text::Wrapping::WordOrGlyph),
-            );
+                text(elapsed_label(step.started_at, step.duration_ms))
+                    .font(fonts::MONO)
+                    .size(12)
+                    .color(t.ink_3),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center);
+            if step.output.is_empty() {
+                detail = detail.push(trace);
+            } else {
+                let expanded = forms.expanded_agent_steps.contains(&step.call_id);
+                detail = detail.push(
+                    button(
+                        row![
+                            if expanded {
+                                icons::chevron_down(12.0, Some(t.ink_3))
+                            } else {
+                                icons::chevron_right(12.0, Some(t.ink_3))
+                            },
+                            trace,
+                        ]
+                        .spacing(4),
+                    )
+                    .width(Fill)
+                    .padding([4, 6])
+                    .style(theme::btn_ghost)
+                    .on_press(Message::ToggleAgentStep(step.call_id.clone())),
+                );
+                if expanded {
+                    detail = detail.push(
+                        container(
+                            text(&step.output)
+                                .font(fonts::MONO)
+                                .size(12.5)
+                                .color(t.ink_2)
+                                .wrapping(text::Wrapping::WordOrGlyph),
+                        )
+                        .width(Fill)
+                        .padding([7, 10])
+                        .style(theme::soft_card),
+                    );
+                }
+            }
         }
     }
 
@@ -3238,16 +4039,10 @@ fn tasks_body<'a>(
             .align_y(Alignment::Center),
         );
         detail = detail.push(
-            container(
-                text(&run.text)
-                    .font(fonts::PROSE)
-                    .size(15)
-                    .line_height(1.5)
-                    .color(t.ink),
-            )
-            .padding([10, 12])
-            .width(Fill)
-            .style(theme::soft_card),
+            container(run.markdown.view(theme, highlights).map(Message::Markdown))
+                .padding([10, 12])
+                .width(Fill)
+                .style(theme::soft_card),
         );
     }
 
@@ -3264,6 +4059,13 @@ fn tasks_body<'a>(
     .spacing(14)
     .width(Fill)
     .into()
+}
+
+fn elapsed_label(started_at: Option<std::time::Instant>, duration_ms: Option<u64>) -> String {
+    duration_ms
+        .or_else(|| started_at.map(|start| start.elapsed().as_millis() as u64))
+        .map(format_duration_ms)
+        .unwrap_or_default()
 }
 
 fn doctor_body<'a>(session: &'a SessionState, t: Tokens) -> Element<'a, Message> {
@@ -3326,7 +4128,11 @@ fn doctor_body<'a>(session: &'a SessionState, t: Tokens) -> Element<'a, Message>
         .into()
 }
 
-fn instructions_body<'a>(session: &'a SessionState, t: Tokens) -> Element<'a, Message> {
+fn instructions_body<'a>(
+    session: &'a SessionState,
+    forms: &'a UiForms,
+    t: Tokens,
+) -> Element<'a, Message> {
     let mut list = column![
         row![
             text("Instruction files included in the model's context:")
@@ -3357,6 +4163,8 @@ fn instructions_body<'a>(session: &'a SessionState, t: Tokens) -> Element<'a, Me
         );
     } else {
         for f in &session.instructions {
+            let long = f.text.chars().nth(600).is_some();
+            let expanded = forms.expanded_instructions.contains(&f.source);
             list = list.push(
                 container(
                     column![
@@ -3381,9 +4189,19 @@ fn instructions_body<'a>(session: &'a SessionState, t: Tokens) -> Element<'a, Me
                                 .font(fonts::MONO)
                                 .size(12.5)
                                 .color(t.ink_3),
+                            button(
+                                text(if expanded { "Collapse" } else { "Expand" })
+                                    .font(fonts::UI)
+                                    .size(13)
+                            )
+                            .padding([2, 6])
+                            .style(theme::btn_ghost)
+                            .on_press_maybe(
+                                long.then(|| Message::ToggleInstructionExpanded(f.source.clone()))
+                            ),
                         ]
                         .spacing(8),
-                        text(if f.text.len() > 600 {
+                        text(if long && !expanded {
                             format!("{}…", f.text.chars().take(600).collect::<String>())
                         } else {
                             f.text.clone()
@@ -3407,7 +4225,11 @@ fn instructions_body<'a>(session: &'a SessionState, t: Tokens) -> Element<'a, Me
         .into()
 }
 
-fn profiles_body<'a>(session: &'a SessionState, t: Tokens) -> Element<'a, Message> {
+fn profiles_body<'a>(
+    session: &'a SessionState,
+    forms: &'a UiForms,
+    t: Tokens,
+) -> Element<'a, Message> {
     let mut list = column![
         row![
             text("Profiles shape the system prompt and tool schemas for each model family.")
@@ -3428,54 +4250,95 @@ fn profiles_body<'a>(session: &'a SessionState, t: Tokens) -> Element<'a, Messag
     if let Some((active, forced, profiles)) = &session.profiles {
         for p in profiles {
             let is_active = p.id == *active;
-            let pid = p.id.clone();
+            let expanded = forms.expanded_profile_prompt.as_ref() == Some(&p.id);
             list = list.push(
                 container(
-                    row![
-                        column![
-                            row![
-                                text(&p.id).font(fonts::MONO_BOLD).size(14.5).color(t.ink),
-                                if is_active {
-                                    badge(
-                                        if *forced { "active (forced)" } else { "active" },
-                                        t.duck_soft,
-                                        t.duck_line,
-                                        t.duck_ink,
-                                        false,
-                                    )
-                                } else if p.matches {
-                                    badge("auto match", t.ok_soft, t.ok, t.ok, false)
-                                } else {
-                                    Element::from(space::horizontal().width(0))
-                                },
+                    column![
+                        row![
+                            column![
+                                row![
+                                    text(&p.id).font(fonts::MONO_BOLD).size(14.5).color(t.ink),
+                                    if is_active {
+                                        badge(
+                                            if *forced { "active (forced)" } else { "active" },
+                                            t.duck_soft,
+                                            t.duck_line,
+                                            t.duck_ink,
+                                            false,
+                                        )
+                                    } else if p.matches {
+                                        badge("auto match", t.ok_soft, t.ok, t.ok, false)
+                                    } else {
+                                        Element::from(space::horizontal().width(0))
+                                    },
+                                ]
+                                .spacing(8),
+                                text(&p.description)
+                                    .font(fonts::UI)
+                                    .size(13.5)
+                                    .color(t.ink_2),
+                                text(format!(
+                                    "edit_format: {} · {} tools",
+                                    p.edit_format,
+                                    p.tools.len()
+                                ))
+                                .font(fonts::MONO)
+                                .size(12.5)
+                                .color(t.ink_3),
+                                text(&p.source).font(fonts::UI).size(12.5).color(t.ink_3),
                             ]
-                            .spacing(8),
-                            text(&p.description)
-                                .font(fonts::UI)
-                                .size(13.5)
-                                .color(t.ink_2),
-                            text(format!(
-                                "edit_format: {} · {} tools",
-                                p.edit_format,
-                                p.tools.len()
-                            ))
-                            .font(fonts::MONO)
-                            .size(12.5)
-                            .color(t.ink_3),
+                            .spacing(3)
+                            .width(Fill),
+                            button(text("Use").font(fonts::UI_SEMIBOLD).size(13.5))
+                                .padding([5, 11])
+                                .style(if is_active {
+                                    theme::btn_default
+                                } else {
+                                    theme::btn_primary
+                                })
+                                .on_press_maybe(
+                                    (!is_active).then(|| Message::SelectProfile(p.id.clone()))
+                                ),
+                            button(text("Make default").font(fonts::UI_MEDIUM).size(13))
+                                .padding([5, 9])
+                                .style(theme::btn_default)
+                                .on_press(Message::SaveDefaultProfile(p.id.clone())),
                         ]
-                        .spacing(3)
-                        .width(Fill),
-                        button(text("Use").font(fonts::UI_SEMIBOLD).size(13.5))
-                            .padding([5, 11])
-                            .style(if is_active {
-                                theme::btn_default
+                        .spacing(10)
+                        .align_y(Alignment::Center),
+                        button(
+                            text(if expanded {
+                                "Hide tools and prompt"
                             } else {
-                                theme::btn_primary
+                                "Show tools and prompt"
                             })
-                            .on_press_maybe((!is_active).then_some(Message::SelectProfile(pid))),
+                            .font(fonts::UI)
+                            .size(13)
+                        )
+                        .padding([4, 8])
+                        .style(theme::btn_ghost)
+                        .on_press(Message::ToggleProfilePrompt(p.id.clone())),
+                        if expanded {
+                            Element::from(
+                                column![
+                                    text(p.tools.join(", "))
+                                        .font(fonts::MONO)
+                                        .size(12.5)
+                                        .color(t.sky_ink)
+                                        .wrapping(text::Wrapping::WordOrGlyph),
+                                    text(&p.system)
+                                        .font(fonts::MONO)
+                                        .size(12.5)
+                                        .color(t.ink_2)
+                                        .wrapping(text::Wrapping::WordOrGlyph),
+                                ]
+                                .spacing(8),
+                            )
+                        } else {
+                            Element::from(space::vertical().height(0))
+                        }
                     ]
-                    .spacing(10)
-                    .align_y(Alignment::Center),
+                    .spacing(5),
                 )
                 .padding([9, 12])
                 .width(Fill)
@@ -3525,6 +4388,7 @@ fn rewind_body<'a>(session: &'a SessionState, t: Tokens) -> Element<'a, Message>
                         back,
                         conversation: true,
                         files: false,
+                        force: false,
                     }),
             ]
             .spacing(6);
@@ -3537,6 +4401,7 @@ fn rewind_body<'a>(session: &'a SessionState, t: Tokens) -> Element<'a, Message>
                             back,
                             conversation: false,
                             files: true,
+                            force: false,
                         }),
                 );
                 r = r.push(
@@ -3547,6 +4412,7 @@ fn rewind_body<'a>(session: &'a SessionState, t: Tokens) -> Element<'a, Message>
                             back,
                             conversation: true,
                             files: true,
+                            force: false,
                         }),
                 );
             }
@@ -3583,5 +4449,490 @@ fn rewind_body<'a>(session: &'a SessionState, t: Tokens) -> Element<'a, Message>
     scrollable(list)
         .height(Length::Fixed(440.0))
         .style(theme::scrollable_paper)
+        .into()
+}
+
+// ---------------------------------------------------------------------------
+// Declarative Hook Connection Setup Modal
+// ---------------------------------------------------------------------------
+
+fn hook_setup_body<'a>(state: &'a HookSetupState, t: Tokens) -> Element<'a, Message> {
+    let mut header_bar = row![
+        button(text("← Back to Settings").font(fonts::UI_MEDIUM).size(13))
+            .padding([4, 10])
+            .style(theme::btn_ghost)
+            .on_press(Message::HookSetupBackToSettings),
+        text(format!("Hook: {}", state.hook_id))
+            .font(fonts::MONO_BOLD)
+            .size(14.5)
+            .color(t.ink),
+        space::horizontal(),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center);
+
+    if let Some(info) = &state.info {
+        header_bar = header_bar.push(badge(
+            if info.enabled { "enabled" } else { "disabled" },
+            if info.enabled { t.ok_soft } else { t.bg_soft },
+            if info.enabled { t.ok } else { t.rule_soft },
+            if info.enabled { t.ok } else { t.ink_3 },
+            true,
+        ));
+        header_bar = header_bar.push(
+            button(
+                text(if state.show_advanced {
+                    "Hide advanced"
+                } else {
+                    "Show advanced"
+                })
+                .font(fonts::UI)
+                .size(12.5),
+            )
+            .padding([3, 8])
+            .style(theme::btn_ghost)
+            .on_press(Message::HookSetupToggleAdvanced),
+        );
+    }
+
+    let mut top = column![header_bar].spacing(8).width(Fill);
+
+    if let Some(err) = &state.error {
+        top = top.push(
+            container(
+                text(err)
+                    .font(fonts::UI)
+                    .size(13.5)
+                    .color(t.fail)
+                    .width(Fill)
+                    .wrapping(text::Wrapping::WordOrGlyph),
+            )
+            .padding([7, 10])
+            .width(Fill)
+            .style(theme::notice_box(NoticeTone::Error)),
+        );
+    }
+    if let Some(note) = &state.note {
+        top = top.push(
+            container(
+                text(note)
+                    .font(fonts::UI)
+                    .size(13.5)
+                    .color(t.sky_ink)
+                    .width(Fill)
+                    .wrapping(text::Wrapping::WordOrGlyph),
+            )
+            .padding([7, 10])
+            .width(Fill)
+            .style(theme::notice_box(NoticeTone::Sky)),
+        );
+    }
+
+    if state.loading {
+        return column![
+            top,
+            text("Inspecting hook setup descriptor…")
+                .font(fonts::PROSE_ITALIC)
+                .size(15.5)
+                .color(t.ink_3),
+        ]
+        .spacing(12)
+        .width(Fill)
+        .into();
+    }
+
+    let Some(info) = &state.info else {
+        return column![
+            top,
+            text("Could not load setup information for this hook.")
+                .font(fonts::PROSE_ITALIC)
+                .size(15)
+                .color(t.ink_3),
+        ]
+        .spacing(12)
+        .width(Fill)
+        .into();
+    };
+
+    // Left column: connections list + Add preset buttons.
+    let mut left_col = column![kicker("CONNECTIONS", t.sky_ink)]
+        .spacing(6)
+        .width(Length::Fixed(225.0));
+
+    if state.connections.is_empty() {
+        left_col = left_col.push(
+            text("No connections yet. Add one from a preset below.")
+                .font(fonts::PROSE_ITALIC)
+                .size(13.5)
+                .color(t.ink_3),
+        );
+    } else {
+        for (idx, conn) in state.connections.iter().enumerate() {
+            let selected = state.selected_conn == Some(idx);
+            left_col = left_col.push(
+                button(
+                    row![
+                        status_dot(if conn.enabled { t.ok } else { t.ink_3 }, 7.0),
+                        column![
+                            text(&conn.id)
+                                .font(fonts::MONO_BOLD)
+                                .size(13.5)
+                                .color(t.ink),
+                            text(&conn.preset)
+                                .font(fonts::MONO)
+                                .size(11.5)
+                                .color(t.ink_3),
+                        ]
+                        .spacing(1)
+                        .width(Fill),
+                    ]
+                    .spacing(7)
+                    .align_y(Alignment::Center),
+                )
+                .width(Fill)
+                .padding([7, 9])
+                .style(if selected {
+                    theme::btn_default
+                } else {
+                    theme::btn_ghost
+                })
+                .on_press(Message::HookSetupSelectConn(idx)),
+            );
+        }
+    }
+
+    left_col = left_col.push(hairline(t.rule_soft));
+    left_col = left_col.push(kicker("ADD PRESET", t.ink_3));
+    if info.descriptor.presets.is_empty() {
+        left_col = left_col.push(
+            button(text("+ Add connection").font(fonts::UI_MEDIUM).size(13))
+                .width(Fill)
+                .padding([5, 9])
+                .style(theme::btn_default)
+                .on_press(Message::HookSetupAddPreset(String::new())),
+        );
+    } else {
+        for preset in &info.descriptor.presets {
+            let pid = preset.id.clone();
+            left_col = left_col.push(
+                button(
+                    column![
+                        text(format!("+ {}", preset.label))
+                            .font(fonts::UI_MEDIUM)
+                            .size(13)
+                            .color(t.ink),
+                        if !preset.help.is_empty() {
+                            text(&preset.help).font(fonts::UI).size(11.5).color(t.ink_3)
+                        } else {
+                            text(&preset.id).font(fonts::MONO).size(11.5).color(t.ink_3)
+                        },
+                    ]
+                    .spacing(1),
+                )
+                .width(Fill)
+                .padding([6, 9])
+                .style(theme::btn_default)
+                .on_press(Message::HookSetupAddPreset(pid)),
+            );
+        }
+    }
+
+    // Right column: selected connection fields + live URL test.
+    let mut right_col = column![].spacing(10).width(Fill);
+    if let Some(idx) = state.selected_conn
+        && let Some(conn) = state.connections.get(idx)
+    {
+        right_col = right_col.push(
+            row![
+                text(&conn.id).font(fonts::MONO_BOLD).size(15).color(t.ink),
+                if !conn.preset.is_empty() {
+                    badge(&conn.preset, t.sky_soft, t.sky, t.sky_ink, true)
+                } else {
+                    Element::from(space::horizontal().width(0))
+                },
+                space::horizontal(),
+                text("Enabled").font(fonts::UI).size(13).color(t.ink_2),
+                toggler(conn.enabled).on_toggle(Message::HookSetupToggleConnEnabled),
+                button(text("Remove").font(fonts::UI_MEDIUM).size(12.5))
+                    .padding([4, 9])
+                    .style(theme::btn_danger)
+                    .on_press(Message::HookSetupRemoveConn),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        );
+
+        for field in &info.descriptor.fields {
+            if !field_visible(field, conn, state.show_advanced) {
+                continue;
+            }
+            let fid = field.id.clone();
+            let label_row = row![
+                text(&field.label)
+                    .font(fonts::UI_SEMIBOLD)
+                    .size(13.5)
+                    .color(t.ink),
+                if field.required {
+                    badge("required", t.duck_soft, t.duck_line, t.duck_ink, true)
+                } else {
+                    Element::from(space::horizontal().width(0))
+                },
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center);
+
+            let mut fcol = column![label_row].spacing(4).width(Fill);
+            if !field.help.is_empty() {
+                fcol = fcol.push(
+                    text(&field.help)
+                        .font(fonts::UI)
+                        .size(12.5)
+                        .color(t.ink_3)
+                        .width(Fill)
+                        .wrapping(text::Wrapping::WordOrGlyph),
+                );
+            }
+
+            match field.kind.as_str() {
+                "boolean" => {
+                    let cur = conn
+                        .values
+                        .get(&field.id)
+                        .map(|v| v == "true")
+                        .unwrap_or(field.default == "true");
+                    let fid_t = fid.clone();
+                    fcol = fcol.push(toggler(cur).on_toggle(move |next| {
+                        Message::HookSetupFieldChanged(
+                            fid_t.clone(),
+                            if next { "true" } else { "false" }.to_owned(),
+                        )
+                    }));
+                }
+                "choice" => {
+                    let choices = field_choices(field, &info.descriptor, &conn.preset);
+                    let cur = conn
+                        .values
+                        .get(&field.id)
+                        .map(String::as_str)
+                        .unwrap_or(field.default.as_str());
+                    let mut crow = row![].spacing(6);
+                    for choice in choices {
+                        let fid_c = fid.clone();
+                        let val_c = choice.clone();
+                        crow = crow.push(
+                            button(text(choice).font(fonts::MONO).size(12.5))
+                                .padding([3, 9])
+                                .style(theme::btn_pill(cur == choice))
+                                .on_press(Message::HookSetupFieldChanged(fid_c, val_c)),
+                        );
+                    }
+                    fcol = fcol.push(crow.wrap());
+                }
+                "secret" => {
+                    let secret = conn.credentials.get(&field.id);
+                    let mode = secret.map(|s| s.mode).unwrap_or(HookSecretMode::Replace);
+                    let val = secret.map(|s| s.value.as_str()).unwrap_or("");
+                    if let Some(existing) = secret.and_then(|s| s.existing.as_ref()) {
+                        fcol = fcol.push(
+                            text(format!(
+                                "Current credential: {}",
+                                format_key_source(existing)
+                            ))
+                            .font(fonts::MONO)
+                            .size(12)
+                            .color(t.ok),
+                        );
+                    }
+                    let mut modes = row![].spacing(5);
+                    let mode_list: &[HookSecretMode] =
+                        if secret.and_then(|s| s.existing.as_ref()).is_some() {
+                            &[
+                                HookSecretMode::Keep,
+                                HookSecretMode::Replace,
+                                HookSecretMode::Remove,
+                                HookSecretMode::Env,
+                                HookSecretMode::File,
+                                HookSecretMode::Keyring,
+                                HookSecretMode::Cmd,
+                            ]
+                        } else {
+                            &[
+                                HookSecretMode::Replace,
+                                HookSecretMode::Env,
+                                HookSecretMode::File,
+                                HookSecretMode::Keyring,
+                                HookSecretMode::Cmd,
+                            ]
+                        };
+                    for &m in mode_list {
+                        let fid_m = fid.clone();
+                        modes = modes.push(
+                            button(text(m.label()).font(fonts::MONO).size(12))
+                                .padding([3, 7])
+                                .style(theme::btn_pill(mode == m))
+                                .on_press(Message::HookSetupSecretMode(fid_m, m)),
+                        );
+                    }
+                    fcol = fcol.push(modes.wrap());
+
+                    if !matches!(mode, HookSecretMode::Keep | HookSecretMode::Remove) {
+                        let placeholder = match mode {
+                            HookSecretMode::Replace => "Enter secret token or key…",
+                            HookSecretMode::Env => "Environment variable name (e.g. GITHUB_TOKEN)",
+                            HookSecretMode::File => "Path to secret file",
+                            HookSecretMode::Keyring => "OS keyring entry name",
+                            HookSecretMode::Cmd => {
+                                "JSON command array (e.g. [\"op\",\"read\",...])"
+                            }
+                            _ => "",
+                        };
+                        let fid_v = fid.clone();
+                        fcol = fcol.push(
+                            text_input(placeholder, val)
+                                .secure(mode == HookSecretMode::Replace)
+                                .font(fonts::MONO)
+                                .size(13)
+                                .padding([6, 9])
+                                .width(Fill)
+                                .style(theme::field_input)
+                                .on_input(move |v| Message::HookSetupSecretValue(fid_v.clone(), v)),
+                        );
+                    }
+                }
+                _ => {
+                    let cur = conn.values.get(&field.id).map(String::as_str).unwrap_or("");
+                    let fid_v = fid.clone();
+                    fcol = fcol.push(
+                        text_input(&field.default, cur)
+                            .font(fonts::MONO)
+                            .size(13.5)
+                            .padding([6, 9])
+                            .width(Fill)
+                            .style(theme::field_input)
+                            .on_input(move |v| Message::HookSetupFieldChanged(fid_v.clone(), v)),
+                    );
+                }
+            }
+
+            right_col = right_col.push(
+                container(fcol)
+                    .padding([8, 10])
+                    .width(Fill)
+                    .style(theme::tool_card),
+            );
+        }
+
+        // Live access check bar.
+        let mut check_col = column![
+            kicker("TEST ACCESS (UNSAVED DRAFT)", t.ink_3),
+            row![
+                text_input("Sample URL to test against…", &state.sample_url)
+                    .font(fonts::MONO)
+                    .size(13)
+                    .padding([6, 9])
+                    .width(Fill)
+                    .style(theme::field_input)
+                    .on_input(Message::HookSetupSampleUrl),
+                if state.checking_request.is_some() {
+                    button(text("Cancel check").font(fonts::UI_MEDIUM).size(13))
+                        .padding([6, 11])
+                        .style(theme::btn_danger)
+                        .on_press(Message::HookSetupCancelCheck)
+                } else {
+                    button(text("Test connection").font(fonts::UI_MEDIUM).size(13))
+                        .padding([6, 11])
+                        .style(theme::btn_default)
+                        .on_press_maybe(
+                            (!state.sample_url.trim().is_empty())
+                                .then_some(Message::HookSetupCheck),
+                        )
+                },
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        ]
+        .spacing(6);
+
+        if let Some((status, msg)) = &state.check_result {
+            let tone = if status == "ok" {
+                NoticeTone::Success
+            } else {
+                NoticeTone::Error
+            };
+            check_col = check_col.push(
+                container(
+                    text(format!("{status}: {msg}"))
+                        .font(fonts::MONO)
+                        .size(12.5)
+                        .color(if status == "ok" { t.ok } else { t.fail })
+                        .width(Fill)
+                        .wrapping(text::Wrapping::WordOrGlyph),
+                )
+                .padding([6, 9])
+                .width(Fill)
+                .style(theme::notice_box(tone)),
+            );
+        }
+        right_col = right_col.push(
+            container(check_col)
+                .padding([8, 10])
+                .width(Fill)
+                .style(theme::soft_card),
+        );
+    } else {
+        right_col = right_col.push(
+            text("Select a connection on the left or add one from a preset.")
+                .font(fonts::PROSE_ITALIC)
+                .size(15)
+                .color(t.ink_3),
+        );
+    }
+
+    let split = row![
+        scrollable(left_col)
+            .height(Length::Fixed(370.0))
+            .style(theme::scrollable_paper),
+        scrollable(right_col)
+            .width(Fill)
+            .height(Length::Fixed(370.0))
+            .style(theme::scrollable_paper),
+    ]
+    .spacing(14)
+    .width(Fill);
+
+    let can_save = info.writable && !state.saving;
+    let footer = row![
+        text(format!("Config source: {}", info.source))
+            .font(fonts::MONO)
+            .size(12)
+            .color(t.ink_3)
+            .width(Fill),
+        button(
+            text(if state.saving { "Saving…" } else { "Save" })
+                .font(fonts::UI_MEDIUM)
+                .size(13.5),
+        )
+        .padding([6, 12])
+        .style(theme::btn_default)
+        .on_press_maybe(can_save.then_some(Message::HookSetupSave(None))),
+        button(
+            text(if state.saving {
+                "Saving…"
+            } else {
+                "Save & enable"
+            })
+            .font(fonts::UI_SEMIBOLD)
+            .size(13.5),
+        )
+        .padding([6, 13])
+        .style(theme::btn_primary)
+        .on_press_maybe(can_save.then_some(Message::HookSetupSave(Some(true)))),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center);
+
+    column![top, split, hairline(t.rule_soft), footer]
+        .spacing(10)
+        .width(Fill)
         .into()
 }

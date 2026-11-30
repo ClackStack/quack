@@ -40,14 +40,12 @@ tasks:
   build:
     desc: Build both the TUI (quack) and desktop GUI (quack-gui) in debug mode
     cmds:
-      - task: build-tui
-      - task: build-gui
+      - cargo build --locked -p quack-cli -p quack-gui
 
   build-release:
     desc: Build both the TUI (quack) and desktop GUI (quack-gui) in release mode
     cmds:
-      - task: build-tui-release
-      - task: build-gui-release
+      - cargo build --release --locked -p quack-cli -p quack-gui
 
   # --- Run & Dev ---
 
@@ -78,7 +76,7 @@ tasks:
   install:
     desc: Build from source and install both TUI and desktop GUI locally (~/.local by default)
     cmds:
-      - ./scripts/install.sh --from-source {{.CLI_ARGS}}
+      - ./scripts/install.sh --from-source --tui --gui {{.CLI_ARGS}}
 
   install-tui:
     desc: Build from source and install only the TUI (quack) locally

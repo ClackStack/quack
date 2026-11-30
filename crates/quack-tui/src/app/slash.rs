@@ -312,7 +312,7 @@ impl App {
                     .map(str::to_owned);
                 self.ops.push(Op::ForkWorktree { name });
             }
-            "fork" => self.ops.push(Op::ForkSession),
+            "fork" => self.ops.push(Op::ForkSession { title: None }),
             "export" => {
                 let (first, rest) = args.split_once(char::is_whitespace).unwrap_or((args, ""));
                 let (format, path) = match first {

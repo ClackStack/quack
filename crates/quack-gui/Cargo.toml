@@ -10,6 +10,7 @@ authors.workspace = true
 publish = false
 
 [dependencies]
+arboard = { version = "3.7", default-features = false, features = ["image-data", "wayland-data-control"] }
 quack-config.workspace = true
 quack-core.workspace = true
 quack-protocol.workspace = true
@@ -33,12 +34,15 @@ image = { version = "0.25", default-features = false, features = [
     "gif",
     "webp",
 ] }
+notify-rust = { version = "4.19", default-features = false, features = ["z-with-tokio"] }
 open = "5"
 regex.workspace = true
 rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "tokio"] }
 serde.workspace = true
 serde_json.workspace = true
+tempfile.workspace = true
 tokio.workspace = true
+toml.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 
@@ -46,7 +50,6 @@ tracing-subscriber.workspace = true
 nix = { version = "0.31.3", default-features = false, features = ["signal"], optional = true }
 
 [dev-dependencies]
-tempfile.workspace = true
 wiremock.workspace = true
 
 [features]

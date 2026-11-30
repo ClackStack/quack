@@ -30,6 +30,7 @@ pub fn view<'a>(
     recent: &'a [RecentFolder],
     collapsed_projects: &'a HashSet<TabId>,
     rail_tab: RailTab,
+    job_filter: Option<JobCategory>,
     opening: bool,
     river_phase: f32,
     theme: &Theme,
@@ -126,7 +127,7 @@ pub fn view<'a>(
         RailTab::Projects => {
             projects_panel(active, sessions, recent, collapsed_projects, opening, t)
         }
-        RailTab::Jobs => jobs_panel(active.tab, sessions, river_phase, t),
+        RailTab::Jobs => jobs_panel(active.tab, sessions, job_filter, river_phase, t),
     };
 
     let content = column![
@@ -519,17 +520,51 @@ fn active_project_card<'a>(
 fn jobs_panel<'a>(
     active_tab: TabId,
     sessions: &'a [SessionState],
+    filter: Option<JobCategory>,
     river_phase: f32,
     t: Tokens,
 ) -> Element<'a, Message> {
-    let jobs = sort_jobs(sessions);
-    let mut col = column![kicker("ACTIVE JOBS (TRIAGE)", t.cloth_mut)]
-        .spacing(8)
-        .width(Fill);
+    let counts = summarize_jobs(sessions);
+    let mut filters = row![].spacing(4);
+    for (category, label) in [
+        (None, "All"),
+        (Some(JobCategory::Input), "Input"),
+        (Some(JobCategory::Error), "Issues"),
+        (Some(JobCategory::Working), "Live"),
+        (Some(JobCategory::Ready), "Ready"),
+    ] {
+        filters = filters.push(
+            button(text(label).font(fonts::UI_MEDIUM).size(12.5))
+                .padding([4, 6])
+                .style(theme::btn_pond_tab(filter == category))
+                .on_press(Message::SetJobFilter(category)),
+        );
+    }
+    let mut col = column![
+        container(
+            text(format!(
+                "{} need input · {} issues · {} live · {} ready",
+                counts.input, counts.error, counts.working, counts.ready
+            ))
+            .font(fonts::UI)
+            .size(13.5)
+            .color(t.cloth_ink)
+        )
+        .padding([7, 8])
+        .width(Fill)
+        .style(theme::pond_job),
+        filters.wrap(),
+    ]
+    .spacing(8)
+    .width(Fill);
+    let jobs: Vec<_> = sort_jobs(sessions)
+        .into_iter()
+        .filter(|job| filter.is_none_or(|category| category == job.category))
+        .collect();
 
     if jobs.is_empty() {
         col = col.push(
-            text("No open workspace jobs.")
+            text("No jobs in this view.")
                 .font(fonts::PROSE_ITALIC)
                 .size(14.5)
                 .color(t.cloth_mut),
@@ -538,6 +573,7 @@ fn jobs_panel<'a>(
     }
 
     for job in jobs {
+        let session = sessions.iter().find(|s| s.tab == job.tab);
         let is_current = job.tab == active_tab;
         let dot_col = category_color(job.category, t);
 
@@ -583,10 +619,7 @@ fn jobs_panel<'a>(
         .width(Fill);
 
         if job.plan_total > 0 {
-            let paddling = sessions
-                .iter()
-                .find(|s| s.tab == job.tab)
-                .is_some_and(|s| s.plan.contains("[~]"));
+            let paddling = session.is_some_and(|s| s.plan.contains("[~]"));
             card_col = card_col.push(plan_river(
                 job.plan_fraction,
                 job.plan_done == job.plan_total,
@@ -595,6 +628,43 @@ fn jobs_panel<'a>(
                 true,
                 t,
             ));
+        }
+
+        if let Some(session) = session {
+            for (index, run) in session.agents.iter().enumerate().rev().take(3) {
+                let color = match run.ok {
+                    None => t.duck,
+                    Some(true) => t.cloth_ok,
+                    Some(false) => t.cloth_fail,
+                };
+                card_col = card_col.push(
+                    button(
+                        row![
+                            status_dot(color, 6.0),
+                            text(&run.agent)
+                                .font(fonts::UI_MEDIUM)
+                                .size(12.5)
+                                .color(t.cloth_ink),
+                            text(&run.description)
+                                .font(fonts::UI)
+                                .size(12.5)
+                                .color(t.cloth_dim)
+                                .width(Fill)
+                                .wrapping(text::Wrapping::WordOrGlyph),
+                            icons::chevron_right(11.0, Some(t.cloth_mut)),
+                        ]
+                        .spacing(5)
+                        .align_y(Alignment::Center),
+                    )
+                    .width(Fill)
+                    .padding([3, 6])
+                    .style(theme::btn_pond_mini)
+                    .on_press(Message::OpenJobAgent {
+                        tab: job.tab,
+                        index,
+                    }),
+                );
+            }
         }
 
         let mut actions = row![

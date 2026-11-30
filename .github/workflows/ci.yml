@@ -30,6 +30,11 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --all --check
         if: matrix.name == 'linux-x64'
+      - name: Offline source installer and native GUI archive tests
+        if: matrix.name == 'linux-x64'
+        run: |
+          sudo apt-get install -y --no-install-recommends desktop-file-utils
+          python3 scripts/test_install.py -v
       - run: cargo clippy --workspace --all-targets --locked
       - run: cargo test --workspace --locked
       - name: minimal enterprise feature set builds

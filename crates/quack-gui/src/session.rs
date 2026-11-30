@@ -1,13 +1,13 @@
 //! Per-workspace session state machine reducing protocol `Event`s into
 //! transcript entries, context gauges, approvals, sub-agents, and inspector data.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::Instant;
 
 use iced::widget::text_editor;
 use quack_protocol::{
     ApprovalPolicy, ApprovalRequest, CallId, CommandInfo, CompatFolder, ContextReport,
-    DetectedServer, DoctorCheck, EgressEntry, EgressStats, Event, InstructionFile,
+    DetectedServer, DoctorCheck, EgressEntry, EgressStats, Event, HookSetupInfo, InstructionFile,
     LspDiagnosticItem, LspServerInfo, McpServerInfo, MemoryNote, ProfileInfo, ProviderConnection,
     ProviderModels, Question, ReplayItem, RewindPoint, ServiceInfo, SessionSummary, SkillInfo,
     StatsReport, ToolProbeReport, TurnId, Usage, WorkMode,
@@ -76,12 +76,16 @@ pub enum TranscriptItem {
 
 #[derive(Debug, Clone)]
 pub struct AgentStep {
+    pub call_id: String,
     pub summary: String,
     pub ok: Option<bool>,
     pub result: Option<String>,
+    pub output: String,
+    pub started_at: Option<Instant>,
+    pub duration_ms: Option<u64>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct AgentRun {
     pub id: String,
     pub call_id: String,
@@ -89,10 +93,21 @@ pub struct AgentRun {
     pub description: String,
     pub model: String,
     pub text: String,
+    pub reasoning: String,
+    pub markdown: Markdown,
     pub tool_calls: usize,
     pub ok: Option<bool>,
     pub summary: String,
     pub steps: Vec<AgentStep>,
+    pub started_at: Option<Instant>,
+    pub duration_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct UpdateNotice {
+    pub current: String,
+    pub latest: String,
+    pub url: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -217,6 +232,16 @@ struct PlanTurn {
     checklist_updated: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PendingRestore {
+    Undo,
+    Rewind {
+        back: u32,
+        conversation: bool,
+        files: bool,
+    },
+}
+
 /// Complete live state for one workspace tab.
 #[derive(Debug)]
 pub struct SessionState {
@@ -235,11 +260,14 @@ pub struct SessionState {
     // Transcript & turn lifecycle
     next_item_id: u64,
     pub items: Vec<TranscriptItem>,
+    pub transcript_pinned: bool,
+    pub transcript_scroll_y: f32,
     pub streaming: bool,
     pub turn_pending: bool,
     pub turn_started_at: Option<Instant>,
     pub turn_tools_count: u32,
     pub queued_reason: Option<String>,
+    queued_prompts: VecDeque<SubmittedPrompt>,
     pub last_usage: Option<Usage>,
 
     // Composer draft & attachments
@@ -307,11 +335,15 @@ pub struct SessionState {
     pub egress_entries: Vec<EgressEntry>,
     pub egress_stats: EgressStats,
     pub rewind_points: Vec<RewindPoint>,
+    pub pending_restore: Option<PendingRestore>,
+    pub restore_conflicts: Vec<String>,
     pub compat_folders: Vec<CompatFolder>,
     pub compat_importing: Option<String>,
     pub model_speeds: HashMap<String, f32>,
     pub hook_runs: Vec<HookRunEntry>,
     pub hook_payload_choice: Option<(String, String)>,
+    pub update_notice: Option<UpdateNotice>,
+    pub update_status: Option<String>,
 
     // Issues & transient UX flags
     pub action_error: Option<String>,
@@ -322,18 +354,56 @@ pub struct SessionState {
     pub skills_drawer_open: bool,
 }
 
+#[derive(Debug)]
+pub enum HookSetupSignal {
+    Loaded {
+        request: u64,
+        info: Box<HookSetupInfo>,
+    },
+    Saved {
+        request: u64,
+        info: Box<HookSetupInfo>,
+        note: Option<String>,
+    },
+    Pending {
+        request: u64,
+    },
+    Failed {
+        request: u64,
+        message: String,
+    },
+    CheckResult {
+        request: u64,
+        status: String,
+        message: String,
+    },
+}
+
 /// Side-effect signals returned by [`SessionState::apply_payload`] so the top-level
 /// app can snap scrollbars, request user attention, or open newly created worktrees.
 #[derive(Debug, Default)]
 pub struct EventOutcome {
     pub scroll_to_end: bool,
-    pub request_attention: bool,
+    pub attention: Option<&'static str>,
+    pub model_speed_sample: Option<f32>,
+    pub mcp_saved: Option<String>,
+    pub error: Option<String>,
     pub open_url: Option<String>,
     pub open_worktree: Option<(String, String)>,
     pub refresh_inspectors: bool,
+    pub refresh_mcp: bool,
     pub theme_from_config: Option<String>,
     pub markdown_changed: bool,
     pub focus_composer: bool,
+    pub model_switched_with_efforts: bool,
+    pub hook_event: Option<HookSetupSignal>,
+}
+
+#[derive(Debug)]
+struct SubmittedPrompt {
+    text: String,
+    files: Vec<String>,
+    images: Vec<String>,
 }
 
 impl SessionState {
@@ -351,11 +421,14 @@ impl SessionState {
             closed_reason: None,
             next_item_id: 1,
             items: Vec::new(),
+            transcript_pinned: true,
+            transcript_scroll_y: 0.0,
             streaming: false,
             turn_pending: false,
             turn_started_at: None,
             turn_tools_count: 0,
             queued_reason: None,
+            queued_prompts: VecDeque::new(),
             last_usage: None,
             draft: text_editor::Content::new(),
             attached_files: Vec::new(),
@@ -413,11 +486,15 @@ impl SessionState {
             egress_entries: Vec::new(),
             egress_stats: EgressStats::default(),
             rewind_points: Vec::new(),
+            pending_restore: None,
+            restore_conflicts: Vec::new(),
             compat_folders: Vec::new(),
             compat_importing: None,
             model_speeds: HashMap::new(),
             hook_runs: Vec::new(),
             hook_payload_choice: None,
+            update_notice: None,
+            update_status: None,
             action_error: None,
             issue: None,
             setup_open: false,
@@ -519,6 +596,22 @@ impl SessionState {
         None
     }
 
+    pub fn submit_user_message(&mut self, text: String, files: Vec<String>, images: Vec<String>) {
+        self.queued_prompts.push_back(SubmittedPrompt {
+            text,
+            files,
+            images,
+        });
+        if !self.streaming {
+            self.turn_pending = true;
+        }
+    }
+
+    pub fn cancel_queued_prompts(&mut self) {
+        self.queued_prompts.clear();
+        self.queued_reason = None;
+    }
+
     pub fn push_user_message(&mut self, text: String, files: Vec<String>, images: Vec<String>) {
         let id = self.alloc_id();
         self.items.push(TranscriptItem::User {
@@ -527,10 +620,15 @@ impl SessionState {
             files,
             images,
         });
-        self.turn_pending = true;
+        if !self.streaming {
+            self.turn_pending = true;
+        }
+        self.transcript_pinned = true;
         self.action_error = None;
         self.issue = None;
         self.plan_review = None;
+        self.restore_conflicts.clear();
+        self.pending_restore = None;
     }
 
     pub fn push_system_note(&mut self, tone: NoticeTone, text: impl Into<String>) {
@@ -687,7 +785,7 @@ impl SessionState {
                     summary,
                     changed,
                 });
-                outcome.request_attention = true;
+                outcome.attention = Some("Workspace trust decision required");
             }
             Event::CompatFolders { folders } => {
                 self.compat_folders = folders;
@@ -698,6 +796,9 @@ impl SessionState {
                     .session_id
                     .as_deref()
                     .is_some_and(|prev| prev != session.id.0.as_str());
+                let switched_model = self.current_model.is_some()
+                    && self.current_model != session.model
+                    && !switched_session;
                 self.session_id = Some(session.id.0);
                 self.current_model = session.model;
                 self.current_profile = Some(session.profile);
@@ -705,6 +806,9 @@ impl SessionState {
                 self.reasoning_efforts = session.reasoning_efforts;
                 self.switching = false;
                 self.setup_working = false;
+                if switched_model && !self.reasoning_efforts.is_empty() {
+                    outcome.model_switched_with_efforts = true;
+                }
                 if self.current_model.is_some() {
                     self.setup_open = false;
                 }
@@ -738,12 +842,25 @@ impl SessionState {
             Event::SessionList { sessions } => {
                 self.sessions = sessions;
             }
+            Event::UserTurnStarting => {
+                if let Some(prompt) = self.queued_prompts.pop_front() {
+                    let pinned = self.transcript_pinned;
+                    self.push_user_message(prompt.text, prompt.files, prompt.images);
+                    self.transcript_pinned = pinned;
+                    outcome.scroll_to_end = true;
+                }
+                if self.queued_prompts.is_empty() {
+                    self.queued_reason = None;
+                }
+            }
             Event::TurnStarted { turn } => {
                 self.streaming = true;
                 self.turn_pending = false;
                 self.turn_started_at = Some(Instant::now());
                 self.turn_tools_count = 0;
-                self.queued_reason = None;
+                if self.queued_prompts.is_empty() {
+                    self.queued_reason = None;
+                }
                 self.plan_review = None;
                 self.plan_turn = (self.work_mode == WorkMode::Plan).then_some(PlanTurn {
                     id: turn,
@@ -767,8 +884,15 @@ impl SessionState {
                     markdown,
                     streaming: true,
                     ..
-                }) = self.items.last_mut()
-                {
+                }) = self.items.iter_mut().rev().find(|item| {
+                    matches!(
+                        item,
+                        TranscriptItem::Assistant {
+                            streaming: true,
+                            ..
+                        }
+                    )
+                }) {
                     existing.push_str(&text);
                     markdown.push_str(&text);
                 } else {
@@ -791,8 +915,15 @@ impl SessionState {
                     markdown,
                     streaming: true,
                     ..
-                }) = self.items.last_mut()
-                {
+                }) = self.items.iter_mut().rev().find(|item| {
+                    matches!(
+                        item,
+                        TranscriptItem::Assistant {
+                            streaming: true,
+                            ..
+                        }
+                    )
+                }) {
                     *existing = text.clone();
                     **markdown = Markdown::parse(&text);
                 } else if !text.is_empty() {
@@ -806,6 +937,7 @@ impl SessionState {
                     });
                 }
                 outcome.markdown_changed = true;
+                outcome.scroll_to_end = true;
             }
             Event::ReasoningDelta { text } => {
                 self.streaming = true;
@@ -814,8 +946,15 @@ impl SessionState {
                     text: existing,
                     streaming: true,
                     ..
-                }) = self.items.last_mut()
-                {
+                }) = self.items.iter_mut().rev().find(|item| {
+                    matches!(
+                        item,
+                        TranscriptItem::Reasoning {
+                            streaming: true,
+                            ..
+                        }
+                    )
+                }) {
                     existing.push_str(&text);
                 } else {
                     let id = self.alloc_id();
@@ -897,17 +1036,17 @@ impl SessionState {
                     request,
                     always,
                 });
-                outcome.request_attention = true;
+                outcome.attention = Some("Approval required");
                 outcome.scroll_to_end = true;
             }
             Event::Questions { call_id, questions } => {
                 self.questions = Some(PendingQuestions { call_id, questions });
-                outcome.request_attention = true;
+                outcome.attention = Some("Question waiting for your answer");
                 outcome.scroll_to_end = true;
             }
             Event::StepLimitReached { turn, limit } => {
                 self.step_limit = Some(StepLimitPrompt { turn, limit });
-                outcome.request_attention = true;
+                outcome.attention = Some("Turn paused at the step limit");
                 outcome.scroll_to_end = true;
             }
             Event::TurnComplete { turn, usage } => {
@@ -982,6 +1121,7 @@ impl SessionState {
                 }
                 outcome.refresh_inspectors = true;
                 outcome.scroll_to_end = true;
+                outcome.attention = Some("Turn complete");
             }
             Event::TurnAborted { turn, reason } => {
                 if self
@@ -1074,6 +1214,7 @@ impl SessionState {
                     && let Some(model) = &self.current_model
                 {
                     self.model_speeds.insert(model.clone(), tps);
+                    outcome.model_speed_sample = Some(tps);
                 }
             }
             Event::Stats { report } => {
@@ -1103,6 +1244,11 @@ impl SessionState {
                 self.services = services;
             }
             Event::SignInUrl { id, url } => {
+                if id.starts_with("mcp:")
+                    && self.signing_in.as_ref().is_none_or(|state| state.id != id)
+                {
+                    return;
+                }
                 self.signing_in = Some(SignInState {
                     id,
                     url: Some(url.clone()),
@@ -1111,6 +1257,11 @@ impl SessionState {
                 outcome.open_url = Some(url);
             }
             Event::SignInResult { id, error } => {
+                if id.starts_with("mcp:")
+                    && self.signing_in.as_ref().is_none_or(|state| state.id != id)
+                {
+                    return;
+                }
                 self.signing_in = None;
                 self.setup_working = false;
                 if let Some(err) = error {
@@ -1205,28 +1356,68 @@ impl SessionState {
                     description,
                     model,
                     text: String::new(),
+                    reasoning: String::new(),
+                    markdown: Markdown::default(),
                     tool_calls: 0,
                     ok: None,
                     summary: String::new(),
                     steps: Vec::new(),
+                    started_at: Some(Instant::now()),
+                    duration_ms: None,
                 });
             }
             Event::Agent { id, inner } => {
                 if let Some(run) = self.agents.iter_mut().find(|a| a.id == id) {
                     match *inner {
-                        Event::AssistantDelta { text } => run.text.push_str(&text),
+                        Event::AssistantDelta { text } => {
+                            let hl = text.contains('\n') || text.contains("```");
+                            run.text.push_str(&text);
+                            run.markdown.push_str(&text);
+                            if hl {
+                                outcome.markdown_changed = true;
+                            }
+                        }
+                        Event::AssistantRewrite { text } => {
+                            run.text = text.clone();
+                            run.markdown = Markdown::parse(&text);
+                            outcome.markdown_changed = true;
+                        }
+                        Event::ReasoningDelta { text } => {
+                            run.reasoning.push_str(&text);
+                        }
                         Event::ToolCallBegin { call } => {
                             run.tool_calls += 1;
                             run.steps.push(AgentStep {
+                                call_id: call.call_id.0,
                                 summary: call.summary,
                                 ok: None,
                                 result: None,
+                                output: String::new(),
+                                started_at: Some(Instant::now()),
+                                duration_ms: None,
                             });
                         }
-                        Event::ToolCallEnd { result, .. } => {
-                            if let Some(step) = run.steps.last_mut() {
+                        Event::ToolCallOutputDelta { call_id, chunk } => {
+                            if let Some(step) =
+                                run.steps.iter_mut().rev().find(|s| s.call_id == call_id.0)
+                            {
+                                step.output.push_str(&chunk);
+                            }
+                        }
+                        Event::ToolCallEnd { call_id, result } => {
+                            let target =
+                                run.steps.iter_mut().rev().find(|s| s.call_id == call_id.0);
+                            if let Some(step) = target {
                                 step.ok = Some(result.ok);
                                 step.result = Some(result.summary);
+                                if let Some(start) = step.started_at.take() {
+                                    step.duration_ms = Some(start.elapsed().as_millis() as u64);
+                                }
+                                if step.output.is_empty()
+                                    && let Some(detail) = result.detail
+                                {
+                                    step.output = detail;
+                                }
                             }
                         }
                         _ => {}
@@ -1237,6 +1428,10 @@ impl SessionState {
                 if let Some(run) = self.agents.iter_mut().find(|a| a.id == id) {
                     run.ok = Some(ok);
                     run.summary = summary;
+                    if let Some(start) = run.started_at.take() {
+                        run.duration_ms = Some(start.elapsed().as_millis() as u64);
+                    }
+                    outcome.markdown_changed = true;
                 }
             }
             Event::LspServers { servers } => {
@@ -1253,12 +1448,14 @@ impl SessionState {
             }
             Event::McpChanged { id, message } => {
                 self.push_system_note(NoticeTone::Info, format!("MCP {id}: {message}"));
+                outcome.refresh_mcp = true;
             }
             Event::McpEnabled { id, path } => {
                 self.push_system_note(NoticeTone::Success, format!("Enabled MCP {id} ({path})"));
             }
             Event::McpServerSaved { id, path } => {
                 self.push_system_note(NoticeTone::Success, format!("Saved MCP {id} ({path})"));
+                outcome.mcp_saved = Some(id);
             }
             Event::Skills { skills } => {
                 self.skills = skills;
@@ -1320,8 +1517,24 @@ impl SessionState {
                 self.rewind_points = points;
             }
             Event::Rewound { back, text } => {
+                // Cut the visible transcript at the same user message (counted from the end).
+                let cut_at = self
+                    .items
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .filter(|(_, item)| matches!(item, TranscriptItem::User { .. }))
+                    .nth(back.saturating_sub(1) as usize)
+                    .map(|(idx, _)| idx);
+                if let Some(idx) = cut_at {
+                    self.items.truncate(idx);
+                    self.rebuild_edited_files();
+                }
                 self.plan_review = None;
                 self.plan_turn = None;
+                self.context = None;
+                self.restore_conflicts.clear();
+                self.pending_restore = None;
                 self.push_system_note(
                     NoticeTone::Info,
                     format!("Rewound {back} message(s) — restored prompt to composer."),
@@ -1336,11 +1549,30 @@ impl SessionState {
                 restored,
                 conflicts,
             } => {
-                let mut msg = format!("Restored {} file(s)", restored.len());
-                if !conflicts.is_empty() {
-                    msg.push_str(&format!(" · skipped {} modified since", conflicts.len()));
+                if !restored.is_empty() {
+                    self.push_system_note(
+                        NoticeTone::Info,
+                        format!(
+                            "Restored {} file(s): {}",
+                            restored.len(),
+                            restored.join(", ")
+                        ),
+                    );
                 }
-                self.push_system_note(NoticeTone::Info, msg);
+                if !conflicts.is_empty() {
+                    self.restore_conflicts = conflicts.clone();
+                    self.push_system_note(
+                        NoticeTone::Warn,
+                        format!(
+                            "Skipped {} file(s) modified externally: {}",
+                            conflicts.len(),
+                            conflicts.join(", ")
+                        ),
+                    );
+                } else {
+                    self.restore_conflicts.clear();
+                    self.pending_restore = None;
+                }
             }
             Event::WorktreeCreated {
                 path,
@@ -1376,17 +1608,31 @@ impl SessionState {
                 self.push_system_note(NoticeTone::Warn, message);
             }
             Event::Error { error } => {
-                self.streaming = false;
-                self.turn_pending = false;
+                if self.turn_started_at.is_none() {
+                    self.turn_pending = false;
+                }
                 self.setup_working = false;
                 self.issue = Some(JobIssue {
                     tone: NoticeTone::Error,
                     message: error.message.clone(),
                 });
+                outcome.error = Some(error.message.clone());
                 self.push_system_note(NoticeTone::Error, error.message);
-                outcome.request_attention = true;
+                outcome.attention = Some("A session error needs attention");
             }
             Event::UpdateAvailable { current, latest } => {
+                self.update_notice = Some(UpdateNotice {
+                    current: current.clone(),
+                    latest: latest.clone(),
+                    url: self
+                        .info
+                        .as_ref()
+                        .map(|info| &info.egress.updates_url)
+                        .filter(|url| !url.is_empty())
+                        .cloned(),
+                });
+                self.update_status =
+                    Some(format!("Update available: {latest} (running {current})"));
                 self.push_system_note(
                     NoticeTone::Sky,
                     format!("quack {latest} is available (running {current})."),
@@ -1396,17 +1642,26 @@ impl SessionState {
                 current,
                 latest,
                 update_available,
+                url,
                 error,
-                ..
             } => {
                 if let Some(err) = error {
+                    self.update_status = Some(format!("Update check failed: {err}"));
                     self.push_system_note(NoticeTone::Warn, format!("Update check failed: {err}"));
                 } else if update_available && let Some(latest) = latest {
+                    self.update_notice = Some(UpdateNotice {
+                        current: current.clone(),
+                        latest: latest.clone(),
+                        url,
+                    });
+                    self.update_status =
+                        Some(format!("Update available: {latest} (running {current})"));
                     self.push_system_note(
                         NoticeTone::Sky,
                         format!("quack {latest} is available (running {current})."),
                     );
                 } else {
+                    self.update_status = Some(format!("quack {current} is up to date."));
                     self.push_system_note(
                         NoticeTone::Info,
                         format!("quack {current} is up to date."),
@@ -1445,17 +1700,45 @@ impl SessionState {
                 };
                 self.push_system_note(NoticeTone::Success, msg);
             }
-            Event::HookSetup { .. }
-            | Event::HookSetupSaved { .. }
-            | Event::HookSetupPending { .. }
-            | Event::HookSetupFailed { .. }
-            | Event::HookCheckResult { .. }
-            | Event::ShutdownComplete => {}
+            Event::HookSetup { request, info } => {
+                outcome.hook_event = Some(HookSetupSignal::Loaded { request, info });
+            }
+            Event::HookSetupSaved {
+                request,
+                info,
+                note,
+            } => {
+                outcome.hook_event = Some(HookSetupSignal::Saved {
+                    request,
+                    info: Box::new(info),
+                    note,
+                });
+            }
+            Event::HookSetupPending { request } => {
+                outcome.hook_event = Some(HookSetupSignal::Pending { request });
+            }
+            Event::HookSetupFailed { request, message } => {
+                outcome.hook_event = Some(HookSetupSignal::Failed { request, message });
+            }
+            Event::HookCheckResult {
+                request,
+                status,
+                message,
+            } => {
+                outcome.hook_event = Some(HookSetupSignal::CheckResult {
+                    request,
+                    status,
+                    message,
+                });
+            }
+            Event::ShutdownComplete => {}
         }
     }
 
     fn clear_conversation_view(&mut self) {
         self.items.clear();
+        self.transcript_pinned = true;
+        self.transcript_scroll_y = 0.0;
         self.edited_files.clear();
         self.agents.clear();
         self.plan.clear();
@@ -1471,6 +1754,28 @@ impl SessionState {
         self.turn_started_at = None;
         self.turn_tools_count = 0;
         self.queued_reason = None;
+        self.restore_conflicts.clear();
+        self.pending_restore = None;
+    }
+
+    fn rebuild_edited_files(&mut self) {
+        self.edited_files.clear();
+        let entries: Vec<(u64, String)> = self
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                TranscriptItem::Tool {
+                    id,
+                    ok: Some(true),
+                    detail: Some(d),
+                    ..
+                } => Some((*id, d.clone())),
+                _ => None,
+            })
+            .collect();
+        for (id, detail) in entries {
+            self.record_diffs_from_detail(id, &detail);
+        }
     }
 
     fn finish_active_reasoning(&mut self) {
@@ -1734,6 +2039,74 @@ mod tests {
         session.work_mode = WorkMode::Plan;
         session.current_model = Some("mock/tiny".into());
         session
+    }
+
+    #[test]
+    fn follow_up_enters_the_transcript_only_when_the_engine_starts_it() {
+        let mut s = plan_session();
+        s.submit_user_message("first".into(), vec![], vec![]);
+        emit(&mut s, Event::UserTurnStarting);
+        emit(&mut s, Event::TurnStarted { turn: TurnId(1) });
+        emit(
+            &mut s,
+            Event::AssistantDelta {
+                text: "First".into(),
+            },
+        );
+        s.submit_user_message("follow up".into(), vec!["notes.txt".into()], vec![]);
+        emit(
+            &mut s,
+            Event::TurnQueued {
+                waiting_for: "the current turn".into(),
+            },
+        );
+        emit(
+            &mut s,
+            Event::AssistantDelta {
+                text: " reply".into(),
+            },
+        );
+        assert_eq!(s.items.len(), 2);
+        assert!(
+            matches!(s.items.last(), Some(TranscriptItem::Assistant { text, .. }) if text == "First reply")
+        );
+        emit(
+            &mut s,
+            Event::TurnComplete {
+                turn: TurnId(1),
+                usage: Usage::default(),
+            },
+        );
+        emit(&mut s, Event::UserTurnStarting);
+        emit(&mut s, Event::TurnStarted { turn: TurnId(2) });
+        assert!(
+            matches!(s.items.last(), Some(TranscriptItem::User { text, files, .. }) if text == "follow up" && files == &["notes.txt"])
+        );
+    }
+
+    #[test]
+    fn rewind_truncates_at_the_selected_prompt_and_restores_its_draft() {
+        let mut s = plan_session();
+        s.push_user_message("keep".into(), vec![], vec![]);
+        s.push_system_note(NoticeTone::Info, "keep this note");
+        s.push_user_message("discard".into(), vec![], vec![]);
+        s.push_system_note(NoticeTone::Info, "discard this note");
+        s.push_user_message("discard again".into(), vec![], vec![]);
+
+        emit(
+            &mut s,
+            Event::Rewound {
+                back: 2,
+                text: "discard".into(),
+            },
+        );
+
+        assert_eq!(s.draft.text(), "discard");
+        assert_eq!(s.items.len(), 3);
+        assert!(matches!(&s.items[0], TranscriptItem::User { text, .. } if text == "keep"));
+        assert!(
+            matches!(&s.items[1], TranscriptItem::System { text, .. } if text == "keep this note")
+        );
     }
 
     #[test]
