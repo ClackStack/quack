@@ -5,8 +5,11 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
+import tomllib
 import unittest
+from urllib.parse import urlsplit
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -93,6 +96,32 @@ done
         self.assertTrue((self.bindir / "quack").is_file())
         self.assertTrue((self.defaults / "config.toml").is_file())
 
+    def test_combined_source_install_preserves_plucked_defaults_until_full(self):
+        local_providers = set()
+        for path in (ROOT / "defaults/providers.d").glob("*.toml"):
+            host = urlsplit(tomllib.loads(path.read_text())["base_url"]).hostname
+            if host and (host in {"localhost", "::1"} or host.startswith("127.")):
+                local_providers.add(path.name)
+        self.assertTrue(local_providers)
+
+        def assert_plucked():
+            self.assertFalse((self.defaults / "config.toml").exists())
+            self.assertEqual(
+                {path.name for path in (self.defaults / "providers.d").glob("*.toml")},
+                local_providers,
+            )
+            self.assertTrue((self.defaults / "profiles.d/generic/profile.toml").is_file())
+
+        install = ("sh", "scripts/install.sh", "--from-source")
+        self.command(*install, "--tui", "--gui", "--plucked")
+        self.assert_installed_together()
+        assert_plucked()
+        self.command(*install, "--gui")
+        assert_plucked()
+        self.command(*install, "--gui", "--full")
+        self.assertTrue((self.defaults / "config.toml").is_file())
+        self.assertTrue((self.defaults / "providers.d/openai.toml").is_file())
+
     @unittest.skipUnless(shutil.which("task"), "Go Task is not installed")
     def test_task_install_adds_gui_to_an_existing_tui(self):
         self.bindir.mkdir(parents=True)
@@ -123,6 +152,8 @@ done
         target = self.env["CARGO_BUILD_TARGET"]
         self.command("bash", "scripts/package-gui.sh", target, self.tmp, gui)
         archive = self.tmp / f"quack-gui-{target}.tar.gz"
+        with tarfile.open(archive) as payload:
+            self.assertFalse(any("defaults" in Path(name).parts for name in payload.getnames()))
         self.command("sh", "scripts/install.sh", "--archive", archive)
         self.assertTrue((self.tmp / "data/icons/hicolor/128x128/apps/quack-gui.png").is_file())
         self.assertEqual(self.command(self.bindir / "quack-gui").strip(), "packaged-gui")

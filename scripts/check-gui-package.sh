@@ -51,7 +51,7 @@ case $target in
     ;;
   *-apple-darwin)
     export QUACK_APP_DIR="$work/Applications"
-    sh "$root/scripts/install.sh" --tui --prefix "$prefix" --archive "$dist/quack-$target.tar.gz"
+    sh "$root/scripts/install.sh" --tui --plucked --prefix "$prefix" --archive "$dist/quack-$target.tar.gz"
     sh "$root/scripts/install.sh" --gui --prefix "$prefix" --archive "$dist/quack-gui-$target.dmg"
     app=$QUACK_APP_DIR/quack.app
     arch=${target%%-*}
@@ -64,7 +64,9 @@ case $target in
     sh "$root/scripts/install.sh" --uninstall --gui --prefix "$prefix"
     test ! -e "$app"
     test ! -e "$prefix/bin/quack-gui"
-    test -f "$prefix/share/quack/defaults/config.toml"
+    test ! -e "$prefix/share/quack/defaults/config.toml"
+    test ! -e "$prefix/share/quack/defaults/providers.d/openai.toml"
+    test -f "$prefix/share/quack/defaults/providers.d/ollama.toml"
     ;;
   *) echo "unsupported target $target" >&2; exit 1 ;;
 esac

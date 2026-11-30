@@ -119,15 +119,17 @@ jobs:
           $exe = Join-Path $prefix 'quack-gui.exe'
           $shortcut = Join-Path ([Environment]::GetFolderPath('Programs')) 'Quack.lnk'
           try {
-            ./scripts/install.ps1 -Tui -Prefix $prefix -Archive $archive
+            ./scripts/install.ps1 -Tui -Plucked -Prefix $prefix -Archive $archive
             ./scripts/install.ps1 -Gui -Prefix $prefix -Archive $setup
             $expected = (Get-FileHash "target/$target/release/quack-gui.exe").Hash
             if ((Get-FileHash -LiteralPath $exe).Hash -ne $expected) { throw 'Wrong GUI payload' }
             $link = (New-Object -ComObject WScript.Shell).CreateShortcut($shortcut)
             if ($link.TargetPath -ne $exe) { throw 'Wrong Start Menu shortcut target' }
+            if ((Test-Path (Join-Path $prefix 'defaults\config.toml')) -or
+                (Test-Path (Join-Path $prefix 'defaults\providers.d\openai.toml'))) { throw 'Hosted defaults present in a plucked install' }
             ./scripts/install.ps1 -Uninstall -Gui -Prefix $prefix
             if ((Test-Path $exe) -or (Test-Path $shortcut)) { throw 'GUI files remain after uninstall' }
-            if (-not (Test-Path (Join-Path $prefix 'defaults\config.toml'))) { throw 'GUI uninstall removed shared defaults' }
+            if (-not (Test-Path (Join-Path $prefix 'defaults\providers.d\ollama.toml'))) { throw 'GUI uninstall removed shared local defaults' }
           } finally {
             ./scripts/install.ps1 -Uninstall -Prefix $prefix
           }
