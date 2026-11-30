@@ -294,18 +294,17 @@ fn plan_mode_note_is_shown_only_once_when_cycling_modes() {
     assert_eq!(plan_notes(&app), 1);
 }
 
-fn plan_turn_ends(app: &mut App) {
-    use quack_protocol::{TurnId, Usage};
+fn complete_turn(app: &mut App, turn: TurnId) {
     app.on_engine(Event::TurnComplete {
-        turn: TurnId(1),
-        usage: Usage {
-            prompt_tokens: 1,
-            completion_tokens: 1,
-            cached_prompt_tokens: None,
-            cache_write_tokens: None,
-            reasoning_tokens: None,
-        },
+        turn,
+        usage: quack_protocol::Usage::default(),
     });
+}
+
+fn submit_plan(app: &mut App, turn: TurnId) {
+    app.on_engine(Event::TurnStarted { turn });
+    app.on_engine(Event::PlanSubmitted { turn });
+    complete_turn(app, turn);
 }
 
 #[test]
@@ -315,8 +314,8 @@ fn plan_review_bar_accepts_or_takes_a_revision() {
         work_mode: WorkMode::Plan,
         approvals: quack_protocol::ApprovalPolicy::Allow,
     });
-    plan_turn_ends(&mut app);
-    assert_eq!(app.review, Some(0));
+    submit_plan(&mut app, TurnId(1));
+    assert_eq!(app.review.as_ref().map(|review| review.selected), Some(0));
     assert_eq!(app.review_choices().len(), 3);
     // The third choice keeps planning without changing approvals.
     press(&mut app, KeyCode::Down);
@@ -324,17 +323,17 @@ fn plan_review_bar_accepts_or_takes_a_revision() {
     press(&mut app, KeyCode::Enter);
     assert!(app.take_ops().is_empty());
     assert_eq!(app.info.permission_mode, "allow");
-    plan_turn_ends(&mut app);
+    submit_plan(&mut app, TurnId(2));
     type_str(&mut app, "use sqlite instead");
     press(&mut app, KeyCode::Enter);
     assert!(
         matches!(app.take_ops().as_slice(), [Op::UserTurn { items, .. }] if items == &[InputItem::text("use sqlite instead")])
     );
-    assert_eq!(app.review, None);
-    plan_turn_ends(&mut app);
+    assert!(app.review.is_none());
+    submit_plan(&mut app, TurnId(3));
     press(&mut app, KeyCode::Esc);
     assert!(app.take_ops().is_empty());
-    plan_turn_ends(&mut app);
+    submit_plan(&mut app, TurnId(4));
     press(&mut app, KeyCode::Char('1'));
     assert_eq!(
         app.take_ops(),
@@ -343,7 +342,7 @@ fn plan_review_bar_accepts_or_takes_a_revision() {
             clear_context: false,
         }]
     );
-    plan_turn_ends(&mut app);
+    submit_plan(&mut app, TurnId(5));
     press(&mut app, KeyCode::Char('2'));
     assert_eq!(
         app.take_ops(),
@@ -355,128 +354,109 @@ fn plan_review_bar_accepts_or_takes_a_revision() {
 }
 
 #[test]
-fn finished_or_executed_plan_does_not_open_review_bar_unless_followup_created() {
-    use quack_protocol::TurnId;
-    let mut app = App::new(info());
-    app.on_engine(Event::ModeChanged {
+fn plan_mode_chat_and_checklist_progress_do_not_open_review() {
+    let mut app = App::new(AppInfo {
         work_mode: WorkMode::Plan,
-        approvals: quack_protocol::ApprovalPolicy::Ask,
+        ..info()
     });
-    // Initial planning turn creates pending steps -> review bar opens.
     app.on_engine(Event::TurnStarted { turn: TurnId(1) });
-    app.on_engine(Event::Plan {
-        checklist: "[ ] step 1\n[ ] step 2".into(),
+    app.on_engine(Event::AssistantDelta {
+        text: "Which tests should cover this?".into(),
     });
-    plan_turn_ends(&mut app);
-    assert_eq!(app.review, Some(0));
+    complete_turn(&mut app, TurnId(1));
+    assert!(app.review.is_none());
 
-    // Accept the plan and carry it out in Edit mode until every step is done.
-    press(&mut app, KeyCode::Enter);
-    let _ = app.take_ops();
-    app.on_engine(Event::ModeChanged {
-        work_mode: WorkMode::Edit,
-        approvals: quack_protocol::ApprovalPolicy::Ask,
-    });
     app.on_engine(Event::TurnStarted { turn: TurnId(2) });
     app.on_engine(Event::Plan {
-        checklist: "[x] step 1\n[x] step 2".into(),
+        checklist: "[ ] inspect the parser".into(),
     });
-    plan_turn_ends(&mut app);
-    assert_eq!(app.review, None);
-
-    // Returning to Plan mode and checking in when the plan is finished does not reopen review.
-    app.on_engine(Event::ModeChanged {
-        work_mode: WorkMode::Plan,
-        approvals: quack_protocol::ApprovalPolicy::Ask,
-    });
-    assert_eq!(app.review, None);
-    app.on_engine(Event::TurnStarted { turn: TurnId(3) });
-    plan_turn_ends(&mut app);
-    assert_eq!(app.review, None);
-
-    // Explicitly clearing the checklist during a planning turn also does not open review.
-    app.on_engine(Event::TurnStarted { turn: TurnId(4) });
-    app.on_engine(Event::Plan {
-        checklist: String::new(),
-    });
-    plan_turn_ends(&mut app);
-    assert_eq!(app.review, None);
-
-    // Creating a follow-up plan in Plan mode opens the review bar for the new steps.
-    app.on_engine(Event::TurnStarted { turn: TurnId(5) });
-    app.on_engine(Event::Plan {
-        checklist: "[ ] add caching\n[ ] add regression test".into(),
-    });
-    plan_turn_ends(&mut app);
-    assert_eq!(app.review, Some(0));
+    complete_turn(&mut app, TurnId(2));
+    assert!(app.review.is_none());
+    assert_eq!(
+        app.plan,
+        vec![(PlanState::Pending, "inspect the parser".into())]
+    );
 }
 
 #[test]
-fn stale_plan_edit_turn_all_done_plan_and_compact_do_not_open_review_bar() {
-    use quack_protocol::TurnId;
-    let mut app = App::new(info());
-    app.on_engine(Event::ModeChanged {
+fn plan_review_requires_submission_and_completion_for_the_active_turn() {
+    let mut app = App::new(AppInfo {
         work_mode: WorkMode::Plan,
-        approvals: quack_protocol::ApprovalPolicy::Allow,
-    });
-    app.on_engine(Event::TurnStarted { turn: TurnId(1) });
-    app.on_engine(Event::Plan {
-        checklist: "[ ] edit parser\n[ ] run tests".into(),
-    });
-    plan_turn_ends(&mut app);
-    assert_eq!(app.review, Some(0));
-
-    // Accept the plan; while the Edit turn runs, the user switches back to Plan mode early,
-    // and the model finishes without ticking the last step.
-    press(&mut app, KeyCode::Enter);
-    let _ = app.take_ops();
-    app.on_engine(Event::ModeChanged {
-        work_mode: WorkMode::Edit,
-        approvals: quack_protocol::ApprovalPolicy::Allow,
+        ..info()
     });
     app.on_engine(Event::TurnStarted { turn: TurnId(2) });
-    app.on_engine(Event::Plan {
-        checklist: "[x] edit parser\n[~] run tests".into(),
-    });
-    app.on_engine(Event::ModeChanged {
-        work_mode: WorkMode::Plan,
-        approvals: quack_protocol::ApprovalPolicy::Allow,
-    });
-    plan_turn_ends(&mut app);
-    assert_eq!(app.review, None, "finishing Edit turn must not open review");
+    app.on_engine(Event::PlanSubmitted { turn: TurnId(1) });
+    complete_turn(&mut app, TurnId(2));
+    assert!(app.review.is_none());
 
-    // A follow-up check in Plan mode that leaves the stale checklist untouched still does not reopen it.
     app.on_engine(Event::TurnStarted { turn: TurnId(3) });
-    plan_turn_ends(&mut app);
-    assert_eq!(
-        app.review, None,
-        "stale pre-execution checklist must not reopen review"
-    );
+    app.on_engine(Event::PlanSubmitted { turn: TurnId(3) });
+    assert!(app.review.is_none());
+    complete_turn(&mut app, TurnId(2));
+    assert!(app.review.is_none());
+    complete_turn(&mut app, TurnId(3));
+    assert!(app.review.is_some());
+}
 
-    // A Plan turn whose steps are all completed (read-only audit) does not open review.
-    app.on_engine(Event::TurnStarted { turn: TurnId(4) });
-    app.on_engine(Event::Plan {
-        checklist: "[x] inspect auth\n[x] summarize findings".into(),
-    });
-    plan_turn_ends(&mut app);
-    assert_eq!(app.review, None);
+#[test]
+fn plan_review_ignores_edit_compact_and_aborted_turns() {
+    let mut app = App::new(info());
+    let mode = |work_mode| Event::ModeChanged {
+        work_mode,
+        approvals: quack_protocol::ApprovalPolicy::Ask,
+    };
+    app.on_engine(Event::TurnStarted { turn: TurnId(1) });
+    app.on_engine(mode(WorkMode::Plan));
+    app.on_engine(Event::PlanSubmitted { turn: TurnId(1) });
+    complete_turn(&mut app, TurnId(1));
+    assert!(app.review.is_none());
 
-    // Manual /compact in Plan mode with a pending plan does not open review.
-    app.on_engine(Event::TurnStarted { turn: TurnId(5) });
-    app.on_engine(Event::Plan {
-        checklist: "[ ] follow-up step".into(),
-    });
-    plan_turn_ends(&mut app);
-    assert_eq!(app.review, Some(0));
-    press(&mut app, KeyCode::Esc);
-    assert_eq!(app.review, None);
+    app.on_engine(Event::TurnStarted { turn: TurnId(2) });
+    app.on_engine(Event::PlanSubmitted { turn: TurnId(2) });
+    app.on_engine(mode(WorkMode::Edit));
+    app.on_engine(mode(WorkMode::Plan));
+    complete_turn(&mut app, TurnId(2));
+    assert!(app.review.is_none());
 
-    app.on_engine(Event::TurnStarted { turn: TurnId(6) });
+    app.on_engine(Event::TurnStarted { turn: TurnId(3) });
     app.on_engine(Event::Compacting {
         reason: "/compact".into(),
     });
-    plan_turn_ends(&mut app);
-    assert_eq!(app.review, None, "/compact must not open plan review");
+    app.on_engine(Event::PlanSubmitted { turn: TurnId(3) });
+    complete_turn(&mut app, TurnId(3));
+    assert!(app.review.is_none());
+
+    app.on_engine(Event::TurnStarted { turn: TurnId(4) });
+    app.on_engine(Event::PlanSubmitted { turn: TurnId(4) });
+    app.on_engine(Event::TurnAborted {
+        turn: TurnId(4),
+        reason: "stopped".into(),
+    });
+    complete_turn(&mut app, TurnId(4));
+    assert!(app.review.is_none());
+}
+
+#[test]
+fn resuming_discards_in_flight_plan_submission() {
+    let mut app = App::new(AppInfo {
+        work_mode: WorkMode::Plan,
+        ..info()
+    });
+    app.on_engine(Event::TurnStarted { turn: TurnId(1) });
+    app.on_engine(Event::PlanSubmitted { turn: TurnId(1) });
+    app.on_engine(Event::SessionResumed {
+        session: Box::new(quack_protocol::SessionInfo {
+            id: SessionId("resumed".into()),
+            cwd: String::new(),
+            model: None,
+            profile: "generic".into(),
+            reasoning_effort: None,
+            reasoning_efforts: Vec::new(),
+        }),
+        items: Vec::new().into(),
+    });
+    complete_turn(&mut app, TurnId(1));
+    assert!(app.review.is_none());
 }
 
 #[test]

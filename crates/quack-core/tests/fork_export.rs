@@ -54,7 +54,7 @@ async fn fork_branches_and_export_writes_the_transcript() {
     let mut engine = Engine::spawn(Arc::new(loaded));
 
     // Nothing to fork before the first message.
-    engine.submit(Op::ForkSession).await;
+    engine.submit(Op::ForkSession { title: None }).await;
     let warning = until(&mut engine, |e| match e {
         Event::Warning { message } if message.contains("fork") => Some(message.clone()),
         _ => None,
@@ -63,7 +63,7 @@ async fn fork_branches_and_export_writes_the_transcript() {
     assert!(warning.contains("nothing to fork yet"), "{warning}");
 
     turn(&mut engine, "first").await;
-    engine.submit(Op::ForkSession).await;
+    engine.submit(Op::ForkSession { title: None }).await;
     let forked = until(&mut engine, |e| match e {
         Event::SessionConfigured { session } => Some(session.id.0.clone()),
         _ => None,

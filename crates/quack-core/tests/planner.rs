@@ -31,7 +31,9 @@ async fn the_planner_plans_and_the_session_model_gets_a_brief() {
     Mock::given(method("POST"))
         .and(body_string_contains(r#""model":"big""#))
         .and(body_string_contains(r#""role":"tool""#))
-        .respond_with(sse_text("1. Retry fetch three times."))
+        .respond_with(sse_text(
+            "<proposed_plan>\n1. Retry fetch three times.\n</proposed_plan>",
+        ))
         .mount(&server)
         .await;
     Mock::given(method("POST"))
@@ -134,6 +136,7 @@ async fn the_planner_plans_and_the_session_model_gets_a_brief() {
         "{brief}"
     );
     assert!(!brief.contains("[Plan mode]"), "{brief}");
+    assert!(!brief.contains("proposed_plan"), "{brief}");
 
     // A resume rebuilds the same history: the next request extends the last one.
     let mut resumed = spawn(Resume::Latest);
@@ -274,7 +277,9 @@ async fn accept_plan_with_clear_context_hands_off_single_model_and_replays_clean
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(body_string_contains("EXPLORE-SECRET-PAYLOAD"))
-        .respond_with(sse_text("1. Update a.rs to return 42."))
+        .respond_with(sse_text(
+            "<proposed_plan>\n1. Update a.rs to return 42.\n</proposed_plan>",
+        ))
         .mount(&server)
         .await;
     Mock::given(method("POST"))
@@ -332,6 +337,7 @@ async fn accept_plan_with_clear_context_hands_off_single_model_and_replays_clean
     assert!(brief.contains("[Plan handoff]"), "{brief}");
     assert!(brief.contains("fresh context"), "{brief}");
     assert!(brief.contains("Request:\nplan changing f"), "{brief}");
+    assert!(!brief.contains("proposed_plan"), "{brief}");
     assert!(
         brief.contains("Plan:\n1. Update a.rs to return 42."),
         "{brief}"

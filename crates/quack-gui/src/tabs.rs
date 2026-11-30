@@ -1,8 +1,5 @@
 //! Persistent open-tab state (`session-tabs.json`) and launch-argument merging for the
 //! desktop client.
-//!
-//! Pure data and filesystem logic with no Tauri dependency so CLI path forwarding,
-//! tab restoration, and single-instance deduplication stay unit-testable everywhere.
 
 use std::collections::HashMap;
 use std::ffi::OsString;
@@ -24,7 +21,7 @@ pub struct SavedTab {
     pub active: bool,
 }
 
-/// One workspace open/focus target resolved from startup state or single-instance args.
+/// One workspace to open or focus, resolved from saved tabs or launch arguments.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LaunchTarget {
     pub path: String,
@@ -36,14 +33,14 @@ pub struct LaunchTarget {
     pub focus: bool,
 }
 
-/// Parsed CLI/single-instance launch arguments for `quack-gui`.
+/// Parsed launch arguments for `quack-gui`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ParsedLaunch {
     pub no_restore: bool,
     pub targets: Vec<LaunchTarget>,
 }
 
-/// Initial tabs the frontend should open when connecting on startup.
+/// Initial tabs the app should open on startup.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StartupPayload {
     pub targets: Vec<LaunchTarget>,

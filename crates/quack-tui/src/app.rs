@@ -50,7 +50,14 @@ pub(crate) use types::{
     Prompt, ReviewChoice, StepLimit, ToolEntry, git_branch, parse_plan, turns_left,
 };
 pub use types::{AppInfo, ConfigLayer};
-use types::{PopupCache, PopupKey, PromptThen, append_delta};
+use types::{PlanTurn, PopupCache, PopupKey, PromptThen, append_delta};
+
+#[derive(Debug)]
+pub(crate) struct PlanReview {
+    pub(crate) selected: usize,
+    /// Unfinished steps from the checklist updated during the submission turn, if any.
+    pub(crate) steps: Vec<(PlanState, String)>,
+}
 
 #[derive(Debug)]
 pub struct App {
@@ -109,18 +116,8 @@ pub struct App {
     pub(crate) asking: Option<Asking>,
     /// The step-limit bar, while a turn waits for its go-ahead.
     pub(crate) step_limit: Option<StepLimit>,
-    /// The plan review bar, with its highlighted choice.
-    pub(crate) review: Option<usize>,
-    /// Work mode when the running turn started, so switching into Plan mode mid-turn
-    /// does not turn a finishing Edit turn into a plan review.
-    turn_work_mode: Option<WorkMode>,
-    /// Whether the running turn is a manual `/compact` rather than a model turn.
-    turn_compacting: bool,
-    /// Whether the checklist changed during the running turn.
-    turn_plan_updated: bool,
-    /// True once a plan was accepted or carried out in Edit mode, until a Plan-mode
-    /// turn writes new unfinished steps to the checklist.
-    plan_stale_for_review: bool,
+    pub(crate) review: Option<PlanReview>,
+    plan_turn: Option<PlanTurn>,
     /// `(used, max)` tokens from the last response.
     pub(crate) context: Option<(u32, u32)>,
     /// Where compaction starts, in tokens.
@@ -294,10 +291,7 @@ impl App {
             asking: None,
             step_limit: None,
             review: None,
-            turn_work_mode: None,
-            turn_compacting: false,
-            turn_plan_updated: false,
-            plan_stale_for_review: false,
+            plan_turn: None,
             context: None,
             compact_at: None,
             growth: Vec::new(),
@@ -377,7 +371,7 @@ impl App {
             self.quit = true;
         } else {
             self.note(
-                "quack-gui binary was not found in PATH or beside quack (build with: cargo build -p quack-gui --features desktop)"
+                "quack-gui was not found in PATH or beside quack. Install the desktop app or run cargo build --locked -p quack-gui from a checkout."
                     .into(),
             );
         }

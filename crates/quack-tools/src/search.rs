@@ -21,6 +21,9 @@ const MAX_GREP_LINE: usize = 300;
 const MAX_GREP_FILE_MIB: u64 = 5;
 const MAX_GREP_FILE: u64 = MAX_GREP_FILE_MIB * 1024 * 1024;
 const PATH: &[&str] = &["path", "dir", "directory"];
+const GLOB_PATTERN: &[&str] = &["pattern", "glob"];
+const GREP_PATTERN: &[&str] = &["pattern", "regex", "query"];
+const GREP_FILTER: &[&str] = &["glob", "include"];
 
 pub(crate) fn walker(root: &Path, max_depth: Option<usize>) -> ignore::Walk {
     ignore::WalkBuilder::new(root)
@@ -212,11 +215,12 @@ impl Tool for Glob {
     fn subject(&self, args: &Value, ctx: &ToolCtx) -> Result<Subject, String> {
         Ok(Subject::Read(base(args, ctx)))
     }
-    fn summary(&self, args: &Value, _ctx: &ToolCtx) -> String {
-        format!(
-            "glob {}",
-            arg_str(args, &["pattern", "glob"]).unwrap_or_default()
-        )
+    fn summary(&self, args: &Value, ctx: &ToolCtx) -> String {
+        let Ok(pattern) = arg_str(args, GLOB_PATTERN) else {
+            return "glob".into();
+        };
+        let path = paths::display(&ctx.root, &base(args, ctx));
+        format!("glob `{pattern}` in {path}")
     }
     fn preview(&self, args: &Value, ctx: &ToolCtx) -> Result<ApprovalRequest, String> {
         read_preview(self.summary(args, ctx), args)
@@ -231,7 +235,7 @@ impl Tool for Glob {
                     "`{shown}` is not a directory · choose a directory to search"
                 ));
             }
-            let pattern = arg_str(&args, &["pattern", "glob"])?;
+            let pattern = arg_str(&args, GLOB_PATTERN)?;
             // A bare `*.rs` means "anywhere", as models usually intend.
             let pattern = if pattern.contains('/') {
                 pattern.to_owned()
@@ -360,11 +364,15 @@ impl Tool for Grep {
     fn subject(&self, args: &Value, ctx: &ToolCtx) -> Result<Subject, String> {
         Ok(Subject::Read(base(args, ctx)))
     }
-    fn summary(&self, args: &Value, _ctx: &ToolCtx) -> String {
-        format!(
-            "grep {}",
-            arg_str(args, &["pattern", "regex", "query"]).unwrap_or_default()
-        )
+    fn summary(&self, args: &Value, ctx: &ToolCtx) -> String {
+        let Ok(pattern) = arg_str(args, GREP_PATTERN) else {
+            return "grep".into();
+        };
+        let path = paths::display(&ctx.root, &base(args, ctx));
+        match opt_str(args, GREP_FILTER) {
+            Some(glob) => format!("grep `{pattern}` in {path} · files matching `{glob}`"),
+            None => format!("grep `{pattern}` in {path}"),
+        }
     }
     fn preview(&self, args: &Value, ctx: &ToolCtx) -> Result<ApprovalRequest, String> {
         read_preview(self.summary(args, ctx), args)
@@ -376,7 +384,7 @@ impl Tool for Grep {
         // from grep output, and without a tag they invent one.
         let reads = ctx.hashline().then(|| ctx.reads.clone());
         Box::pin(blocking(move || {
-            let pattern = arg_str(&args, &["pattern", "regex", "query"])?;
+            let pattern = arg_str(&args, GREP_PATTERN)?;
             let pattern = if opt_bool(&args, &["literal"]) {
                 Cow::Owned(regex::escape(pattern))
             } else {
@@ -386,7 +394,7 @@ impl Tool for Grep {
                 .case_insensitive(opt_bool(&args, &["case_insensitive", "ignore_case", "-i"]))
                 .build()
                 .map_err(|e| format!("invalid regex: {e}"))?;
-            let filter = opt_str(&args, &["glob", "include"])
+            let filter = opt_str(&args, GREP_FILTER)
                 .map(|g| {
                     let g = if g.contains('/') {
                         g.to_owned()

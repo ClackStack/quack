@@ -1,4 +1,4 @@
-//! Concurrency and webview replacement against the real engine, with isolated
+//! Concurrency and bridge reconnection against the real engine, with isolated
 //! config and controlled gates rather than timing-dependent slow model calls.
 mod common;
 

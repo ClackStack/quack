@@ -5,11 +5,12 @@ mod common;
 use std::sync::Arc;
 use std::time::Duration;
 
-use common::{bodies, sse_call, sse_text, turn};
+use common::{bodies, sse_call, sse_raw, sse_text, turn};
 use quack_core::protocol::{
     ApprovalDecision, ApprovalPolicy, Event, InputItem, Op, PermissionMode, TurnOverrides, WorkMode,
 };
 use quack_core::{Engine, EngineHandle, Resume};
+use serde_json::json;
 use wiremock::matchers::{body_string_contains, method};
 use wiremock::{Mock, MockServer};
 
@@ -58,6 +59,146 @@ async fn plan_mode_refuses_edits_and_asks_for_a_plan() {
     let first = bodies(&server).await.remove(0);
     assert!(first.contains("add notes\\n\\n[Plan mode]"), "{first}");
     engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn only_an_explicit_final_plan_is_submitted_for_review() {
+    let server = MockServer::start().await;
+    let plan = "<proposed_plan>\nAdd an example and check the rendered docs.\n</proposed_plan>";
+    let todo = json!({"items": [{"text": "Add an example", "status": "pending"}]});
+    let call_with_draft = json!({"choices":[{"delta":{
+        "content":plan,
+        "tool_calls":[{"index":0,"id":"todo-1","function":{"name":"todo","arguments":todo.to_string()}}]
+    },"finish_reason":"tool_calls"}]}).to_string();
+    for response in [
+        sse_text("Yes, you can."),
+        sse_raw(&[call_with_draft]),
+        sse_text(plan),
+        sse_text("No additional changes are needed."),
+        sse_text(plan),
+    ] {
+        Mock::given(method("POST"))
+            .respond_with(response)
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+    }
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let loaded = common::workspace_in(tmp.path(), &server.uri(), r#"["tiny"]"#, "", None);
+    let mut engine = Engine::spawn(Arc::new(loaded));
+    let answer = turn(&mut engine, "Can I add an example?").await;
+    assert!(!answer.iter().any(is_submission));
+
+    let checklist_plan = turn(&mut engine, "Plan how to add it.").await;
+    let started = checklist_plan.iter().find_map(|event| match event {
+        Event::TurnStarted { turn } => Some(*turn),
+        _ => None,
+    });
+    assert!(
+        checklist_plan
+            .iter()
+            .any(|event| matches!(event, Event::Plan { .. }))
+    );
+    assert!(
+        matches!(checklist_plan.last(), Some(Event::PlanSubmitted { turn }) if Some(*turn) == started)
+    );
+    assert_eq!(
+        checklist_plan.iter().filter(|e| is_submission(e)).count(),
+        1
+    );
+    assert!(checklist_plan.iter().any(|event| matches!(
+        event, Event::AssistantRewrite { text } if text == "Add an example and check the rendered docs."
+    )));
+
+    let followup = turn(&mut engine, "Is anything else needed?").await;
+    assert!(
+        !followup.iter().any(is_submission),
+        "an older checklist is not a submission"
+    );
+    let prose_plan = turn(&mut engine, "Resubmit the plan in prose.").await;
+    assert!(prose_plan.iter().any(is_submission));
+    assert!(
+        !prose_plan
+            .iter()
+            .any(|event| matches!(event, Event::Plan { .. }))
+    );
+    assert_eq!(
+        bodies(&server).await.len(),
+        5,
+        "submitting adds no model call"
+    );
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn malformed_or_truncated_plans_do_not_submit() {
+    let server = MockServer::start().await;
+    let truncated = json!({"choices":[{"delta":{"content":"<proposed_plan>\nEdit and test.\n</proposed_plan>"},"finish_reason":"length"}]}).to_string();
+    for response in [
+        sse_raw(&[truncated]),
+        sse_text("<proposed_plan>\nEdit and test."),
+    ] {
+        Mock::given(method("POST"))
+            .respond_with(response)
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+    }
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let loaded = common::workspace_in(tmp.path(), &server.uri(), r#"["tiny"]"#, "", None);
+    let mut engine = Engine::spawn(Arc::new(loaded));
+    let events = turn(&mut engine, "Plan a change.").await;
+    assert!(!events.iter().any(is_submission));
+    assert_eq!(
+        bodies(&server).await.len(),
+        2,
+        "retried the truncated reply"
+    );
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn interrupting_a_planning_turn_does_not_submit() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(
+            sse_text("<proposed_plan>\nEdit and test.\n</proposed_plan>")
+                .set_delay(Duration::from_secs(5)),
+        )
+        .mount(&server)
+        .await;
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let loaded = common::workspace_in(tmp.path(), &server.uri(), r#"["tiny"]"#, "", None);
+    let mut engine = Engine::spawn(Arc::new(loaded));
+    engine
+        .submit(Op::UserTurn {
+            items: vec![InputItem::text("Plan a change.")],
+            overrides: TurnOverrides::default(),
+        })
+        .await;
+
+    loop {
+        let event = tokio::time::timeout(Duration::from_secs(10), engine.events.recv())
+            .await
+            .expect("event")
+            .expect("open");
+        match event {
+            Event::TurnStarted { .. } => {
+                assert!(engine.submit(Op::Interrupt).await);
+            }
+            Event::TurnAborted { .. } => break,
+            Event::PlanSubmitted { .. } | Event::TurnComplete { .. } => {
+                panic!("interrupted plan finished: {event:?}")
+            }
+            Event::Error { error } => panic!("engine error: {error:?}"),
+            _ => {}
+        }
+    }
+    engine.shutdown().await;
+}
+
+fn is_submission(event: &Event) -> bool {
+    matches!(event, Event::PlanSubmitted { .. })
 }
 
 async fn next_mode(engine: &mut EngineHandle) -> (WorkMode, ApprovalPolicy) {
@@ -446,7 +587,9 @@ async fn plan_mode_prompt_guides_followup_and_finished_plans() {
     let first = bodies(&server).await.remove(0);
     assert!(
         first.contains("replace the checklist with the new pending follow-up steps")
-            && first.contains("do not leave pending steps in the checklist"),
+            && first.contains("do not leave pending steps in the checklist")
+            && first.contains("If the user only asks for information, answer normally")
+            && first.contains("<proposed_plan>"),
         "{first}"
     );
     engine.shutdown().await;

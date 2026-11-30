@@ -288,25 +288,16 @@ async fn multi_file_apply_patch_reports_lsp_diagnostics_and_nested_agents_md() {
 #[cfg(unix)]
 #[tokio::test]
 async fn shell_mutation_notifies_lsp_did_change_watched_files() {
+    use std::time::Duration;
+
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(body_string_contains("exit code 0"))
-        .and(body_string_contains("found ERROR"))
-        .respond_with(sse_text("saw shell diagnostic"))
+        .respond_with(sse_text("changed the file"))
         .mount(&server)
         .await;
     Mock::given(method("POST"))
-        .and(body_string_contains("exit code 0"))
-        .respond_with(sse_call(
-            "c2",
-            "lsp",
-            serde_json::json!({"operation": "diagnostics", "path": "a.fx"}),
-        ))
-        .up_to_n_times(1)
-        .mount(&server)
-        .await;
-    Mock::given(method("POST"))
-        .and(body_string_contains("fn main()"))
+        .and(body_string_contains("found WARN"))
         .respond_with(sse_call(
             "c1",
             "shell",
@@ -316,7 +307,11 @@ async fn shell_mutation_notifies_lsp_did_change_watched_files() {
         .mount(&server)
         .await;
     Mock::given(method("POST"))
-        .respond_with(sse_call("c0", "read", serde_json::json!({"path": "a.fx"})))
+        .respond_with(sse_call(
+            "c0",
+            "lsp",
+            serde_json::json!({"operation": "diagnostics", "path": "warm.fx"}),
+        ))
         .up_to_n_times(1)
         .mount(&server)
         .await;
@@ -325,7 +320,12 @@ async fn shell_mutation_notifies_lsp_did_change_watched_files() {
     install_fixture(tmp.path());
     let loaded = common::workspace(tmp.path(), &server.uri(), r#"["tiny"]"#, "");
     let ws = loaded.dirs.workspace_root.clone();
-    std::fs::write(ws.join("a.fx"), "fn main() {}\n").expect("write a.fx");
+    std::fs::write(ws.join("warm.fx"), "WARN\n").expect("write warm.fx");
+    // LSP should be notified even if the shell change cannot be checkpointed for undo.
+    std::fs::File::create(ws.join("a.fx"))
+        .expect("create large a.fx")
+        .set_len(10 * 1024 * 1024 + 1)
+        .expect("resize a.fx");
 
     let mut engine = Engine::spawn(Arc::new(loaded));
     engine
@@ -335,14 +335,27 @@ async fn shell_mutation_notifies_lsp_did_change_watched_files() {
         .await;
     turn(
         &mut engine,
-        "read then mutate via shell and check diagnostics",
+        "start the language server, then mutate via shell",
     )
     .await;
-    let last = bodies(&server).await.pop().expect("request");
-    assert!(
-        last.contains("found ERROR"),
-        "expected LSP diagnostics refreshed via didChangeWatchedFiles after shell write: {last}"
-    );
+    // Observe the server's published diagnostics without opening or refreshing a.fx.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            engine
+                .submit(Op::ListLspDiagnostics { server_id: None })
+                .await;
+            if let Event::LspDiagnostics { items } = engine.events.recv().await.expect("event")
+                && items
+                    .iter()
+                    .any(|d| d.path == "a.fx" && d.message == "found ERROR")
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("expected LSP diagnostics published after didChangeWatchedFiles");
     engine.shutdown().await;
 }
 

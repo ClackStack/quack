@@ -422,6 +422,7 @@ pub struct SessionSettings {
 pub enum SecretGuardMode {
     Off,
     Redact,
+    Block,
     #[default]
     Ask,
 }
@@ -441,7 +442,7 @@ pub struct NetworkSettings {
     pub ca_bundle: String,
     /// Force HTTP/1.1. Try it when a VPN or proxy leaves HTTP/2 connections stale.
     pub http1_only: bool,
-    /// Pre-egress secret scanning policy (`ask`, `redact`, or `off`). Non-interactive
+    /// Pre-egress secret scanning policy (`ask`, `redact`, `block`, or `off`). Non-interactive
     /// clients automatically fall back from `ask` to `redact`.
     pub secret_guard: SecretGuardMode,
     /// Apply `secret_guard` even when talking to loopback servers (`127.0.0.1`/`localhost`).

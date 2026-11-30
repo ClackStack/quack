@@ -86,7 +86,7 @@
 				['Headless & GUI handoff', 'Run one-off turns in scripts with `quack exec "…"`, open repositories directly via `quack gui [PATH...]`, or jump from TUI to GUI using `/gui`.'],
 				['Built-in diagnostics', 'Inspect token usage, cache hits, cost, and speed in `/context` and `/stats`, and verify providers, policy locks, audit log, or runtime health with `/doctor` and `/diagnostics`.'],
 				['SSH & wide terminals', 'Mouse selection and `/copy` work over SSH via OSC 52, while terminals `140×24` and wider show a live sidebar with Git branch, context fill, speed, plan steps, and loaded MCP/LSP servers.'],
-				['Desktop app', '`quack-gui` wraps the same engine in Tauri with a `Cmd/Ctrl-K` command palette, restored workspace tabs, parallel jobs, and an egress ledger.']
+				['Desktop app', '`quack-gui` runs the same engine in a native Iced window, with a `Cmd/Ctrl-K` command palette, restored workspace tabs, parallel jobs, and an egress ledger.']
 			]
 		}
 	];

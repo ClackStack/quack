@@ -1,173 +1,179 @@
 #!/usr/bin/env bash
-# Build and stage desktop GUI release bundles for one target.
+# Build native desktop releases without bundling the shared defaults.
 #
-#   scripts/package-gui.sh <target-triple> [out-dir]
+#   scripts/package-gui.sh <target-triple> [out-dir] [path/to/quack-gui[.exe]]
 #
-# Writes unsigned desktop bundles for quack-gui to out-dir (default dist/):
-#   x86_64-unknown-linux-gnu   -> quack-gui_<version>_amd64.deb,
-#                                 quack-gui-<version>-1.x86_64.rpm,
-#                                 quack-gui-x86_64-unknown-linux-gnu.AppImage
-#   aarch64-unknown-linux-gnu  -> quack-gui_<version>_arm64.deb,
-#                                 quack-gui-<version>-1.aarch64.rpm,
-#                                 quack-gui-aarch64-unknown-linux-gnu.AppImage
-#   x86_64-apple-darwin        -> quack-gui-x86_64-apple-darwin.dmg
-#   aarch64-apple-darwin       -> quack-gui-aarch64-apple-darwin.dmg
-#   x86_64-pc-windows-msvc     -> quack-gui-x86_64-pc-windows-msvc-setup.exe
-#   aarch64-pc-windows-msvc    -> quack-gui-aarch64-pc-windows-msvc-setup.exe
-#
-# Linux builds target glibc (never musl: no webview runtime exists on static musl).
-# Set QUACK_GUI_BUNDLES (comma-separated, e.g. deb) to override the bundle list.
+# Linux (glibc): quack-gui_<version>_<deb-arch>.deb,
+#                quack-gui-<version>-1.<rpm-arch>.rpm, quack-gui-<target>.tar.gz
+# macOS:         quack-gui-<target>.dmg
+# Windows:       quack-gui-<target>-setup.exe
+# Set QUACK_GUI_BUNDLES to a comma-separated subset (deb,rpm,tar.gz / dmg / nsis).
 set -euo pipefail
 
-target=${1:?usage: package-gui.sh <target-triple> [out-dir]}
+target=${1:?usage: package-gui.sh <target-triple> [out-dir] [binary]}
 root=$(cd "$(dirname "$0")/.." && pwd)
 out=${2:-$root/dist}
+bin=${3:-}
+
+die() { echo "package-gui.sh: $*" >&2; exit 1; }
 
 case $target in
-  *-musl*)
-    echo "package-gui.sh: GUI builds require glibc on Linux (got $target; musl has no webview)" >&2
-    exit 1
-    ;;
+  *-musl*) die "GUI releases require glibc; unsupported target '$target'" ;;
   x86_64-unknown-linux-gnu)
-    os=linux
-    deb_arch=amd64
-    rpm_arch=x86_64
-    default_bundles=deb,rpm,appimage
+    deb_arch=amd64 rpm_arch=x86_64 default_bundles=deb,rpm,tar.gz
     ;;
   aarch64-unknown-linux-gnu)
-    os=linux
-    deb_arch=arm64
-    rpm_arch=aarch64
-    default_bundles=deb,rpm,appimage
+    deb_arch=arm64 rpm_arch=aarch64 default_bundles=deb,rpm,tar.gz
     ;;
-  x86_64-apple-darwin | aarch64-apple-darwin)
-    os=macos
-    default_bundles=dmg
-    ;;
-  x86_64-pc-windows-msvc | aarch64-pc-windows-msvc)
-    os=windows
-    default_bundles=nsis
-    ;;
-  *)
-    echo "package-gui.sh: unsupported target '$target'" >&2
-    exit 1
-    ;;
+  x86_64-apple-darwin | aarch64-apple-darwin) default_bundles=dmg ;;
+  x86_64-pc-windows-msvc | aarch64-pc-windows-msvc) default_bundles=nsis ;;
+  *) die "unsupported target '$target'" ;;
 esac
 
-bundles=${QUACK_GUI_BUNDLES:-$default_bundles}
+IFS=',' read -ra bundles <<< "${QUACK_GUI_BUNDLES:-$default_bundles}"
+for bundle in "${bundles[@]}"; do
+  case "$target:$bundle" in
+    *-linux-gnu:deb) tool=dpkg-deb ;;
+    *-linux-gnu:rpm) tool=rpmbuild ;;
+    *-linux-gnu:tar.gz) tool=tar ;;
+    *-apple-darwin:dmg) tool=hdiutil ;;
+    *-windows-msvc:nsis) tool=makensis ;;
+    *) die "unsupported bundle '$bundle' for $target" ;;
+  esac
+  command -v "$tool" >/dev/null || die "$tool is needed to build the $bundle bundle"
+  if [ "$bundle" = deb ]; then
+    command -v dpkg-shlibdeps >/dev/null || die "dpkg-shlibdeps (dpkg-dev) is needed to build the deb bundle"
+  fi
+done
 
 version=$(awk '
   { gsub(/\r/, "") }
   /^\[/ { in_pkg = ($0 == "[workspace.package]") }
   in_pkg && /^version = / { gsub(/^version = "|"/, ""); print; exit }
 ' "$root/Cargo.toml")
-[ -n "$version" ] || { echo "package-gui.sh: could not read workspace version from Cargo.toml" >&2; exit 1; }
+[ -n "$version" ] || die "could not read workspace version from Cargo.toml"
 
-tauri_js_rel=ui/node_modules/@tauri-apps/cli/tauri.js
-run_tauri() {
-  if [ -f "$root/crates/quack-gui/$tauri_js_rel" ]; then
-    command -v node >/dev/null || { echo "package-gui.sh: node is required to run $tauri_js_rel" >&2; exit 1; }
-    (cd "$root/crates/quack-gui" && node "$tauri_js_rel" "$@")
-  elif command -v cargo-tauri >/dev/null; then
-    (cd "$root/crates/quack-gui" && cargo tauri "$@")
-  else
-    echo "package-gui.sh: Tauri CLI not found; run: pnpm --dir crates/quack-gui/ui install --frozen-lockfile" >&2
-    exit 1
-  fi
-}
-
-target_root=${CARGO_TARGET_DIR:-$root/target}
-if command -v cygpath >/dev/null; then
-  target_root=$(cygpath -u "$target_root")
+if [ -z "$bin" ]; then
+  target_root=${CARGO_TARGET_DIR:-$root/target}
+  if command -v cygpath >/dev/null; then target_root=$(cygpath -u "$target_root"); fi
+  case $target_root in /*) ;; *) target_root=$root/$target_root ;; esac
+  bin=$target_root/$target/release/quack-gui
+  case $target in *-windows-msvc) bin=$bin.exe ;; esac
+  (cd "$root" && cargo build --release --locked -p quack-gui --target "$target")
 fi
-bundle_dir=$target_root/$target/release/bundle
-
-IFS=',' read -ra bundle_list <<< "$bundles"
-
-export CI=true
-if [ "$os" = linux ]; then
-  # Ubuntu 24.04 ELF relocations (.relr.dyn) crash linuxdeploy's strip; cargo already strips quack-gui.
-  export NO_STRIP=true
-  # Allow linuxdeploy/appimagetool to run in CI containers without /dev/fuse.
-  export APPIMAGE_EXTRACT_AND_RUN=1
-fi
-
-single_match() {
-  local dir=$1 pattern=$2
-  local matches=()
-  if [ -d "$dir" ]; then
-    while IFS= read -r -d '' f; do
-      matches+=("$f")
-    done < <(find "$dir" -maxdepth 1 -type f -name "$pattern" -print0 | sort -z)
-  fi
-  if [ ${#matches[@]} -ne 1 ]; then
-    echo "package-gui.sh: expected 1 '$pattern' in $dir, found ${#matches[@]}" >&2
-    exit 1
-  fi
-  printf '%s' "${matches[0]}"
-}
+[ -f "$bin" ] || die "no binary at $bin"
 
 mkdir -p "$out"
 out=$(cd "$out" && pwd)
-staged=()
+stage=$(mktemp -d)
+trap 'rm -rf "$stage"' EXIT
+icons=$root/crates/quack-gui/icons
+summary="Desktop coding agent for open-weight models"
+description="Native desktop client for quack, a local-first coding agent for open-weight models."
+homepage=https://quack.clackstack.dev
 
-for b in "${bundle_list[@]}"; do
-  rm -rf "$bundle_dir/$b"
-done
+lay_out_linux() {
+  local dir=$1
+  install -Dm755 "$bin" "$dir/bin/quack-gui"
+  install -Dm644 "$root/packaging/linux/quack-gui.desktop" "$dir/share/applications/quack-gui.desktop"
+  install -Dm644 "$icons/32x32.png" "$dir/share/icons/hicolor/32x32/apps/quack-gui.png"
+  install -Dm644 "$icons/128x128.png" "$dir/share/icons/hicolor/128x128/apps/quack-gui.png"
+  install -Dm644 "$icons/128x128@2x.png" "$dir/share/icons/hicolor/256x256/apps/quack-gui.png"
+  install -Dm644 "$root/LICENSE" "$dir/share/doc/quack-gui/copyright"
+  install -Dm644 "$root/NOTICE" "$dir/share/doc/quack-gui/NOTICE"
+}
 
-run_tauri build \
-  --ci \
-  --no-sign \
-  --features desktop \
-  --target "$target" \
-  --bundles "$bundles" \
-  --config "{\"version\":\"$version\"}" \
-  -- --locked
+package_deb() {
+  local dir=$stage/deb size shlibs
+  lay_out_linux "$dir/usr"
+  mkdir -p "$dir/DEBIAN" "$stage/debian"
+  size=$(du -sk "$dir/usr" | cut -f1)
+  printf 'Source: quack-gui\n\nPackage: quack-gui\nArchitecture: any\n' > "$stage/debian/control"
+  shlibs=$(cd "$stage" && dpkg-shlibdeps -O -e"$dir/usr/bin/quack-gui")
+  shlibs=${shlibs#shlibs:Depends=}
+  # The window backend loads these at runtime, so they do not appear in shlibs.
+  cat > "$dir/DEBIAN/control" <<EOF
+Package: quack-gui
+Version: $version
+Architecture: $deb_arch
+Maintainer: Paul Hovey <paul@paulhovey.org>
+Installed-Size: $size
+Section: devel
+Priority: optional
+Homepage: $homepage
+Depends: ${shlibs:+$shlibs, }libwayland-client0, libx11-6, libx11-xcb1, libxcb1, libxcursor1, libxi6, libxkbcommon0, libxkbcommon-x11-0
+Description: $summary
+ $description
+EOF
+  dpkg-deb --root-owner-group --build "$dir" "$dest" >/dev/null
+}
 
-for b in "${bundle_list[@]}"; do
-  case $b in
-    deb)
-      src=$(single_match "$bundle_dir/deb" '*.deb')
-      dest=$out/quack-gui_${version}_${deb_arch}.deb
-      cp "$src" "$dest"
-      staged+=("$dest")
+package_rpm() {
+  local rpmroot=$stage/rpm rpm_version=${version//-/_}
+  lay_out_linux "$rpmroot/files/usr"
+  cat > "$rpmroot/quack-gui.spec" <<EOF
+Name: quack-gui
+Version: $rpm_version
+Release: 1
+Summary: $summary
+License: Apache-2.0
+URL: $homepage
+Requires: libwayland-client.so.0()(64bit), libX11.so.6()(64bit), libX11-xcb.so.1()(64bit), libxcb.so.1()(64bit), libXcursor.so.1()(64bit), libXi.so.6()(64bit), libxkbcommon.so.0()(64bit), libxkbcommon-x11.so.0()(64bit)
+
+%description
+$description
+
+%install
+mkdir -p %{buildroot}
+cp -a "$rpmroot/files/." %{buildroot}/
+
+%files
+/usr/bin/quack-gui
+/usr/share/applications/quack-gui.desktop
+/usr/share/icons/hicolor/*/apps/quack-gui.png
+%dir /usr/share/doc/quack-gui
+%license /usr/share/doc/quack-gui/copyright
+%doc /usr/share/doc/quack-gui/NOTICE
+EOF
+  rpmbuild --quiet -bb --target "$rpm_arch" --define "_topdir $rpmroot" \
+    --define '_build_id_links none' "$rpmroot/quack-gui.spec"
+  cp "$rpmroot/RPMS/$rpm_arch/$(basename "$dest")" "$dest"
+}
+
+package_dmg() {
+  local image=$stage/dmg
+  sh "$root/scripts/stage-macos-app.sh" "$bin" "$image/quack.app"
+  ln -s /Applications "$image/Applications"
+  hdiutil create -quiet -ov -fs HFS+ -format UDZO -volname Quack -srcfolder "$image" "$dest"
+}
+
+package_nsis() {
+  local dir=$stage/nsis
+  mkdir "$dir"
+  cp "$bin" "$dir/quack-gui.exe"
+  cp "$icons/icon.ico" "$root/LICENSE" "$root/NOTICE" "$root/packaging/windows/quack-gui.nsi" "$dir/"
+  (
+    cd "$dir"
+    if command -v cygpath >/dev/null; then
+      MSYS2_ARG_CONV_EXCL='*' makensis "/DVERSION=$version" quack-gui.nsi
+    else
+      makensis "-DVERSION=$version" quack-gui.nsi
+    fi
+  ) >&2
+  cp "$dir/quack-gui-setup.exe" "$dest"
+}
+
+for bundle in "${bundles[@]}"; do
+  case $bundle in
+    deb) dest=$out/quack-gui_${version}_${deb_arch}.deb; package_deb ;;
+    rpm) dest=$out/quack-gui-${version//-/_}-1.$rpm_arch.rpm; package_rpm ;;
+    tar.gz)
+      dest=$out/quack-gui-$target.tar.gz
+      lay_out_linux "$stage/quack-gui-$target"
+      tar -C "$stage" -czf "$dest" "quack-gui-$target"
       ;;
-    rpm)
-      src=$(single_match "$bundle_dir/rpm" '*.rpm')
-      dest=$out/quack-gui-${version//-/_}-1.$rpm_arch.rpm
-      cp "$src" "$dest"
-      staged+=("$dest")
-      ;;
-    appimage)
-      src=$(single_match "$bundle_dir/appimage" '*.AppImage')
-      dest=$out/quack-gui-$target.AppImage
-      cp "$src" "$dest"
-      chmod 755 "$dest"
-      staged+=("$dest")
-      ;;
-    dmg)
-      src=$(single_match "$bundle_dir/dmg" '*.dmg')
-      dest=$out/quack-gui-$target.dmg
-      cp "$src" "$dest"
-      staged+=("$dest")
-      ;;
-    nsis)
-      src=$(single_match "$bundle_dir/nsis" '*-setup.exe')
-      dest=$out/quack-gui-$target-setup.exe
-      cp "$src" "$dest"
-      staged+=("$dest")
-      ;;
-    msi)
-      src=$(single_match "$bundle_dir/msi" '*.msi')
-      dest=$out/quack-gui-$target.msi
-      cp "$src" "$dest"
-      staged+=("$dest")
-      ;;
-    *)
-      echo "package-gui.sh: unknown bundle type '$b'" >&2
-      exit 1
-      ;;
+    dmg) dest=$out/quack-gui-$target.dmg; package_dmg ;;
+    nsis) dest=$out/quack-gui-$target-setup.exe; package_nsis ;;
   esac
+  printf '%s\n' "$dest"
 done
-
-printf '%s\n' "${staged[@]}"

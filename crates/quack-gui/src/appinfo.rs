@@ -1,5 +1,5 @@
 //! The `AppInfo` snapshot (docs/plan/15-desktop-client.md#the-bridge): the static facts
-//! a webview needs about its engine's config, sent at tab start and after
+//! the desktop app needs about its engine's config, sent at tab start and after
 //! `StartupComplete` (which also follows `Op::ReloadConfig`). Mirrors the TUI's
 //! `AppInfo::from_config` without the terminal-only parts (grammar dirs);
 //! the rest of the same data reaches the GUI through `Op`s and `Event`s.
@@ -37,7 +37,7 @@ pub struct AppInfo {
     pub permission_mode: String,
     /// The work mode label: `plan` or `edit`.
     pub work_mode: String,
-    /// `theme` and motion settings the webview honors (dark/light and reduced motion).
+    /// The desktop app's theme and motion settings (dark/light and reduced motion).
     pub ui: UiSnapshot,
     /// Outbound destination & background check summary.
     pub egress: EgressSnapshot,
@@ -115,6 +115,7 @@ pub struct EgressSnapshot {
     pub http1_only: bool,
     pub has_proxy: bool,
     pub updates_check: bool,
+    pub updates_url: String,
     pub catalog_refresh: bool,
     pub telemetry_enabled: bool,
     pub secret_guard: String,
@@ -139,8 +140,80 @@ pub struct SettingRowView {
     pub origin: String,
     pub description: String,
     pub is_bool: bool,
+    pub control: SettingControl,
     /// Locked by the system policy; cannot be changed here.
     pub locked: bool,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub enum SettingControl {
+    Choice {
+        selected: String,
+        options: Vec<String>,
+    },
+    Folder(String),
+    Text(String),
+    List(Vec<String>),
+    Toml,
+}
+
+impl SettingControl {
+    fn for_value(key: &str, raw: &str) -> Self {
+        use serde_json::Value;
+        use std::sync::LazyLock;
+
+        static SCHEMA: LazyLock<Value> = LazyLock::new(|| {
+            quack_config::schema::all()
+                .into_iter()
+                .find(|(name, _)| *name == "config.json")
+                .map(|(_, schema)| schema)
+                .unwrap_or_default()
+        });
+        let resolve = |node: &'static Value| {
+            let reference = node
+                .get("$ref")
+                .or_else(|| node.get("allOf")?.get(0)?.get("$ref"));
+            reference
+                .and_then(Value::as_str)
+                .and_then(|r| r.strip_prefix('#'))
+                .and_then(|r| SCHEMA.pointer(r))
+                .unwrap_or(node)
+        };
+        let value = format!("value = {raw}")
+            .parse::<toml::Table>()
+            .ok()
+            .and_then(|mut table| table.remove("value"));
+        match value {
+            Some(toml::Value::String(text)) => {
+                let node = key.split('.').try_fold(&*SCHEMA, |node, part| {
+                    resolve(node).get("properties")?.get(part)
+                });
+                if let Some(options) = node
+                    .and_then(|node| resolve(node).get("enum"))
+                    .and_then(Value::as_array)
+                    && let Some(options) = options
+                        .iter()
+                        .map(|opt| Some(opt.as_str()?.to_owned()))
+                        .collect::<Option<Vec<_>>>()
+                {
+                    Self::Choice {
+                        selected: text,
+                        options,
+                    }
+                } else if matches!(key, "memory.path" | "sessions.path" | "defaults.dir") {
+                    Self::Folder(text)
+                } else {
+                    Self::Text(text)
+                }
+            }
+            Some(toml::Value::Array(list)) => list
+                .into_iter()
+                .map(|item| Some(item.as_str()?.to_owned()))
+                .collect::<Option<Vec<_>>>()
+                .map_or(Self::Toml, Self::List),
+            _ => Self::Toml,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -256,6 +329,7 @@ impl AppInfo {
                 .setting_rows()
                 .into_iter()
                 .map(|row| SettingRowView {
+                    control: SettingControl::for_value(&row.key, &row.value),
                     key: row.key,
                     value: row.value,
                     origin: row.origin,
@@ -388,6 +462,7 @@ fn egress_snapshot(config: &Loaded) -> EgressSnapshot {
         quack_config::settings::SecretGuardMode::Off => "off",
         quack_config::settings::SecretGuardMode::Ask => "ask",
         quack_config::settings::SecretGuardMode::Redact => "redact",
+        quack_config::settings::SecretGuardMode::Block => "block",
     }
     .to_owned();
     EgressSnapshot {
@@ -399,6 +474,7 @@ fn egress_snapshot(config: &Loaded) -> EgressSnapshot {
         http1_only: net.http1_only,
         has_proxy: !net.proxy.trim().is_empty(),
         updates_check: config.settings.updates.check,
+        updates_url: config.settings.updates.url.clone(),
         catalog_refresh: config.settings.catalog.refresh,
         telemetry_enabled: !config.settings.telemetry.otel_endpoint.trim().is_empty(),
         secret_guard,
@@ -661,9 +737,12 @@ mod tests {
     fn finds_the_branch_of_a_normal_checkout() {
         let dir = tempfile::tempdir().expect("tempdir");
         std::fs::create_dir_all(dir.path().join(".git")).expect("write .git");
-        std::fs::write(dir.path().join(".git/HEAD"), "ref: refs/heads/tauri-gui\n")
-            .expect("write HEAD");
-        assert_eq!(git_branch(dir.path()).as_deref(), Some("tauri-gui"));
+        std::fs::write(
+            dir.path().join(".git/HEAD"),
+            "ref: refs/heads/feature/gui\n",
+        )
+        .expect("write HEAD");
+        assert_eq!(git_branch(dir.path()).as_deref(), Some("feature/gui"));
     }
 
     #[test]

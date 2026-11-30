@@ -384,7 +384,7 @@ async fn workspace_ownership_survives_new_session_and_releases_on_close() {
 }
 
 #[tokio::test]
-async fn first_run_setup_adds_a_server_and_selects_a_model_through_ipc() {
+async fn first_run_setup_adds_a_server_and_selects_a_model_through_the_bridge() {
     let server = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path("/v1/models"))
@@ -453,7 +453,7 @@ async fn first_run_setup_adds_a_server_and_selects_a_model_through_ipc() {
 }
 
 #[tokio::test]
-async fn project_trust_choices_round_trip_through_ipc_and_reload_the_snapshot() {
+async fn project_trust_choices_round_trip_and_reload_the_snapshot() {
     let server = MockServer::start().await;
     let tmp = tempfile::tempdir().expect("tempdir");
     let project = ws_of(tmp.path()).join(".quack");

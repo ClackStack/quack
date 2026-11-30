@@ -115,12 +115,16 @@ struct TurnLaunch {
     files: Vec<String>,
     images: Vec<quack_protocol::Image>,
     start: Option<JoinHandle<Vec<String>>>,
+    planning: bool,
 }
 
 /// Work that waits for startup or the running turn.
 #[derive(Debug)]
 enum Queued {
-    Turn(Vec<InputItem>),
+    Turn {
+        items: Vec<InputItem>,
+        submitted: bool,
+    },
     /// Resume a saved session, or start a new one with `None`.
     Switch(Option<SessionId>),
     /// `/compact`, with an optional focus.
@@ -135,7 +139,7 @@ enum Queued {
         clear_context: bool,
     },
     /// `/fork`.
-    Fork,
+    Fork(Option<String>),
     /// `/fork --worktree [name]`.
     ForkWorktree(Option<String>),
     HookSave(Box<Op>),
@@ -247,6 +251,8 @@ pub struct Engine {
     pending_sandbox: Option<bool>,
     /// Deferred scoped config-watcher changes that arrived while a turn was running.
     pending_watch: Option<crate::watch::WatchEvent>,
+    /// Keep history without keeping a setup whose project approval was lost.
+    suspended_history: Option<Vec<Message>>,
     /// Told to the model at the start of the next turn, e.g. that the user undid an edit.
     notes: Vec<String>,
     /// The pinned opening context no longer describes the current skills.
@@ -358,6 +364,7 @@ impl Engine {
             saved_session_context: None,
             pending_sandbox: None,
             pending_watch: None,
+            suspended_history: None,
             notes: Vec::new(),
             skills_changed: false,
             stats: Arc::default(),
@@ -472,9 +479,14 @@ impl Engine {
                             self.reloading = false;
                             match result {
                                 Ok((config, note)) => {
-                                    self.replace_config(Arc::new(*config));
-                                    self.load_hooks().await;
-                                    self.emit(Event::ConfigReloaded);
+                                    if self.config.project != config.project {
+                                        self.reloading = true;
+                                        self.on_reread(Ok(config), None, &reload_tx).await;
+                                    } else {
+                                        self.replace_config(Arc::new(*config));
+                                        self.load_hooks().await;
+                                        self.emit(Event::ConfigReloaded);
+                                    }
                                     match crate::hook_setup::inspect(&self.config, &id) {
                                         Ok(info) if info.enabled && !self.hooks.contains(&id) => self.emit(Event::HookSetupFailed { request, message: "The settings were saved, but the hook did not load. Check /hooks and /doctor before using it.".into() }),
                                         Ok(info) => self.emit(Event::HookSetupSaved { request, info, note }),
@@ -498,20 +510,16 @@ impl Engine {
                     if let Some((setup, prompt)) = self.pending_title.take() {
                         self.generate_title(&setup, &prompt);
                     }
-                    if let Some(ev) = self.pending_watch.take() {
-                        self.apply_watch(ev).await;
-                    }
                     self.next_queued(&done_tx, &reload_tx).await;
                 }
                 Some(ev) = watch_rx.recv() => {
-                    if self.running.is_some() || self.reloading {
-                        match &mut self.pending_watch {
-                            Some(pending) => pending.merge(ev),
-                            None => self.pending_watch = Some(ev),
-                        }
-                    } else {
-                        self.apply_watch(ev).await;
+                    if ev.project_changed && let Some((_, cancel)) = &self.running
+                        && self.project_trust_changed().await
+                    {
+                        cancel.cancel();
                     }
+                    self.pending_watch.get_or_insert_with(Default::default).merge(ev);
+                    self.next_queued(&done_tx, &reload_tx).await;
                 }
                 result = self.title_tasks.join_next(), if !self.title_tasks.is_empty() => {
                     if let Some(Ok((session, title))) = result
@@ -841,10 +849,11 @@ impl Engine {
 
     async fn queue_fork(
         &mut self,
+        title: Option<String>,
         done: &mpsc::Sender<(TurnId, Vec<Message>)>,
         reload: &mpsc::Sender<Reload>,
     ) {
-        self.queued.push_back(Queued::Fork);
+        self.queued.push_back(Queued::Fork(title));
         self.next_queued(done, reload).await;
     }
 
@@ -933,7 +942,7 @@ impl Engine {
     ) -> bool {
         tracing::debug!(op = op_name(&op), "op");
         match op {
-            Op::UserTurn { items, .. } => self.user_turn(items, done).await,
+            Op::UserTurn { items, .. } => self.user_turn(items, true, done).await,
             Op::Interrupt => self.interrupt(),
             Op::AnswerQuestions {
                 call_id,
@@ -954,7 +963,7 @@ impl Engine {
             // task has handed the history back, so they wait in the queue like turns do.
             Op::ResumeSession { id } => self.queue_switch(Some(id), done, reload).await,
             Op::NewSession => self.queue_switch(None, done, reload).await,
-            Op::ForkSession => self.queue_fork(done, reload).await,
+            Op::ForkSession { title } => self.queue_fork(title, done, reload).await,
             Op::ForkWorktree { name } => self.queue_fork_worktree(name, done, reload).await,
             Op::Export { format, path } => self.export(format, path.as_deref()).await,
             Op::Compact { focus } => self.queue_compact(focus, done, reload).await,
@@ -979,7 +988,7 @@ impl Engine {
             Op::CheckUpdates => {
                 crate::checks::check_updates_now(self.config.clone(), self.tx.clone());
             }
-            Op::InitInstructions => return self.init_instructions(done, reload).await,
+            Op::InitInstructions => self.init_instructions(done).await,
             Op::ListLsp => self.emit(Event::LspServers {
                 servers: crate::lsp::info(&self.lsp),
             }),
@@ -1029,6 +1038,7 @@ impl Engine {
             Op::SaveMcpServer {
                 id,
                 scope,
+                edit_existing,
                 description,
                 command,
                 args,
@@ -1042,6 +1052,7 @@ impl Engine {
                     scope,
                     SavedMcpFields {
                         id,
+                        edit_existing,
                         description,
                         command,
                         args,
@@ -1159,8 +1170,22 @@ impl Engine {
         reload: &mpsc::Sender<Reload>,
     ) {
         while self.started && self.running.is_none() && !self.reloading && !self.switching {
+            if let Some(ev) = self.pending_watch.take() {
+                self.apply_watch(ev, reload).await;
+                continue;
+            }
+            if matches!(self.queued.front(), Some(Queued::Turn { .. }))
+                && self.convo.is_some()
+                && self.project_trust_changed().await
+            {
+                self.begin_reload(reload.clone(), None);
+                continue;
+            }
             match self.queued.pop_front() {
-                Some(Queued::Turn(items)) => self.start_turn(items, done.clone()).await,
+                Some(Queued::Turn { items, submitted }) => {
+                    self.start_queued_input(items, submitted, done.clone())
+                        .await;
+                }
                 Some(Queued::Switch(target)) => self.switch_session(target),
                 Some(Queued::Compact(focus)) => self.start_compact(focus, done.clone()),
                 Some(Queued::Prune(indices)) => self.prune_context(indices),
@@ -1169,7 +1194,7 @@ impl Engine {
                     mode,
                     clear_context,
                 }) => self.accept_plan(&mode, clear_context, done.clone()).await,
-                Some(Queued::Fork) => self.fork_session().await,
+                Some(Queued::Fork(title)) => self.fork_session(title).await,
                 Some(Queued::ForkWorktree(name)) => self.fork_worktree(name, reload.clone()).await,
                 Some(Queued::HookSave(op)) => self.begin_hook_save(*op, reload.clone()),
                 Some(Queued::ImportCompat { kind, path, save }) => {
@@ -1232,7 +1257,7 @@ fn op_name(op: &Op) -> &'static str {
         Op::DeleteMemory { .. } => "delete_memory",
         Op::SetTitle { .. } => "set_title",
         Op::SaveSetting { .. } => "save_setting",
-        Op::ForkSession => "fork_session",
+        Op::ForkSession { .. } => "fork_session",
         Op::ForkWorktree { .. } => "fork_worktree",
         Op::Export { .. } => "export",
         Op::ListRewindPoints => "list_rewind_points",

@@ -1,6 +1,7 @@
 //! Session persistence: what the engine records, and rebuilding history on resume.
 //!
-//! Record types: `session_start`, `resume`, `message` (one chat message, exactly as sent),
+//! Record types: `session_start`, `resume`, `message` (one chat message, exactly as sent;
+//! `plan_submitted` hides the submission tags in the replayed transcript),
 //! `tool` (UI summary of a tool call, with `detail` when the tool returned one), `usage` (with
 //! `cost` when priced), `agent_usage` (the
 //! same for a sub-agent's request, for `/stats`), `prune` (tool results replaced),
@@ -321,8 +322,15 @@ pub(crate) fn replay(records: &[Record]) -> Replayed {
                             });
                         }
                         if !content.trim().is_empty() {
+                            let text = if r.data.get("plan_submitted").and_then(|v| v.as_bool())
+                                == Some(true)
+                            {
+                                crate::plan_reply::submitted(content).unwrap_or(content)
+                            } else {
+                                content
+                            };
                             items.push(ReplayItem::Assistant {
-                                text: content.clone(),
+                                text: text.to_owned(),
                             });
                         }
                     }
@@ -532,8 +540,13 @@ pub(crate) fn record(log: Option<&SharedLog>, kind: &str, payload: serde_json::V
     }
 }
 
-pub(crate) fn record_message(log: Option<&SharedLog>, m: &Message) {
-    record(log, "message", json!({ "message": m }));
+pub(crate) fn record_message(log: Option<&SharedLog>, m: &Message, plan_submitted: bool) {
+    let data = if plan_submitted {
+        json!({ "message": m, "plan_submitted": true })
+    } else {
+        json!({ "message": m })
+    };
+    record(log, "message", data);
 }
 
 /// One attempted model call's usage (null when unreported), and its price when known.

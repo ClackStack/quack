@@ -240,7 +240,7 @@
 <Plate id="desktop" color="var(--color-duck)">
 	<PlateHeading title="The same engine, in a window">
 		Prefer a native window for reviewing diffs, secret alerts, and parallel repositories? <code class="text-[0.95em]">quack-gui</code>
-		wraps the exact same <code class="text-[0.95em]">quack-core</code> engine in Tauri 2 over local IPC —
+		runs the same <code class="text-[0.95em]">quack-core</code> engine in a native Iced window —
 		complete with a <code class="text-[0.95em]">Cmd/Ctrl-K</code> command palette and live egress ledger, and
 		no background server port or telemetry on Linux, macOS, and Windows.
 	</PlateHeading>
@@ -297,7 +297,7 @@
 				{@render screenImage(active, true, 'block w-full h-auto aspect-[1320/940] object-cover')}
 			</button>
 			<figcaption class="mt-2.5 flex flex-wrap items-center justify-between gap-2 text-xs text-ink-2">
-				<span>Captured from the built-in scripted demo in <code class="text-ink">quack-gui</code>.</span>
+				<span>Demo screenshots from the previous desktop version.</span>
 				<span>Click screenshot to zoom</span>
 			</figcaption>
 		</figure>
@@ -370,13 +370,13 @@
 		<strong class="font-semibold text-ink">Two apps sharing one core:</strong> installing
 		<code>quack-gui</code> does not install the <code>quack</code> terminal command (and installing the
 		TUI does not install the GUI), though both share one config, sessions, memory notes, and prompt
-		history. Open workspace folders directly with <code>quack gui [PATH...]</code> (with single-instance
-		tab forwarding and persistent tab restore) or type <code>/gui</code> inside the TUI to hand off.
+		history. Open workspace folders directly with <code>quack gui [PATH...]</code> or type
+		<code>/gui</code> inside the TUI to hand off. The app can restore open workspace tabs on startup.
 		The default installer in
 		<a href="#install" class="text-sky-ink underline underline-offset-2 font-semibold">Install</a> sets up
 		both, or install the GUI alone with <code>--gui</code> (add <code>--plucked</code> to leave out
 		hosted-service providers). Tagged GitHub releases also publish unsigned <code>.dmg</code>,
-		<code>-setup.exe</code>, <code>.deb</code>, <code>.rpm</code>, and <code>.AppImage</code> packages
+		<code>-setup.exe</code>, <code>.deb</code>, <code>.rpm</code>, and Linux <code>.tar.gz</code> packages
 		sharing the same on-disk <code>defaults/</code> folder.
 	</p>
 </Plate>

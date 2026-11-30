@@ -265,7 +265,7 @@ fn launch_gui(
 ) -> i32 {
     let Some(bin) = quack_core::gui::find_binary() else {
         eprintln!(
-            "error: quack-gui binary not found in PATH or beside quack\n  help: build the desktop shell with `cargo build -p quack-gui --features desktop`"
+            "error: quack-gui binary not found in PATH or beside quack\n  help: install the desktop app, or run `cargo build --locked -p quack-gui` from a checkout"
         );
         return exit::AGENT_ERROR;
     };

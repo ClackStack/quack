@@ -76,8 +76,9 @@ Usage: install.sh [options]
   --prefix DIR         Install into DIR/bin and DIR/share/quack (default: ~/.local,
                        or $QUACK_INSTALL_PREFIX).
   --version VER        A release tag such as v0.2.0 (default: the latest release).
-  --archive FILE       Install from a downloaded quack-*.tar.gz (TUI) or .AppImage/.dmg
-                       (GUI) instead of downloading.
+  --archive FILE       Install from a local release file: quack-*.tar.gz (TUI) or
+                       quack-gui-*.tar.gz, .AppImage (older Linux) or .dmg (GUI).
+                       GUI archives do not contain the shared defaults.
   --from-source [DIR]  Build with cargo from a checkout (default: the one holding this
                        script) and install that.
   --target TRIPLE      Target triple to build for with --from-source (e.g.
@@ -322,6 +323,7 @@ if [ -n "$pkg_forced" ]; then
   [ -z "$archive" ] || die "--pkg cannot be combined with --archive"
 fi
 
+case $prefix in /*) ;; *) prefix=$PWD/$prefix ;; esac
 bindir=$prefix/bin
 
 # What is already installed? A copy in $bindir, one anywhere on PATH, or a deb/rpm
@@ -355,8 +357,8 @@ fi
 
 if [ "$want_tui" = 0 ] && [ "$want_gui" = 0 ]; then
   if [ -n "$archive" ]; then
-    case $archive in
-      *.AppImage | *.appimage | *.dmg | *.DMG) want_gui=1 ;;
+    case ${archive##*/} in
+      quack-gui-*.tar.gz | quack-gui-*.tgz | *.AppImage | *.appimage | *.dmg | *.DMG) want_gui=1 ;;
       *) want_tui=1 ;;
     esac
   elif [ "$uninstall" = 1 ]; then
@@ -426,12 +428,16 @@ elif [ "$installed_tui_rpm" = 1 ] || [ "$installed_gui_rpm" = 1 ]; then
   installed_pkg_kind=rpm
 fi
 
-desktop_file_path() {
+desktop_data_dir() {
   if [ "$(id -u)" -eq 0 ] && { [ "$prefix" = /usr/local ] || [ "$prefix" = /usr ]; }; then
-    printf '%s' /usr/local/share/applications/quack-gui.desktop
+    printf '%s' /usr/local/share
   else
-    printf '%s' "${XDG_DATA_HOME:-$HOME/.local/share}/applications/quack-gui.desktop"
+    printf '%s' "${XDG_DATA_HOME:-$HOME/.local/share}"
   fi
+}
+
+desktop_file_path() {
+  printf '%s/applications/quack-gui.desktop' "$(desktop_data_dir)"
 }
 
 macos_app_dir() {
@@ -456,20 +462,23 @@ install_bin() {
 install_linux_desktop() {
   _icon=
   if [ -n "$1" ] && [ -f "$1" ]; then
-    _icondir="${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor/128x128/apps"
+    _icondir="$(desktop_data_dir)/icons/hicolor/128x128/apps"
     mkdir -p "$_icondir"
     cp "$1" "$_icondir/quack-gui.png"
     _icon=quack-gui
   fi
   _df=$(desktop_file_path)
+  # Exec has a quoting layer on top of the desktop entry string escaping.
+  _exec=$(printf '%s' "$bindir/quack-gui" | sed 's/[\\"`$]/\\&/g; s/\\/\\\\/g; s/%/%%/g')
+  _tryexec=$(printf '%s' "$bindir/quack-gui" | sed 's/\\/\\\\/g')
   mkdir -p "$(dirname "$_df")"
   {
     printf '[Desktop Entry]\n'
     printf 'Type=Application\n'
     printf 'Name=Quack\n'
     printf 'Comment=Desktop coding agent for open-weight models\n'
-    printf 'Exec="%s"\n' "$bindir/quack-gui"
-    printf 'TryExec=%s\n' "$bindir/quack-gui"
+    printf 'Exec="%s"\n' "$_exec"
+    printf 'TryExec=%s\n' "$_tryexec"
     [ -n "$_icon" ] && printf 'Icon=%s\n' "$_icon"
     printf 'Terminal=false\n'
     printf 'Categories=Development;IDE;\n'
@@ -485,11 +494,11 @@ install_linux_desktop() {
 if [ "$uninstall" = 1 ]; then
   if [ "$want_tui" = 1 ]; then
     _removed_tui_pkg=0
-    if pkg_remove quack; then
+    if [ "$prefix_explicit" = 0 ] && pkg_remove quack; then
       say "removed the quack system package"
       _removed_tui_pkg=1
     fi
-    if pkg_remove quack-plucked; then
+    if [ "$prefix_explicit" = 0 ] && pkg_remove quack-plucked; then
       say "removed the quack-plucked system package"
       _removed_tui_pkg=1
     fi
@@ -499,32 +508,41 @@ if [ "$uninstall" = 1 ]; then
     fi
   fi
   if [ "$want_gui" = 1 ]; then
-    if pkg_remove quack-gui; then
+    if [ "$prefix_explicit" = 0 ] && pkg_remove quack-gui; then
       say "removed the quack-gui system package"
     fi
-    if pkg_remove quack-gui-plucked; then
+    if [ "$prefix_explicit" = 0 ] && pkg_remove quack-gui-plucked; then
       say "removed the quack-gui-plucked system package"
     fi
     rm -f "$bindir/quack-gui"
     _df=$(desktop_file_path)
     rm -f "$_df" "${XDG_DATA_HOME:-$HOME/.local/share}/applications/quack-gui.desktop" "$prefix/share/applications/quack-gui.desktop"
-    [ -w /usr/local/share/applications/quack-gui.desktop ] 2>/dev/null && rm -f /usr/local/share/applications/quack-gui.desktop || true
-    rm -f "${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor/128x128/apps/quack-gui.png"
+    if [ "$prefix_explicit" = 0 ] && [ -w /usr/local/share/applications/quack-gui.desktop ]; then
+      rm -f /usr/local/share/applications/quack-gui.desktop
+    fi
+    rm -f "$(desktop_data_dir)/icons/hicolor/128x128/apps/quack-gui.png" \
+      "${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor/128x128/apps/quack-gui.png"
     if [ "$host_os" = Darwin ]; then
-      for _d in "${QUACK_APP_DIR:-}" "$HOME/Applications" /Applications; do
-        [ -n "$_d" ] && [ -d "$_d/quack.app" ] && [ -w "$_d" ] && rm -rf "$_d/quack.app" && say "removed $_d/quack.app"
+      if [ -n "${QUACK_APP_DIR:-}" ]; then
+        set -- "$QUACK_APP_DIR"
+      else
+        set -- "$HOME/Applications" /Applications
+      fi
+      for _d in "$@"; do
+        [ -d "$_d/quack.app" ] && [ -w "$_d" ] && rm -rf "$_d/quack.app" && say "removed $_d/quack.app"
       done
     fi
     say "removed $bindir/quack-gui"
   fi
-  if [ ! -e "$bindir/quack" ] && [ ! -e "$bindir/quack-gui" ] \
-    && [ ! -e "$sys_root/usr/bin/quack" ] && [ ! -e "$sys_root/usr/bin/quack-gui" ]; then
+  if [ ! -e "$bindir/quack" ] && [ ! -e "$bindir/quack-gui" ]; then
     rm -rf "$defaults"
     rmdir "$prefix/share/quack" 2>/dev/null || true
-    if [ -d "$sys_root/usr/share/quack" ] && have_root; then
-      as_root rm -rf "$sys_root/usr/share/quack" || true
-    fi
     say "removed $defaults"
+  fi
+  if [ "$prefix_explicit" = 0 ] && [ ! -e "$bindir/quack" ] && [ ! -e "$bindir/quack-gui" ] \
+    && [ ! -e "$sys_root/usr/bin/quack" ] \
+    && [ ! -e "$sys_root/usr/bin/quack-gui" ] && [ -d "$sys_root/usr/share/quack" ] && have_root; then
+    as_root rm -rf "$sys_root/usr/share/quack" || true
   fi
   exit 0
 fi
@@ -622,7 +640,7 @@ install_defaults_dir() {
   else
     mkdir -p "$prefix/share/quack"
     rm -rf "$defaults.new"
-    cp -R "$_src_defaults" "$defaults.new"
+    cp -R "$_src_defaults/." "$defaults.new"
     if [ "$plucked" = 1 ]; then
       pluck_defaults_dir "$defaults.new"
     fi
@@ -636,14 +654,26 @@ install_defaults_dir() {
   fi
 }
 
-install_macos_dmg() {
+stage_macos_dmg() {
   _dmg=$1
   _mnt=$tmp/dmg
   mkdir -p "$_mnt"
   hdiutil attach "$_dmg" -nobrowse -readonly -mountpoint "$_mnt" >/dev/null || die "could not mount $_dmg"
   mounted_dmg=$_mnt
-  _src_app=$(find "$_mnt" -maxdepth 1 -name '*.app' | head -n 1)
-  [ -n "$_src_app" ] && [ -d "$_src_app" ] || die "$_dmg does not contain a .app bundle"
+  for _src_app in "$_mnt"/*.app; do
+    if [ -d "$_src_app" ]; then gui_app=$_src_app; return; fi
+  done
+  die "$_dmg does not contain a .app bundle"
+}
+
+shell_quote() {
+  printf "'"
+  printf '%s' "$1" | sed "s/'/'\\\\''/g"
+  printf "'"
+}
+
+install_macos_app() {
+  _src_app=$1
   _app_dir=$(macos_app_dir)
   mkdir -p "$_app_dir"
   _app_dest="$_app_dir/$(basename "$_src_app")"
@@ -655,9 +685,6 @@ install_macos_dmg() {
   fi
   rm -rf "$_app_dest"
   mv "$_app_dest.new" "$_app_dest"
-  hdiutil detach "$_mnt" -quiet 2>/dev/null || hdiutil detach "$_mnt" -force -quiet 2>/dev/null || true
-  mounted_dmg=
-
   if [ -x "$_app_dest/Contents/MacOS/quack-gui" ]; then
     _gui_exec="$_app_dest/Contents/MacOS/quack-gui"
   else
@@ -669,9 +696,9 @@ install_macos_dmg() {
   {
     printf '#!/bin/sh\n'
     if [ "$prefix" != "$HOME/.local" ]; then
-      printf 'export QUACK_DEFAULTS_DIR="${QUACK_DEFAULTS_DIR:-%s}"\n' "$defaults"
+      printf 'export QUACK_DEFAULTS_DIR=${QUACK_DEFAULTS_DIR:-%s}\n' "$(shell_quote "$defaults")"
     fi
-    printf 'exec "%s" "$@"\n' "$_gui_exec"
+    printf 'exec %s "$@"\n' "$(shell_quote "$_gui_exec")"
   } > "$bindir/.quack-gui.new"
   chmod 755 "$bindir/.quack-gui.new"
   mv -f "$bindir/.quack-gui.new" "$bindir/quack-gui"
@@ -691,31 +718,23 @@ is_musl_linux() {
   return 1
 }
 
-can_build_gui_from_source() {
-  case $target in
-    *-musl*) return 1 ;;
-  esac
-  if ! command -v pnpm >/dev/null && ! command -v npm >/dev/null; then
-    return 1
-  fi
-  if [ "$host_os" = Linux ] && command -v pkg-config >/dev/null; then
-    pkg-config --exists webkit2gtk-4.1 2>/dev/null || return 1
-  fi
-  return 0
-}
-
 new_tui_bin=
 new_gui_bin=
+gui_icon=
 new_defaults=
 gui_dmg=
+gui_app=
 gui_appimage=
+gui_archive=
 tui_pkg=
 gui_pkg=
 pkg_kind=
 
 if [ -n "$source_dir" ]; then
+  target=${target:-${CARGO_BUILD_TARGET:-}}
   [ -f "$source_dir/Cargo.toml" ] || die "$source_dir is not a quack checkout"
   command -v cargo >/dev/null || die "cargo is needed for --from-source (https://rustup.rs)"
+  source_dir=$(cd "$source_dir" && pwd)
   target_root=${CARGO_TARGET_DIR:-$source_dir/target}
   case $target_root in
     /*) ;;
@@ -727,45 +746,46 @@ if [ -n "$source_dir" ]; then
     rel_dir=$target_root/release
   fi
 
-  if [ "$want_gui" = 1 ] && ! can_build_gui_from_source; then
-    if [ "$explicit_gui" = 1 ]; then
-      die "building the desktop GUI requires glibc, pnpm/npm and desktop webview libraries (on Linux: webkit2gtk-4.1)"
+  if [ "$want_gui" = 1 ]; then
+    case $target in
+      *-musl*) _gui_musl=1 ;;
+      '') if [ "$host_os" = Linux ] && is_musl_linux; then _gui_musl=1; else _gui_musl=0; fi ;;
+      *) _gui_musl=0 ;;
+    esac
+    if [ "$_gui_musl" = 1 ]; then
+      if [ "$explicit_gui" = 1 ] || [ "$want_tui" = 0 ]; then
+        die "building the desktop GUI on Linux requires a glibc target; pass --tui for musl"
+      fi
+      say "note: desktop GUI requires a glibc target; installing the TUI only"
+      want_gui=0
     fi
-    say "note: skipping desktop GUI --from-source (requires glibc, pnpm/npm and webview libs; installing TUI)"
-    want_gui=0
   fi
 
   say "building from $source_dir"
+  set -- build --release --locked
+  if [ -n "$target" ]; then set -- "$@" --target "$target"; fi
   if [ "$want_tui" = 1 ]; then
-    if [ -n "$target" ]; then
-      (cd "$source_dir" && cargo build --release --locked -p quack-cli --target "$target") || die "TUI build failed"
-    else
-      (cd "$source_dir" && cargo build --release --locked -p quack-cli) || die "TUI build failed"
-    fi
+    set -- "$@" -p quack-cli
     new_tui_bin=$rel_dir/quack
   fi
 
   if [ "$want_gui" = 1 ]; then
-    if command -v pnpm >/dev/null; then
-      (cd "$source_dir/crates/quack-gui/ui" && pnpm install --frozen-lockfile && pnpm run build) || die "GUI frontend build failed"
-    else
-      (cd "$source_dir/crates/quack-gui/ui" && npm ci && npm run build) || die "GUI frontend build failed"
-    fi
-    if [ -n "$target" ]; then
-      (cd "$source_dir" && cargo build --release --locked -p quack-gui --features desktop --target "$target") || die "GUI build failed"
-    else
-      (cd "$source_dir" && cargo build --release --locked -p quack-gui --features desktop) || die "GUI build failed"
-    fi
+    set -- "$@" -p quack-gui
     new_gui_bin=$rel_dir/quack-gui
+    gui_icon=$source_dir/crates/quack-gui/icons/128x128.png
+  fi
+  (cd "$source_dir" && cargo "$@") || die "source build failed"
+
+  if [ "$want_gui" = 1 ] && [ "$host_os" = Darwin ]; then
+    gui_app=$tmp/quack.app
+    app_defaults=
+    if [ "$prefix" != "$HOME/.local" ]; then app_defaults=$defaults; fi
+    sh "$source_dir/scripts/stage-macos-app.sh" "$new_gui_bin" "$gui_app" "$app_defaults"
   fi
 
   if [ "$want_tui" = 1 ] || [ "$want_gui" = 1 ]; then
     maybe_preserve_plucked ""
     new_defaults=$source_dir/defaults
-    if [ "$plucked" = 1 ]; then
-      "$source_dir/scripts/copy-defaults.sh" "$tmp/defaults" --plucked || die "copying the defaults failed"
-      new_defaults=$tmp/defaults
-    fi
   fi
 else
   tui_archive=
@@ -773,12 +793,20 @@ else
     [ -f "$archive" ] || die "no such archive: $archive"
     case $archive in
       *.tar.gz | *.tgz)
-        [ "$explicit_gui" = 0 ] || die "$archive is a TUI archive; pass --tui or use a .AppImage / .dmg for --gui"
-        want_tui=1
-        want_gui=0
-        tui_archive=$archive
+        [ "$explicit_tui$explicit_gui" != 11 ] || die "a local archive installs one component; pass either --tui or --gui"
+        case ${archive##*/} in
+          quack-gui-*) [ "$explicit_tui" = 0 ] || die "$archive is a GUI archive; pass --gui or use a quack-*.tar.gz for --tui" ;;
+          quack-*) [ "$explicit_gui" = 0 ] || die "$archive is a TUI archive; pass --tui or use a quack-gui-*.tar.gz for --gui" ;;
+        esac
+        if [ "$want_gui" = 1 ]; then
+          [ "$host_os" = Linux ] || die "GUI tar.gz archives are for Linux; on macOS use a .dmg"
+          gui_archive=$archive
+        else
+          tui_archive=$archive
+        fi
         ;;
       *.AppImage | *.appimage)
+        [ "$host_os" = Linux ] || die "AppImage archives are for Linux"
         [ "$explicit_tui" = 0 ] || die "$archive is a GUI AppImage; pass --gui or use a .tar.gz for --tui"
         want_tui=0
         want_gui=1
@@ -801,7 +829,7 @@ else
         tui_os=unknown-linux-musl
         gui_os=unknown-linux-gnu
         if [ "$want_gui" = 1 ] && is_musl_linux; then
-          if [ "$explicit_gui" = 1 ]; then
+          if [ "$explicit_gui" = 1 ] || [ "$want_tui" = 0 ]; then
             die "the desktop GUI requires glibc (musl Linux is only supported by the TUI; pass --tui)"
           fi
           say "note: musl Linux detected; desktop GUI requires glibc, so installing the TUI only"
@@ -931,6 +959,9 @@ else
       _got=$(sha256_file "$_path")
       [ "$_want" = "$_got" ] || die "checksum mismatch for $_fname"
     }
+    asset_in_sums() {
+      awk -v f="$1" '$2 == f || $2 == "*" f { found = 1; exit } END { exit !found }' "$tmp/SHA256SUMS"
+    }
 
     # Find the package asset filename for $1 ("quack" or "quack-gui") in SHA256SUMS.
     # Uses the exact version when known, and falls back to matching the package
@@ -944,7 +975,7 @@ else
           _rpm_ver=$(printf '%s' "$pkg_version" | tr '-' '_')
           _exact=${_pkg}-${_rpm_ver}-1.${pkg_rpm_arch}.rpm
         fi
-        if awk -v f="$_exact" '$2 == f || $2 == "*" f { found = 1; exit } END { exit !found }' "$tmp/SHA256SUMS"; then
+        if asset_in_sums "$_exact"; then
           printf '%s\n' "$_exact"
           return 0
         fi
@@ -1022,18 +1053,21 @@ else
 
     if [ "$want_gui" = 1 ] && [ -z "$pkg_kind" ]; then
       if [ "$host_os" = Linux ]; then
-        gui_name=quack-gui-$arch-$gui_os.AppImage
-        say "downloading $gui_name ($version)"
-        fetch "$base/$gui_name" "$tmp/$gui_name" || die "download failed: $base/$gui_name"
-        verify_sum "$tmp/$gui_name" "$gui_name"
-        gui_appimage=$tmp/$gui_name
+        gui_name=quack-gui-$arch-$gui_os.tar.gz
+        if asset_in_sums "$gui_name"; then
+          gui_archive=$tmp/$gui_name
+        else
+          gui_name=quack-gui-$arch-$gui_os.AppImage
+          asset_in_sums "$gui_name" || die "release $version has no Linux GUI archive for $arch in SHA256SUMS"
+          gui_appimage=$tmp/$gui_name
+        fi
       else
         gui_name=quack-gui-$arch-$gui_os.dmg
-        say "downloading $gui_name ($version)"
-        fetch "$base/$gui_name" "$tmp/$gui_name" || die "download failed: $base/$gui_name"
-        verify_sum "$tmp/$gui_name" "$gui_name"
         gui_dmg=$tmp/$gui_name
       fi
+      say "downloading $gui_name ($version)"
+      fetch "$base/$gui_name" "$tmp/$gui_name" || die "download failed: $base/$gui_name"
+      verify_sum "$tmp/$gui_name" "$gui_name"
     fi
   fi
 
@@ -1044,6 +1078,15 @@ else
     [ -n "$top" ] && [ -f "$top/bin/quack" ] || die "$tui_archive does not look like a quack archive"
     if [ "$want_tui" = 1 ]; then new_tui_bin=$top/bin/quack; fi
     if [ -d "$top/share/quack/defaults" ]; then new_defaults=$top/share/quack/defaults; fi
+  fi
+  if [ -n "$gui_archive" ]; then
+    is_musl_linux && die "the desktop GUI requires glibc (musl Linux is only supported by the TUI; pass --tui)"
+    mkdir "$tmp/gui"
+    tar -xzf "$gui_archive" -C "$tmp/gui" 2>/dev/null || die "$gui_archive is not a quack-gui .tar.gz archive"
+    top=$(find "$tmp/gui" -mindepth 1 -maxdepth 1 -type d | head -n 1)
+    [ -n "$top" ] && [ -f "$top/bin/quack-gui" ] || die "$gui_archive does not look like a quack-gui archive"
+    new_gui_bin=$top/bin/quack-gui
+    gui_icon=$top/share/icons/hicolor/128x128/apps/quack-gui.png
   fi
   maybe_preserve_plucked "$pkg_kind"
 fi
@@ -1062,7 +1105,7 @@ install_system_defaults() {
     return 0
   fi
   rm -rf "$tmp/defaults.sys"
-  cp -R "$_src" "$tmp/defaults.sys"
+  cp -R "$_src/." "$tmp/defaults.sys"
   if [ "$plucked" = 1 ]; then
     pluck_defaults_dir "$tmp/defaults.sys"
   fi
@@ -1093,8 +1136,8 @@ drop_stale_local() {
 }
 
 if [ -n "$tui_pkg" ] || [ -n "$gui_pkg" ]; then
-  # System package install: the packages carry the binaries, the shared defaults
-  # bundle (/usr/share/quack/defaults) and the desktop integration themselves.
+  # System packages carry the binaries and desktop integration. Only the TUI
+  # package carries the shared defaults; a GUI-only install gets them separately.
   if [ -n "$tui_pkg" ]; then
     if { [ "$pkg_kind" = deb ] && deb_installed quack-plucked; } \
       || { [ "$pkg_kind" = rpm ] && rpm_installed quack-plucked; }; then
@@ -1123,6 +1166,7 @@ if [ -n "$tui_pkg" ] || [ -n "$gui_pkg" ]; then
     install_system_defaults "$new_defaults"
   fi
 else
+  if [ -n "$gui_dmg" ]; then stage_macos_dmg "$gui_dmg"; fi
   if [ "$want_tui" = 1 ]; then
     install_bin "$new_tui_bin" quack
   fi
@@ -1132,14 +1176,14 @@ else
   fi
 
   if [ "$want_gui" = 1 ]; then
-    if [ -n "$gui_dmg" ]; then
-      install_macos_dmg "$gui_dmg"
+    if [ -n "$gui_app" ]; then
+      install_macos_app "$gui_app"
     elif [ -n "$gui_appimage" ]; then
       install_bin "$gui_appimage" quack-gui
-      [ "$host_os" = Linux ] && install_linux_desktop ""
+      install_linux_desktop ""
     else
       install_bin "$new_gui_bin" quack-gui
-      [ "$host_os" = Linux ] && install_linux_desktop "$source_dir/crates/quack-gui/icons/128x128.png"
+      if [ "$host_os" = Linux ]; then install_linux_desktop "$gui_icon"; fi
     fi
   fi
 fi

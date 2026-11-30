@@ -22,8 +22,8 @@ pub struct RunOptions {
     pub cwd: PathBuf,
     pub timeout: Duration,
     pub cancel: CancellationToken,
-    /// How long to wait for more output once the shell has exited but grandchildren
-    /// still hold the pipes open (they are killed when this passes with nothing new).
+    /// Maximum time to drain output after the shell exits, even if grandchildren
+    /// keep writing to the pipes. Any remaining descendants are then killed.
     /// [`EXIT_DRAIN`] unless a caller needs a wider margin.
     pub drain: Duration,
     /// Receives output chunks as they arrive (for live display).
@@ -34,7 +34,7 @@ pub struct RunOptions {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunResult {
-    /// `None` when killed by a signal, timeout or cancellation.
+    /// The shell's exit code if observed; `None` if killed by a signal or before exit.
     pub exit_code: Option<i32>,
     /// stdout and stderr interleaved in arrival order.
     pub output: String,
@@ -89,36 +89,25 @@ pub async fn run(shell: &ShellKind, script: &str, opts: RunOptions) -> std::io::
     tokio::pin!(deadline);
     let mut output_open = true;
 
-    loop {
+    while status.is_none() || output_open {
         tokio::select! {
-            chunk = rx.recv(), if output_open => match chunk {
-                Some(bytes) => stash(opts.on_output.as_ref(), &mut captured, &mut dropped, &bytes),
-                None => output_open = false,
-            },
-            s = child.wait(), if status.is_none() => {
-                status = Some(s?);
-            }
-            () = &mut deadline => {
-                timed_out = true;
-                break;
-            }
+            biased;
             () = opts.cancel.cancelled() => {
                 cancelled = true;
                 break;
             }
-        }
-        // Grandchildren may hold the pipes open after the shell exits; don't wait forever on them.
-        if status.is_some() && !output_open {
-            break;
-        }
-        if status.is_some() && output_open {
-            match tokio::time::timeout(opts.drain, rx.recv()).await {
-                Ok(Some(bytes)) => {
-                    stash(opts.on_output.as_ref(), &mut captured, &mut dropped, &bytes);
-                    continue;
-                }
-                Ok(None) | Err(_) => break,
+            () = &mut deadline => {
+                timed_out = status.is_none();
+                break;
             }
+            s = child.wait(), if status.is_none() => {
+                status = Some(s?);
+                deadline.as_mut().reset(tokio::time::Instant::now() + opts.drain);
+            }
+            chunk = rx.recv(), if output_open => match chunk {
+                Some(bytes) => stash(opts.on_output.as_ref(), &mut captured, &mut dropped, &bytes),
+                None => output_open = false,
+            },
         }
     }
 
@@ -137,8 +126,7 @@ pub async fn run(shell: &ShellKind, script: &str, opts: RunOptions) -> std::io::
     })
 }
 
-/// Handle one chunk the same way on the live and the post-exit drain paths: forward it
-/// to the live callback, keep what fits in memory, count the rest as dropped.
+/// Forward a chunk to the live callback, keep what fits in memory, count the rest as dropped.
 fn stash(
     live: Option<&mpsc::UnboundedSender<String>>,
     captured: &mut Vec<u8>,
@@ -296,6 +284,48 @@ mod tests {
             live.contains("tail"),
             "the post-exit drain reached the live callback: {live:?}"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn continuous_output_does_not_extend_the_post_exit_deadline() {
+        let sh = ShellKind::detect("sh", None);
+        let mut o = opts(20_000);
+        o.drain = Duration::from_millis(500);
+        // The writer is finite so it will exit even if the test non-regression guard fires.
+        let script =
+            "(i=0; while [ $i -lt 250 ]; do echo tick; i=$((i + 1)); sleep 0.02; done) & exit 0";
+        let r = tokio::time::timeout(Duration::from_secs(3), run(&sh, script, o))
+            .await
+            .expect("drain should finish before the writer does")
+            .expect("runs");
+        assert_eq!(r.exit_code, Some(0));
+        assert!(!r.timed_out);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancellation_interrupts_the_post_exit_drain() {
+        let sh = ShellKind::detect("sh", None);
+        let mut o = opts(20_000);
+        o.drain = Duration::from_secs(10);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        o.on_output = Some(tx);
+        let cancel = o.cancel.clone();
+        let r = tokio::time::timeout(Duration::from_secs(3), async {
+            let (result, ()) = tokio::join!(
+                run(&sh, "(sleep 0.1; echo ready; sleep 4) & exit 0", o),
+                async {
+                    assert_eq!(rx.recv().await.as_deref(), Some("ready\n"));
+                    cancel.cancel();
+                }
+            );
+            result.expect("runs")
+        })
+        .await
+        .expect("cancel should interrupt the drain");
+        assert!(r.cancelled);
+        assert_eq!(r.exit_code, Some(0));
     }
 
     #[cfg(unix)]

@@ -209,7 +209,7 @@ async fn undo_and_rewind_restore_shell_command_mutations() {
             "c_shell",
             "shell",
             serde_json::json!({
-                "command": "printf 'modified\\n' > keep.txt && printf 'new\\n' > created.txt && rm gone.txt"
+                "command": "printf 'modified\\n' > keep.txt && printf 'new\\n' > created.txt && rm gone.txt && echo short > large.txt"
             }),
         ))
         .up_to_n_times(1)
@@ -221,6 +221,10 @@ async fn undo_and_rewind_restore_shell_command_mutations() {
     let ws = loaded.dirs.workspace_root.clone();
     std::fs::write(ws.join("keep.txt"), b"original\r\n").expect("write keep");
     std::fs::write(ws.join("gone.txt"), b"must come back\n").expect("write gone");
+    std::fs::File::create(ws.join("large.txt"))
+        .expect("create large file")
+        .set_len(10 * 1024 * 1024 + 1)
+        .expect("resize large file");
 
     let mut engine = Engine::spawn(Arc::new(loaded));
     engine
@@ -228,7 +232,9 @@ async fn undo_and_rewind_restore_shell_command_mutations() {
             mode: PermissionMode::Allow,
         })
         .await;
-    turn(&mut engine, "run shell mutations").await;
+    let events = turn(&mut engine, "run shell mutations").await;
+    assert!(events.iter().any(|e| matches!(e, Event::Warning { message }
+        if message.contains("Cannot undo the shell change to large.txt"))));
 
     assert_eq!(
         std::fs::read_to_string(ws.join("keep.txt")).expect("keep"),
@@ -237,7 +243,7 @@ async fn undo_and_rewind_restore_shell_command_mutations() {
     assert!(ws.join("created.txt").exists());
     assert!(!ws.join("gone.txt").exists());
 
-    // Rewind point lists all three files touched by the shell command.
+    // Rewind lists only the three files it can restore.
     engine.submit(Op::ListRewindPoints).await;
     let points = next(&mut engine, |e| match e {
         Event::RewindPoints { points } => Some(points),
@@ -284,5 +290,9 @@ async fn undo_and_rewind_restore_shell_command_mutations() {
         b"must come back\n"
     );
     assert!(!ws.join("created.txt").exists());
+    assert_eq!(
+        std::fs::read(ws.join("large.txt")).expect("large"),
+        b"short\n"
+    );
     engine.shutdown().await;
 }

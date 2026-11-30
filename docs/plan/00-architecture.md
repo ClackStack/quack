@@ -2,7 +2,7 @@
 
 ## Goals
 
-- The engine runs without any UI: the TUI, headless mode and ACP all drive the same engine.
+- The engine runs without any UI: the TUI, native GUI, headless mode and ACP all drive the same engine.
 - Startup work is async and observable: every subsystem reports its own progress.
 - Optional capabilities (wire protocols, grammars, sandbox backends, ACP) are cargo features, so they can be compiled out.
 - The same code paths run on Linux, macOS and Windows. Platform differences are isolated behind small traits.
@@ -17,8 +17,8 @@ quack/
 │   ├── quack-config/        # TOML loading, layering, schema, policy, trust store
 │   ├── quack-providers/     # Wire adapters, streaming, tool-call normalization, tokenizers
 │   ├── quack-profiles/      # Profile loading, prompt rendering, tool-surface mapping
-│   ├── quack-context/       # Token budget, tree-sitter index, pruning, compaction
-│   ├── quack-tools/         # Built-in tools + tool registry + permission engine
+│   ├── quack-context/       # Token budget, pruning, compaction
+│   ├── quack-tools/         # Built-in tools, tree-sitter index, registry, permissions
 │   ├── quack-shell/         # Process spawning, PTY, kill trees (per-OS)
 │   ├── quack-sandbox/       # Landlock/seccomp, Seatbelt, Windows restricted token (per-OS)
 │   ├── quack-mcp/           # MCP client manager on top of rmcp
@@ -29,7 +29,7 @@ quack/
 │   ├── quack-tui/           # ratatui client
 │   ├── quack-exec/          # Headless client (text / json / stream-json)
 │   ├── quack-acp/           # Agent Client Protocol server (feature-gated)
-│   ├── quack-gui/           # Tauri + SvelteKit desktop client (see 15-desktop-client)
+│   ├── quack-gui/           # Native Iced desktop client (see 15-desktop-client)
 │   └── quack-cli/           # The `quack` binary: arg parsing, picks a client
 ├── defaults/                  # Default TOML files. NOT compiled in (see 14-packaging)
 │   ├── providers.d/
@@ -46,16 +46,19 @@ quack/
 ```
 quack-cli ─┬─> quack-tui ──┐
              ├─> quack-exec ─┼─> quack-core ─┬─> quack-providers ─> quack-config
-             └─> quack-acp ──┘                 ├─> quack-profiles
+             └─> quack-acp ──┤                 ├─> quack-profiles
+               quack-gui ────┘                 │
                                                  ├─> quack-context
                                                  ├─> quack-tools ─> quack-shell, quack-sandbox, quack-lsp
                                                  ├─> quack-mcp
                                                  ├─> quack-store
                                                  └─> quack-instructions
-all ─> quack-protocol
+engine, clients and subsystems using Op/Event types ─> quack-protocol
 ```
 
-Client crates (`tui`, `exec`, `acp`) never depend on each other. `quack-protocol` has no async-runtime dependency, so it can also be used for ACP translation and tests.
+Client crates (`tui`, `gui`, `exec`, `acp`) never depend on each other. `quack-protocol` has no async-runtime dependency, so it can also be used for ACP translation and tests.
+
+The CLI and desktop `lang-common` features enable grammars in `quack-tools`. The TUI enables Ratatui's Crossterm backend, layout cache and underline colors without the unused macros and calendar features. See the [2026-11-30 dependency audit](roadmap.md#rust-maintenance-and-dependency-audit--2026-11-30) for resolved counts by target.
 
 ## Engine protocol
 

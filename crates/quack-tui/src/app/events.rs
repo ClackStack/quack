@@ -67,40 +67,13 @@ impl App {
     }
 
     fn apply_plan(&mut self, plan: Vec<(PlanState, String)>) {
-        let has_unfinished = plan.iter().any(|(s, _)| *s != PlanState::Done);
         self.plan = plan;
         if self.plan.is_empty() {
             self.plan_expanded = false;
         }
-        if self.turn_running {
-            self.turn_plan_updated = true;
+        if let Some(turn) = &mut self.plan_turn {
+            turn.checklist_updated = true;
         }
-        let active_mode = self.turn_work_mode.unwrap_or(self.info.work_mode);
-        if active_mode == WorkMode::Plan && has_unfinished {
-            self.plan_stale_for_review = false;
-        }
-        if !has_unfinished {
-            self.review = None;
-        }
-    }
-
-    fn should_offer_plan_review(
-        &self,
-        started_mode: WorkMode,
-        compact_only: bool,
-        plan_updated: bool,
-    ) -> bool {
-        if self.info.work_mode != WorkMode::Plan || started_mode != WorkMode::Plan || compact_only {
-            return false;
-        }
-        if self.plan.is_empty() {
-            // Allow prose-only plans when no checklist was created, unless this turn
-            // explicitly cleared the checklist.
-            return !plan_updated;
-        }
-        // Only offer to carry out a checklist that has unfinished work and was not
-        // already accepted or carried out in Edit mode.
-        !self.plan_stale_for_review && self.plan.iter().any(|(s, _)| *s != PlanState::Done)
     }
 
     pub(super) fn on_engine_event(&mut self, event: Event) {
@@ -188,6 +161,14 @@ impl App {
                 self.note(format!("queued, waiting for {waiting_for}"));
             }
             Event::SessionConfigured { session } => {
+                if self
+                    .session_id
+                    .as_deref()
+                    .is_some_and(|id| id != session.id.0.as_str())
+                {
+                    self.review = None;
+                    self.plan_turn = None;
+                }
                 self.session_id = Some(session.id.0);
                 if std::mem::take(&mut self.starting_new) {
                     self.session_saved = false;
@@ -340,6 +321,7 @@ impl App {
                     self.selection = None;
                 }
                 self.review = None;
+                self.plan_turn = None;
                 self.context = None;
                 self.growth.clear();
                 if self.input.is_empty() {
@@ -550,16 +532,13 @@ impl App {
             }
             Event::SessionResumed { session, items } => {
                 self.sidebar_scroll.set(0);
+                self.review = None;
+                self.plan_turn = None;
                 if std::mem::take(&mut self.resuming) {
                     self.clear_transcript();
                     self.agents.clear();
                     self.plan.clear();
                     self.plan_expanded = false;
-                    self.review = None;
-                    self.turn_work_mode = None;
-                    self.turn_compacting = false;
-                    self.turn_plan_updated = false;
-                    self.plan_stale_for_review = false;
                     self.context = None;
                     self.growth.clear();
                     self.speed = None;
@@ -598,7 +577,7 @@ impl App {
                     });
                 }
             }
-            Event::TurnStarted { .. } => {
+            Event::TurnStarted { turn } => {
                 if self.info.model.is_some() {
                     self.session_saved = true;
                 }
@@ -607,9 +586,11 @@ impl App {
                 self.turn_started = Some(Instant::now());
                 self.turn_tools = 0;
                 self.review = None;
-                self.turn_work_mode = Some(self.info.work_mode);
-                self.turn_compacting = false;
-                self.turn_plan_updated = false;
+                self.plan_turn = (self.info.work_mode == WorkMode::Plan).then_some(PlanTurn {
+                    id: turn,
+                    submitted: false,
+                    checklist_updated: false,
+                });
             }
             Event::AssistantDelta { text } => append_delta(
                 &mut self.transcript,
@@ -694,6 +675,11 @@ impl App {
             Event::Plan { checklist } => {
                 self.apply_plan(parse_plan(&checklist));
             }
+            Event::PlanSubmitted { turn } => {
+                if let Some(active) = self.plan_turn.as_mut().filter(|active| active.id == turn) {
+                    active.submitted = true;
+                }
+            }
             Event::AgentStarted {
                 id,
                 agent,
@@ -765,7 +751,7 @@ impl App {
             )),
             Event::Compacting { reason } => {
                 if reason == "/compact" {
-                    self.turn_compacting = true;
+                    self.plan_turn = None;
                 }
                 self.note(format!("summarizing earlier conversation ({reason})…"));
             }
@@ -775,7 +761,14 @@ impl App {
             } => self.note(format!(
                 "── earlier conversation summarized: {replaced} messages → ~{summary_tokens} tokens ──"
             )),
-            Event::TurnComplete { usage, .. } => {
+            Event::TurnComplete { turn, usage } => {
+                if self
+                    .plan_turn
+                    .as_ref()
+                    .is_some_and(|active| active.id != turn)
+                {
+                    return;
+                }
                 self.turn_running = false;
                 if let Some((used, _)) = self.context {
                     self.growth.push(used);
@@ -801,14 +794,20 @@ impl App {
                 }
                 self.asking = None;
                 self.step_limit = None;
-                let started_mode = self.turn_work_mode.take().unwrap_or(self.info.work_mode);
-                let compact_only = std::mem::take(&mut self.turn_compacting);
-                let plan_updated = std::mem::take(&mut self.turn_plan_updated);
-                if started_mode == WorkMode::Edit && !compact_only {
-                    self.plan_stale_for_review = true;
-                }
-                if self.should_offer_plan_review(started_mode, compact_only, plan_updated) {
-                    self.review = Some(0);
+                if let Some(active) = self.plan_turn.take()
+                    && active.submitted
+                    && self.info.work_mode == WorkMode::Plan
+                {
+                    let steps = if active.checklist_updated {
+                        self.plan
+                            .iter()
+                            .filter(|(state, _)| *state != PlanState::Done)
+                            .cloned()
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
+                    self.review = Some(PlanReview { selected: 0, steps });
                 }
             }
             Event::ModeChanged { work_mode, approvals } => {
@@ -827,6 +826,7 @@ impl App {
                 }
                 if work_mode != WorkMode::Plan {
                     self.review = None;
+                    self.plan_turn = None;
                 }
                 self.info.work_mode = work_mode;
                 self.info.permission_mode = mode.to_owned();
@@ -842,15 +842,20 @@ impl App {
                 }
                 self.sandbox_off = off;
             }
-            Event::TurnAborted { reason, .. } => {
+            Event::TurnAborted { turn, reason } => {
+                if self
+                    .plan_turn
+                    .as_ref()
+                    .is_some_and(|active| active.id != turn)
+                {
+                    return;
+                }
                 self.turn_running = false;
                 self.turn_started = None;
                 self.approval = None;
                 self.asking = None;
                 self.step_limit = None;
-                self.turn_work_mode = None;
-                self.turn_compacting = false;
-                self.turn_plan_updated = false;
+                self.plan_turn = None;
                 self.note(reason);
             }
             Event::HookRan {

@@ -8,7 +8,16 @@ impl Engine {
     ///   `grammars`) hot-reload automatically while preserving session approvals and servers.
     /// - Per-server `mcp.d` / `lsp.d` changes restart only the affected server(s).
     /// - Core `config.toml` / `providers.d` / `bundles` changes still prompt `/reload`.
-    pub(super) async fn apply_watch(&mut self, ev: crate::watch::WatchEvent) {
+    pub(super) async fn apply_watch(
+        &mut self,
+        ev: crate::watch::WatchEvent,
+        reload: &mpsc::Sender<Reload>,
+    ) {
+        // Even a user-layer change can cause a scoped reload to read project files.
+        if self.project_trust_changed().await {
+            self.begin_reload(reload.clone(), None);
+            return;
+        }
         if ev.core_changed {
             self.emit(Event::Notice {
                 message: "config files changed · /reload to apply them".into(),
@@ -84,6 +93,13 @@ impl Engine {
                 message: format!("hot-reloaded {}", reloaded.join(", ")),
             });
         }
+    }
+
+    pub(super) async fn project_trust_changed(&self) -> bool {
+        let config = self.config.clone();
+        tokio::task::spawn_blocking(move || config.project_trust_changed())
+            .await
+            .unwrap_or(true)
     }
 
     pub(super) async fn trust_project(
@@ -343,6 +359,17 @@ impl Engine {
         let config = match result {
             Ok(c) => Arc::new(*c),
             Err(message) => {
+                if self.project_trust_changed().await {
+                    self.suspend_project_setup();
+                    self.stop_configured_servers().await;
+                    self.hooks = Arc::default();
+                    self.lsp = LspManager::empty();
+                    self.mcp = crate::mcp::Mcp::new(McpManager::new(
+                        Vec::new(),
+                        self.config.dirs.workspace_root.clone(),
+                        Default::default(),
+                    ));
+                }
                 self.reloading = false;
                 return self.emit(Event::Error {
                     error: EngineError {
@@ -353,12 +380,24 @@ impl Engine {
             }
         };
         self.imports.on_reload();
+        // Keep the session model selection, including while the planner is in use.
+        let keep = self.convo.as_ref().map(|c| {
+            let s = c.editor.as_ref().unwrap_or(&c.setup);
+            (s.provider.id.clone(), s.model.id.clone())
+        });
+        let approval_changed = !self.config.same_project_approval(&config)
+            && matches!(
+                self.config.project,
+                quack_config::ProjectStatus::Trusted | quack_config::ProjectStatus::SettingsOnly
+            );
+        if approval_changed {
+            self.suspend_project_setup();
+        }
         self.replace_config(config);
-        let _ = tokio::time::timeout(
-            Duration::from_secs(3),
-            futures::future::join(self.mcp.manager.shutdown(), self.lsp.shutdown()),
-        )
-        .await;
+        if approval_changed {
+            self.reset_secret_allowlist();
+        }
+        self.stop_configured_servers().await;
         self.start_mcp().await;
         self.start_lsp().await;
         self.load_hooks().await;
@@ -379,11 +418,6 @@ impl Engine {
             }
         }
         self.emit(Event::ConfigReloaded);
-        // The session's own model, also while the planner is in use.
-        let keep = self.convo.as_ref().map(|c| {
-            let s = c.editor.as_ref().unwrap_or(&c.setup);
-            (s.provider.id.clone(), s.model.id.clone())
-        });
         let tx = self.tx.clone();
         let config = self.extension_config.clone();
         let mcp = self.mcp.clone();
@@ -456,7 +490,10 @@ impl Engine {
                 }
                 (c.history.unwrap_or_default(), c.loaded_skills)
             }
-            None => (Vec::new(), Arc::default()),
+            None => (
+                self.suspended_history.take().unwrap_or_default(),
+                Arc::default(),
+            ),
         };
         let plan_start = (perms.work_mode == WorkMode::Plan)
             .then_some(self.saved_plan_start)
@@ -489,6 +526,31 @@ impl Engine {
         {
             self.start_planner();
         }
+    }
+
+    fn suspend_project_setup(&mut self) {
+        if let Some(c) = self.convo.take() {
+            self.suspended_history = c.history;
+        }
+        self.saved_session_context = None;
+        self.saved_plan_start = None;
+        self.pool = None;
+        if let Some(start) = self.start_context.take() {
+            start.abort();
+        }
+        self.pending_title = None;
+        self.title_tasks.abort_all();
+        for cancel in std::mem::take(&mut self.hook_checks).into_values() {
+            cancel.cancel();
+        }
+    }
+
+    async fn stop_configured_servers(&self) {
+        let _ = tokio::time::timeout(
+            Duration::from_secs(3),
+            futures::future::join(self.mcp.manager.shutdown(), self.lsp.shutdown()),
+        )
+        .await;
     }
 
     pub(super) fn reset_secret_allowlist(&self) {

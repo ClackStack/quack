@@ -196,8 +196,8 @@ deb|rpm|archive` forces a format.
 
 - `--tui` (`-Tui`, alias `--cli` / `-Cli`): install or uninstall only the TUI (`quack`) and its
   defaults bundle.
-- `--gui` (`-Gui`): install or uninstall only the desktop GUI (`quack-gui` AppImage on glibc
-  Linux with a `.desktop` entry, `quack.app` + CLI wrapper on macOS, or silent NSIS `-setup.exe`
+- `--gui` (`-Gui`): install or uninstall only the native desktop GUI (`quack-gui` system package
+  or tarball on glibc Linux with a `.desktop` entry, `quack.app` + CLI wrapper on macOS, or silent NSIS `-setup.exe`
   on Windows). Without `--binary-only` or `--archive`, the installer downloads the matching `quack`
   archive to extract shared `defaults/` without installing the `quack` binary.
 - `--plucked` (`-Plucked`): install the same `quack` and/or `quack-gui` binaries while filtering
@@ -213,7 +213,7 @@ deb|rpm|archive` forces a format.
   `--from-source`, which use the archive (`--pkg archive` works alongside `--plucked`,
   `--binary-only` and `--prefix`).
 - `--prefix`, `--version`, `--archive FILE` (offline installs of `.tar.gz`/`.zip`/`.AppImage`/`.dmg`/`-setup.exe`),
-  `--from-source [DIR]` (build a checkout with cargo + desktop UI), `--uninstall` (keeps config, sessions and memory).
+  `--from-source [DIR]` (build a checkout with Cargo), `--uninstall` (keeps config, sessions and memory).
 - The binary is replaced by renaming, so a running quack is never left with a half-written
   file (Windows renames the running exe out of the way).
 - A full install replaces the defaults folder as a whole, so files removed upstream go away
@@ -223,21 +223,22 @@ deb|rpm|archive` forces a format.
 
 ### Packages, formulas and SBOM (2026-10-25; simplified 2026-11-15)
 
-- `scripts/package-linux.sh <target> <version>` builds `quack_<v>_<arch>.deb` (and `.rpm` where `rpmbuild` is installed), installing `/usr/bin/quack` and `/usr/share/quack/defaults`, and depending on nothing, since the binaries are static. It uses `dpkg-deb` alone, with no cargo plugin. The release's musl jobs install `rpm` and run it on tags.
+- `scripts/package-linux.sh <target> <version>` builds `quack_<v>_<arch>.deb` (and `.rpm` where `rpmbuild` is installed), installing `/usr/bin/quack` and `/usr/share/quack/defaults`, and depending on nothing, since the binaries are static. It uses `dpkg-deb` alone, with no cargo plugin. The release's musl jobs install `rpm` and run it on tags and manual rehearsals.
 - `scripts/homebrew.sh <version> SHA256SUMS` writes `quack.rb` (macOS and Linux, ARM and Intel) into the release for a tap repository. Publishing the tap is left to the maintainer.
 - The publish job runs `cargo cyclonedx` (0.5.9, pinned) on `quack-cli` for all targets and attaches `quack.cdx.json` (CycloneDX 1.5; 430 components on 2026-10-25).
 - `docs/enterprise.md` is written: packages, the system policy with a checked example, a company defaults bundle, the air-gapped build (run with vendored sources, an empty `CARGO_HOME` and `--offline`), and checking egress.
 
-### Desktop GUI bundles (2026-11-14; unbundled 2026-11-15)
+### Desktop GUI bundles (updated 2026-11-29)
 
-- `.github/workflows/release.yml` adds a tag-only `build-gui` job backed by `scripts/package-gui.sh <target>` for the six non-musl desktop targets: `x86_64-unknown-linux-gnu` (`ubuntu-22.04`) and `aarch64-unknown-linux-gnu` (`ubuntu-24.04-arm`) producing `.deb`, `.rpm`, and `.AppImage`; `x86_64-apple-darwin` and `aarch64-apple-darwin` producing `.dmg`; `x86_64-pc-windows-msvc` and `aarch64-pc-windows-msvc` producing NSIS installers (`-setup.exe`).
-- `crates/quack-gui/tauri.linux.conf.json` sets `"productName": "quack-gui"` on Linux so `.deb` and `.rpm` packages install `/usr/bin/quack-gui` without colliding with CLI `.deb`/`.rpm` (`Package: quack`, `/usr/bin/quack`).
-- The `publish` job also generates `quack-gui.cdx.json` via `cargo cyclonedx` on `crates/quack-gui/Cargo.toml --features desktop` and attaches all `quack-gui-*` / `quack-gui_*` assets and sums to `SHA256SUMS`.
+- The release matrix builds the GUI with Cargo and hands the binary to `scripts/package-gui.sh`. On macOS and Windows, the CLI and GUI share a Cargo build per target. Linux builds stay separate: the CLI targets musl and the GUI targets glibc. Linux GUI packages are built on Ubuntu 22.04 (x64) and 24.04 (ARM64).
+- Before upload, Linux checks `.deb`, `.rpm`, and tarball contents, installs the tarball, and opens a native X11 window under Xvfb. macOS installs the `.dmg` and checks the signed app bundle and target architecture. Windows runs the NSIS setup and verifies the executable, Start Menu shortcut, and selective uninstall. A manual dispatch builds all packages and assembles release metadata; only a pushed `v*` tag attests and publishes.
+- The Linux tarball replaces AppImage in new releases. The Unix installer still handles older AppImages from local files and older tags. Linux GUI packages remain named `quack-gui` and install `/usr/bin/quack-gui`, distinct from the CLI's `quack` packages.
+- The `publish` job generates `quack-gui.cdx.json` via `cargo cyclonedx` on `crates/quack-gui/Cargo.toml` and includes the GUI assets in `SHA256SUMS`.
 
 ### Single binary per app, installer handles `--plucked` (2026-11-15)
 
 - Removed all `-plucked` binary builds/archives/packages/formulas (`quack-plucked*`, `quack-gui-plucked*`, `quack-plucked.rb`) from `scripts/package.sh`, `scripts/package-linux.sh`, `scripts/package-gui.sh`, and `scripts/homebrew.sh`. Each release now publishes one `quack` and one `quack-gui` build per target.
-- Removed `"resources": { "../../defaults/": "defaults/" }` from `crates/quack-gui/tauri.conf.json` so `quack-gui` never embeds hosted provider files inside the app bundle. Both apps now share one transparent on-disk `defaults/` folder, with `quack-config`'s discovery (`default_bundle_candidates`) extended for `$APPIMAGE` (Linux), `/opt/homebrew/share/quack/defaults` (macOS Apple Silicon Homebrew), `~/.local/share/quack/defaults` (macOS Finder/Dock & Linux), and `%LOCALAPPDATA%\Programs\quack\defaults` (Windows).
+- The GUI packages do not carry a second copy of `defaults/`. A direct GUI package install or local GUI archive install uses an existing bundle or user configuration. Both apps share one on-disk `defaults/` folder, found through `quack-config`'s `default_bundle_candidates` (including the usual system paths, per-user installs, and explicit `QUACK_DEFAULTS_DIR`).
 - `scripts/install.sh` and `scripts/install.ps1` apply `--plucked` / `-Plucked` directly when writing the shared `defaults/` folder (stripping `config.toml` and non-loopback `providers.d/*.toml`), and fetch `quack-<target>.{tar.gz,zip}` solely for shared `defaults/` when `--gui` / `-Gui` runs without `--binary-only` or `--archive`.
 
 ### Installer asks what to install; Linux prefers system packages (2026-11-16)
@@ -275,7 +276,7 @@ deb|rpm|archive` forces a format.
   `install_deb` makes the temp `.deb` readable for `_apt` and passes an explicit file path;
   `install_rpm` uses `--no-gpg-checks` for `zypper` and `--replacepkgs` for bare `rpm -U`;
   `--pkg archive` is accepted alongside `--plucked`/`--binary-only`/`--prefix`. Covered by
-  offline regression tests in `scripts/test_install.py` (22 tests).
+  the offline harness described above. The checked-in `scripts/test_install.py` covers source installs, Linux GUI archive installs, and selective local uninstall.
 
 ### Windows MSI & Keyless Release Attestations (2026-11-26)
 

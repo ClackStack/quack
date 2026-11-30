@@ -61,6 +61,32 @@ fn git_output(cwd: &Path, args: &[&str]) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
 }
 
+fn is_registered_worktree(
+    repo_root: &Path,
+    common_dir: &Path,
+    target: &Path,
+) -> Result<bool, String> {
+    let top = git_output(target, &["rev-parse", "--show-toplevel"])?;
+    let target_common = target.join(git_output(target, &["rev-parse", "--git-common-dir"])?);
+    let same_path = |a: &Path, b: &Path| {
+        a.canonicalize()
+            .is_ok_and(|a| b.canonicalize().is_ok_and(|b| a == b))
+    };
+    if !same_path(target, Path::new(&top)) || !same_path(common_dir, &target_common) {
+        return Ok(false);
+    }
+
+    let list = git_output(repo_root, &["worktree", "list", "--porcelain", "-z"])?;
+    // Git lists the main worktree first; only linked worktrees qualify for reuse.
+    Ok(list.split("\0\0").skip(1).any(|record| {
+        record
+            .split('\0')
+            .next()
+            .and_then(|line| line.strip_prefix("worktree "))
+            .is_some_and(|path| same_path(target, Path::new(path)))
+    }))
+}
+
 /// Create (or open, when `reuse_existing` is true) a git worktree under
 /// `<repo>/.quack/worktrees/<name>` on branch `quack/<name>`.
 pub fn create_or_open(
@@ -73,26 +99,24 @@ pub fn create_or_open(
         git_output(repo_cwd, &["rev-parse", "--show-toplevel"])
             .map_err(|_| "not inside a git repository; worktrees require git".to_owned())?,
     );
-    let common_raw = git_output(&repo_root, &["rev-parse", "--git-common-dir"])?;
-    let common_dir = {
-        let p = PathBuf::from(&common_raw);
-        if p.is_absolute() {
-            p
-        } else {
-            repo_root.join(p)
-        }
-    };
+    let common_dir = repo_root.join(git_output(&repo_root, &["rev-parse", "--git-common-dir"])?);
     let branch = format!("quack/{name}");
     let worktrees_dir = repo_root.join(".quack").join("worktrees");
     let target = worktrees_dir.join(&name);
 
     if target.exists() {
         if reuse_existing && target.is_dir() {
-            let current_branch = git_output(&target, &["rev-parse", "--abbrev-ref", "HEAD"])
-                .unwrap_or_else(|_| branch.clone());
+            let registered = is_registered_worktree(&repo_root, &common_dir, &target)
+                .map_err(|e| format!("cannot verify worktree at {}: {e}", target.display()))?;
+            if !registered {
+                return Err(format!(
+                    "{} is not a registered worktree of this repository; choose another name",
+                    target.display()
+                ));
+            }
             return Ok(Worktree {
+                branch: git_output(&target, &["rev-parse", "--abbrev-ref", "HEAD"])?,
                 path: target,
-                branch: current_branch,
                 created: false,
             });
         }
@@ -200,10 +224,30 @@ mod tests {
         assert!(create_or_open(&repo, "side-task", false).is_err());
 
         let reopened = create_or_open(&repo, "side-task", true).expect("reopen");
-        assert!(!reopened.created);
-        assert_eq!(reopened.path, wt.path);
+        assert_eq!(
+            reopened,
+            Worktree {
+                created: false,
+                ..wt
+            }
+        );
 
         let status = git_output(&repo, &["status", "--porcelain"]).expect("status");
         assert!(status.is_empty(), "main repo dirtied: {status}");
+    }
+
+    #[test]
+    fn refuses_to_reopen_a_plain_directory_or_an_unrelated_repository() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let repo = tmp.path();
+        if git_output(repo, &["init", "-q"]).is_err() {
+            return; // git not installed
+        }
+        let target = repo.join(".quack").join("worktrees").join("existing");
+        std::fs::create_dir_all(&target).expect("create plain directory");
+        assert!(create_or_open(repo, "existing", true).is_err());
+
+        git_output(&target, &["init", "-q"]).expect("init unrelated repo");
+        assert!(create_or_open(repo, "existing", true).is_err());
     }
 }

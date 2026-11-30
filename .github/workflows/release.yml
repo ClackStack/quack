@@ -4,9 +4,8 @@ name: Release
 #   quack-<target>.{tar.gz,zip}          CLI binary + defaults bundle
 #   quack_<version>_<arch>.deb and .rpm  CLI Debian and RPM packages (Linux)
 #   quack-<target>.msi                   unsigned CLI MSI installer (Windows, MST-ready)
-#   quack-gui-<target>.{AppImage,dmg}    unsigned desktop GUI bundles (glibc Linux, macOS)
-#   quack-gui_<version>_<arch>.deb / .rpm
-#                                        desktop GUI Debian and RPM packages (glibc Linux)
+#   quack-gui-<target>.{tar.gz,dmg}      desktop GUI bundles (glibc Linux, macOS)
+#   quack-gui_<version>_<arch>.deb and quack-gui-<version>-1.<arch>.rpm
 #   quack-gui-<target>-setup.exe         unsigned desktop GUI NSIS installer (Windows)
 #   quack.cdx.json, quack-gui.cdx.json   CycloneDX SBOMs (CLI and desktop GUI)
 #   quack.rb                             Homebrew formula for a tap
@@ -29,17 +28,26 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { target: x86_64-unknown-linux-musl, os: ubuntu-latest, musl: true }
-          - { target: aarch64-unknown-linux-musl, os: ubuntu-24.04-arm, musl: true }
-          - { target: x86_64-apple-darwin, os: macos-latest }
-          - { target: aarch64-apple-darwin, os: macos-latest }
-          - { target: x86_64-pc-windows-msvc, os: windows-latest, windows: true }
-          - { target: aarch64-pc-windows-msvc, os: windows-11-arm, windows: true }
+          - { target: x86_64-unknown-linux-musl, os: ubuntu-latest, cli: true, musl: true }
+          - { target: aarch64-unknown-linux-musl, os: ubuntu-24.04-arm, cli: true, musl: true }
+          - { target: x86_64-unknown-linux-gnu, os: ubuntu-22.04, gui: true, glibc: true }
+          - { target: aarch64-unknown-linux-gnu, os: ubuntu-24.04-arm, gui: true, glibc: true }
+          - { target: x86_64-apple-darwin, os: macos-latest, cli: true, gui: true, macos: true }
+          - { target: aarch64-apple-darwin, os: macos-latest, cli: true, gui: true, macos: true }
+          - { target: x86_64-pc-windows-msvc, os: windows-latest, cli: true, gui: true, windows: true }
+          - { target: aarch64-pc-windows-msvc, os: windows-11-arm, cli: true, gui: true, windows: true }
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
-      - run: sudo apt-get install -y --no-install-recommends musl-tools
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools rpm
         if: matrix.musl
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends dpkg-dev rpm desktop-file-utils xvfb xauth xdotool \
+            libgl1-mesa-dri libxcb1 libx11-xcb1 libxcursor1 libxi6 libxkbcommon-x11-0
+        if: matrix.glibc
       # rust-toolchain.toml pins the version; this installs it and the target.
       - run: rustup target add ${{ matrix.target }}
       # Stamp the tag into the workspace version so the binary, `quack update` and
@@ -48,13 +56,23 @@ jobs:
       - run: scripts/set-version.sh "${GITHUB_REF_NAME#v}"
         if: startsWith(github.ref, 'refs/tags/')
         shell: bash
-      - run: cargo build --release --locked -p quack-cli --target ${{ matrix.target }}
-      - run: scripts/package.sh ${{ matrix.target }}
+      - name: Build native binaries
+        env:
+          CLI: ${{ matrix.cli }}
+          GUI: ${{ matrix.gui }}
         shell: bash
-      - run: sudo apt-get install -y --no-install-recommends rpm
+        run: |
+          args=()
+          if [ "$CLI" = true ]; then args+=(-p quack-cli); fi
+          if [ "$GUI" = true ]; then args+=(-p quack-gui); fi
+          cargo build --release --locked --target ${{ matrix.target }} "${args[@]}"
+      - run: scripts/package.sh ${{ matrix.target }}
+        if: matrix.cli
+        shell: bash
+      - run: |
+          version=$(awk '/^version = / {gsub(/"/, "", $3); print $3; exit}' Cargo.toml)
+          scripts/package-linux.sh ${{ matrix.target }} "$version"
         if: matrix.musl
-      - run: scripts/package-linux.sh ${{ matrix.target }} "${GITHUB_REF_NAME#v}"
-        if: matrix.musl && startsWith(github.ref, 'refs/tags/')
       - name: Build Windows MSI
         run: |
           dotnet tool install --global wix --version 7.0.1
@@ -63,56 +81,66 @@ jobs:
           ./scripts/package-msi.ps1 -Target ${{ matrix.target }} -Version $version
         if: matrix.windows
         shell: pwsh
+      - name: Set up NSIS
+        if: matrix.windows
+        shell: pwsh
+        run: |
+          if (Get-Command makensis.exe -ErrorAction SilentlyContinue) { exit 0 }
+          $nsis = Join-Path ${env:ProgramFiles(x86)} 'NSIS'
+          if (-not (Test-Path (Join-Path $nsis 'makensis.exe'))) {
+            choco install nsis --yes --no-progress
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          if (-not (Test-Path (Join-Path $nsis 'makensis.exe'))) { throw 'NSIS installation not found' }
+          $nsis >> $env:GITHUB_PATH
+      - name: Package native GUI
+        if: matrix.gui
+        run: |
+          bin=target/${{ matrix.target }}/release/quack-gui
+          if [ "${{ matrix.windows }}" = true ]; then bin+=.exe; fi
+          scripts/package-gui.sh ${{ matrix.target }} dist "$bin"
+        shell: bash
+      - name: Verify Linux GUI packages and open an X11 window
+        if: matrix.glibc
+        run: bash scripts/check-gui-package.sh ${{ matrix.target }}
+        shell: bash
+      - name: Verify macOS disk image and install the app
+        if: matrix.macos
+        run: bash scripts/check-gui-package.sh ${{ matrix.target }}
+        shell: bash
+      - name: Verify Windows GUI setup, shortcut and uninstall
+        if: matrix.windows
+        shell: pwsh
+        run: |
+          $target = '${{ matrix.target }}'
+          $prefix = Join-Path $env:RUNNER_TEMP 'Quack GUI smoke test'
+          $setup = (Resolve-Path "dist/quack-gui-$target-setup.exe").Path
+          $archive = (Resolve-Path "dist/quack-$target.zip").Path
+          $exe = Join-Path $prefix 'quack-gui.exe'
+          $shortcut = Join-Path ([Environment]::GetFolderPath('Programs')) 'Quack.lnk'
+          try {
+            ./scripts/install.ps1 -Tui -Plucked -Prefix $prefix -Archive $archive
+            ./scripts/install.ps1 -Gui -Prefix $prefix -Archive $setup
+            $expected = (Get-FileHash "target/$target/release/quack-gui.exe").Hash
+            if ((Get-FileHash -LiteralPath $exe).Hash -ne $expected) { throw 'Wrong GUI payload' }
+            $link = (New-Object -ComObject WScript.Shell).CreateShortcut($shortcut)
+            if ($link.TargetPath -ne $exe) { throw 'Wrong Start Menu shortcut target' }
+            if ((Test-Path (Join-Path $prefix 'defaults\config.toml')) -or
+                (Test-Path (Join-Path $prefix 'defaults\providers.d\openai.toml'))) { throw 'Hosted defaults present in a plucked install' }
+            ./scripts/install.ps1 -Uninstall -Gui -Prefix $prefix
+            if ((Test-Path $exe) -or (Test-Path $shortcut)) { throw 'GUI files remain after uninstall' }
+            if (-not (Test-Path (Join-Path $prefix 'defaults\providers.d\ollama.toml'))) { throw 'GUI uninstall removed shared local defaults' }
+          } finally {
+            ./scripts/install.ps1 -Uninstall -Prefix $prefix
+          }
       - uses: actions/upload-artifact@v6
         with:
           name: dist-${{ matrix.target }}
           path: dist/*
-
-  build-gui:
-    name: build-gui (${{ matrix.target }})
-    if: startsWith(github.ref, 'refs/tags/')
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { target: x86_64-unknown-linux-gnu, os: ubuntu-22.04, linux: true }
-          - { target: aarch64-unknown-linux-gnu, os: ubuntu-24.04-arm, linux: true }
-          - { target: x86_64-apple-darwin, os: macos-latest }
-          - { target: aarch64-apple-darwin, os: macos-latest }
-          - { target: x86_64-pc-windows-msvc, os: windows-latest }
-          - { target: aarch64-pc-windows-msvc, os: windows-11-arm }
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
-        with:
-          node-version: 24
-      - uses: pnpm/action-setup@v6
-        with:
-          version: 11.1.3
-      - run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev \
-            librsvg2-dev patchelf pkg-config xdg-utils file
-        if: matrix.linux
-      # rust-toolchain.toml pins the version; this installs it and the target.
-      - run: rustup target add ${{ matrix.target }}
-      - run: pnpm --dir crates/quack-gui/ui install --frozen-lockfile
-      # Stamp the tag into the workspace version so the bundle and build report
-      # the release; scripts/set-version.sh refreshes Cargo.lock for --locked.
-      - run: scripts/set-version.sh "${GITHUB_REF_NAME#v}"
-        shell: bash
-      - run: scripts/package-gui.sh ${{ matrix.target }}
-        shell: bash
-      - uses: actions/upload-artifact@v6
-        with:
-          name: dist-gui-${{ matrix.target }}
-          path: dist/*
+          if-no-files-found: error
 
   publish:
-    needs: [build, build-gui]
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
+    needs: build
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -127,23 +155,28 @@ jobs:
           merge-multiple: true
       - run: cp scripts/install.sh scripts/install.ps1 dist/
       - run: scripts/set-version.sh "${GITHUB_REF_NAME#v}"
+        if: startsWith(github.ref, 'refs/tags/')
         shell: bash
       - run: cargo install cargo-cyclonedx --locked --version 0.5.9
       - run: |
           cargo cyclonedx -q --manifest-path crates/quack-cli/Cargo.toml -f json \
             --spec-version 1.5 --target all --override-filename quack.cdx
           cp crates/quack-cli/quack.cdx.json dist/
-          cargo cyclonedx -q --manifest-path crates/quack-gui/Cargo.toml --features desktop -f json \
+          cargo cyclonedx -q --manifest-path crates/quack-gui/Cargo.toml -f json \
             --spec-version 1.5 --target all --override-filename quack-gui.cdx
           cp crates/quack-gui/quack-gui.cdx.json dist/
       - run: cd dist && sha256sum * > SHA256SUMS
       # Formulas for the tap; they name the archives' sums, so they are not in SHA256SUMS.
-      - run: scripts/homebrew.sh "$GITHUB_REF_NAME" dist/SHA256SUMS dist
+      - run: |
+          version=$(awk '/^version = / {gsub(/"/, "", $3); print $3; exit}' Cargo.toml)
+          scripts/homebrew.sh "v$version" dist/SHA256SUMS dist
       # Keyless SLSA build provenance attestations (verifiable via `gh attestation verify`).
       - name: Attest release artifacts
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
         uses: actions/attest@v4
         with:
           subject-path: 'dist/*'
       - run: gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --generate-notes dist/*
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
         env:
           GH_TOKEN: ${{ github.token }}

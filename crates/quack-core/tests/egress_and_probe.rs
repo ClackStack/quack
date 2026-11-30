@@ -32,6 +32,40 @@ async fn wait_for_startup(engine: &mut quack_core::EngineHandle) {
 }
 
 #[tokio::test]
+async fn block_mode_withholds_a_flagged_prompt_without_asking() {
+    let server = MockServer::start().await;
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let loaded = common::workspace(tmp.path(), &server.uri(), r#"["tiny"]"#, "");
+    std::fs::write(
+        loaded.dirs.user_config.join("config.toml"),
+        "[network]\nsecret_guard = \"block\"\nsecret_guard_local = true\n",
+    )
+    .expect("configure block mode");
+    let mut engine = Engine::spawn(Arc::new(loaded.reload().expect("load block mode")));
+    wait_for_startup(&mut engine).await;
+    engine
+        .submit(Op::UserTurn {
+            items: vec![InputItem::text("ghp_SYNTHETICREVOKED00000000000000000000")],
+            overrides: TurnOverrides::default(),
+        })
+        .await;
+    let mut blocked = false;
+    loop {
+        match next_event(&mut engine).await {
+            Event::EgressRecorded { entry } if entry.kind == EgressKind::BlockedEgress => {
+                blocked = true
+            }
+            Event::ApprovalRequest { .. } => panic!("block mode must not prompt"),
+            Event::TurnAborted { .. } => break,
+            _ => {}
+        }
+    }
+    assert!(blocked);
+    assert!(bodies(&server).await.is_empty());
+    engine.shutdown().await;
+}
+
+#[tokio::test]
 async fn live_egress_ledger_records_and_replays_across_resume() {
     let server = MockServer::start().await;
     Mock::given(method("POST"))

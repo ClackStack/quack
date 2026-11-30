@@ -153,13 +153,12 @@ impl Loaded {
             ProjectStatus::SettingsOnly => TrustDecision::SettingsOnly,
             _ => return None,
         };
-        trust::lookup(
+        trust::active_decision(
             &self.dirs.user_data,
             &self.dirs.workspace_root,
             &self.dirs.project,
         )
-        .is_some_and(|f| f.current)
-        .then_some(decision)
+        .filter(|current| *current == decision)
     }
 
     /// Append a compatibility folder without replacing lower-layer lists or granting

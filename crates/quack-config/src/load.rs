@@ -9,7 +9,7 @@ use crate::ENV_PREFIX;
 use crate::diagnostic::{FileDiagnostic, read_text};
 use crate::merge::{self, Origins};
 use crate::paths::{Dirs, Env, LayerKind};
-use crate::settings::{Policy, ProjectConfigPolicy, Settings};
+use crate::settings::{Policy, Settings};
 use crate::trust::{self, ProjectSummary, TrustDecision};
 
 /// Inputs that come from the command line.
@@ -119,6 +119,7 @@ pub struct Loaded {
     pub origins: Origins,
     pub layers: Vec<LayerReport>,
     pub project: ProjectStatus,
+    project_fingerprint: Option<String>,
     pub warnings: Vec<String>,
     /// Files that failed to parse. Each one disables only itself.
     pub diagnostics: Vec<FileDiagnostic>,
@@ -154,14 +155,23 @@ impl Loaded {
         ProjectSummary::read(&self.dirs.project)
     }
 
+    /// Whether the project layer's approval or approved content changed since this load.
+    pub fn project_trust_changed(&self) -> bool {
+        let (status, fingerprint, _) =
+            trust::check(&self.dirs, self.settings.policy.project_config);
+        status != self.project || fingerprint != self.project_fingerprint
+    }
+
+    /// Whether the two loads have the same effective project approval.
+    pub fn same_project_approval(&self, fresh: &Self) -> bool {
+        self.project == fresh.project && self.project_fingerprint == fresh.project_fingerprint
+    }
+
     /// Record the user's trust decision for this workspace in `<user data>/trust.toml`.
     /// It applies from the next load (see [`reload`](Self::reload)).
     pub fn trust_project(&self, decision: TrustDecision) -> Result<PathBuf, String> {
         if self.project == ProjectStatus::DisabledByPolicy {
             return Err("project config is disabled by the system policy".into());
-        }
-        if !self.dirs.project.is_dir() {
-            return Err(format!("{} does not exist", self.dirs.project.display()));
         }
         trust::record(
             &self.dirs.user_data,
@@ -176,6 +186,10 @@ impl Loaded {
     pub fn item_layers(&self) -> Vec<(LayerKind, PathBuf)> {
         let mut out = Vec::new();
         for (kind, dir) in base_layers(&self.dirs, self.project) {
+            // Item loaders can run later than the settings load (including at startup).
+            if kind == LayerKind::Project && self.project_trust_changed() {
+                continue;
+            }
             out.extend(
                 self.bundles
                     .iter()
@@ -297,7 +311,8 @@ fn load_in(found: Dirs, env: Env<'_>, opts: &LoadOptions) -> Result<Loaded, Conf
     apply_layer(&mut user, &mut merged, &mut origins, &mut warnings);
     reports.push(report(user));
 
-    let project = project_status(&dirs, policy.project_config);
+    let (project, project_fingerprint, summary) = trust::check(&dirs, policy.project_config);
+    let project_error = summary.error;
     let mut project_layer = match project {
         ProjectStatus::Trusted | ProjectStatus::SettingsOnly => {
             read_layer(LayerKind::Project, Some(&dirs.project), &mut diagnostics)
@@ -306,19 +321,24 @@ fn load_in(found: Dirs, env: Env<'_>, opts: &LoadOptions) -> Result<Loaded, Conf
             kind: LayerKind::Project,
             dir: Some(dirs.project.clone()),
             table: None,
-            status: match other {
-                ProjectStatus::None => LayerStatus::Missing,
-                ProjectStatus::Untrusted => LayerStatus::Skipped("not trusted yet".into()),
-                ProjectStatus::Changed => {
-                    LayerStatus::Skipped("changed since it was trusted".into())
+            status: if let Some(error) = &project_error {
+                LayerStatus::Skipped(error.clone())
+            } else {
+                match other {
+                    ProjectStatus::None => LayerStatus::Missing,
+                    ProjectStatus::Untrusted => LayerStatus::Skipped("not trusted yet".into()),
+                    ProjectStatus::Changed => {
+                        LayerStatus::Skipped("changed since it was trusted".into())
+                    }
+                    ProjectStatus::Ignored => LayerStatus::Skipped("ignored by user".into()),
+                    _ => LayerStatus::Skipped("disabled by policy".into()),
                 }
-                ProjectStatus::Ignored => LayerStatus::Skipped("ignored by user".into()),
-                _ => LayerStatus::Skipped("disabled by policy".into()),
             },
         },
     };
     apply_layer(&mut project_layer, &mut merged, &mut origins, &mut warnings);
     reports.push(report(project_layer));
+    warnings.extend(project_error);
 
     // Environment, then CLI.
     let model_var = format!("{ENV_PREFIX}MODEL");
@@ -393,6 +413,7 @@ fn load_in(found: Dirs, env: Env<'_>, opts: &LoadOptions) -> Result<Loaded, Conf
         origins,
         layers: reports,
         project,
+        project_fingerprint,
         warnings,
         diagnostics,
         bundles,
@@ -511,29 +532,6 @@ fn report(layer: LayerFile) -> LayerReport {
         kind: layer.kind,
         dir: layer.dir,
         status: layer.status,
-    }
-}
-
-fn project_status(dirs: &Dirs, policy: ProjectConfigPolicy) -> ProjectStatus {
-    if !dirs.project.is_dir() {
-        return ProjectStatus::None;
-    }
-    match policy {
-        ProjectConfigPolicy::Never => ProjectStatus::DisabledByPolicy,
-        ProjectConfigPolicy::Always => ProjectStatus::Trusted,
-        ProjectConfigPolicy::TrustedOnly => {
-            match trust::lookup(&dirs.user_data, &dirs.workspace_root, &dirs.project) {
-                Some(f) if !f.current => ProjectStatus::Changed,
-                Some(f) => match f.decision {
-                    TrustDecision::Trusted => ProjectStatus::Trusted,
-                    TrustDecision::SettingsOnly => ProjectStatus::SettingsOnly,
-                    TrustDecision::Ignored => ProjectStatus::Ignored,
-                },
-                // Only text (skills, memory): nothing to decide.
-                None if ProjectSummary::read(&dirs.project).is_empty() => ProjectStatus::Trusted,
-                None => ProjectStatus::Untrusted,
-            }
-        }
     }
 }
 

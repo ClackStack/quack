@@ -364,7 +364,7 @@
         "secret_guard": {
           "$ref": "#/$defs/SecretGuardMode",
           "default": "ask",
-          "description": "Pre-egress secret scanning policy (`ask`, `redact`, or `off`). Non-interactive\nclients automatically fall back from `ask` to `redact`."
+          "description": "Pre-egress secret scanning policy (`ask`, `redact`, `block`, or `off`). Non-interactive\nclients automatically fall back from `ask` to `redact`."
         },
         "secret_guard_local": {
           "default": false,
@@ -500,6 +500,7 @@
       "enum": [
         "off",
         "redact",
+        "block",
         "ask"
       ],
       "type": "string"

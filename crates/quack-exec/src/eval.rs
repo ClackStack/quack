@@ -774,8 +774,9 @@ async fn drive_turn(
     let mut sent = false;
     let mut profile_ready = false;
     let mut session: Option<SessionInfo> = None;
-    // With a planner, the first turn is in plan mode and accepting it starts the second.
+    // With a planner, accepting an explicit submission in the first turn starts the second.
     let mut planning = planning;
+    let mut submitted_plan = None;
     let mut interrupted = false;
     loop {
         let event = match tokio::time::timeout_at(deadline, engine.events.recv()).await {
@@ -835,7 +836,7 @@ async fn drive_turn(
                 state: LoadState::Ready { .. },
             } if !sent => profile_ready = true,
             Event::AssistantDelta { text } => answer.push_str(&text),
-            // Text tool calls taken out of the reply: the rewrite is the whole reply.
+            // The rewrite replaces the entire reply (e.g. after stripping plan markers).
             Event::AssistantRewrite { text } => answer = text,
             Event::ToolCallBegin { call } => {
                 answer.clear();
@@ -885,7 +886,10 @@ async fn drive_turn(
                 result.error_kind = Some(error.kind.into());
                 result.error = Some(error.message);
             }
-            Event::TurnComplete { .. } if planning && !interrupted => {
+            Event::PlanSubmitted { turn } if planning => submitted_plan = Some(turn),
+            Event::TurnComplete { turn, .. }
+                if planning && !interrupted && submitted_plan == Some(turn) =>
+            {
                 planning = false;
                 answer.clear();
                 let mode = "full-auto".to_owned();

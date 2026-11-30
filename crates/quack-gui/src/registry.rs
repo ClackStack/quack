@@ -2,11 +2,10 @@
 //!
 //! Opening a tab loads the folder's config and spawns its engine (the ACP pattern),
 //! waits for the initial session announcement, and hands the engine to a
-//! forwarder task that pushes coalesced [`TabMessage`]s into the tab's [`Sink`] — on
-//! desktop, a wrapper around a `tauri::ipc::Channel`. The registry refuses a second
-//! live engine for a workspace before spawning it, so two engines never write to one
-//! JSONL log, and a close awaits `engine.shutdown()` so MCP/LSP servers and
-//! `session_end` hooks finish.
+//! forwarder task that pushes coalesced [`TabMessage`]s into the tab's [`Sink`]. The
+//! registry refuses a second live engine for a workspace before spawning it, so two
+//! engines never write to one JSONL log, and a close awaits `engine.shutdown()` so
+//! MCP/LSP servers and `session_end` hooks finish.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -44,8 +43,8 @@ const FLUSH_TICK: Duration = Duration::from_millis(16);
 
 pub type TabId = u64;
 
-/// Where a tab's messages go. Desktop passes a wrapper around a per-tab
-/// `tauri::ipc::Channel`; tests collect into an mpsc channel.
+/// Where a tab's messages go. The desktop subscription and headless tests
+/// collect them into mpsc channels.
 pub trait Sink: Send + Sync + 'static {
     fn send(&self, message: TabMessage);
 }
@@ -56,9 +55,7 @@ impl<F: Fn(TabMessage) + Send + Sync + 'static> Sink for F {
     }
 }
 
-/// One message across the IPC boundary: the tab it belongs to and its payload,
-/// serialized as `{"tab":…,"event":{…}}`, `{"tab":…,"info":{…}}` or
-/// `{"tab":…,"closed":{…}}`.
+/// A message from a tab's engine, carrying its tab ID and payload.
 #[derive(Debug, Clone, Serialize)]
 pub struct TabMessage {
     pub tab: TabId,
@@ -194,6 +191,7 @@ pub struct Registry {
     recent: Mutex<RecentFolders>,
     session_tabs: Mutex<OpenTabsStore>,
     initial_launch: Mutex<Option<ParsedLaunch>>,
+    paste_dir: Mutex<Option<tempfile::TempDir>>,
 }
 
 impl std::fmt::Debug for Registry {
@@ -214,16 +212,6 @@ impl Registry {
         Self::with_loader(load)
     }
 
-    /// Load defaults from an optional native resource directory when present, falling back
-    /// to the shared on-disk defaults locations otherwise. An explicit `QUACK_DEFAULTS_DIR`
-    /// (including `none`) still takes precedence.
-    pub fn with_resource_dir(resource_dir: PathBuf) -> Self {
-        let load: Loader = Arc::new(move |opts| {
-            load_from_resources(&opts, &resource_dir, &|key| std::env::var_os(key))
-        });
-        Self::with_loader(load)
-    }
-
     /// A registry with a custom config loader (tests).
     pub fn with_loader(load: Loader) -> Self {
         Self {
@@ -232,6 +220,7 @@ impl Registry {
             recent: Mutex::new(RecentFolders::load()),
             session_tabs: Mutex::new(OpenTabsStore::load()),
             initial_launch: Mutex::new(None),
+            paste_dir: Mutex::new(None),
         }
     }
 
@@ -243,6 +232,7 @@ impl Registry {
             recent: Mutex::new(RecentFolders::at(recent_dir.clone())),
             session_tabs: Mutex::new(OpenTabsStore::at(recent_dir)),
             initial_launch: Mutex::new(None),
+            paste_dir: Mutex::new(None),
         }
     }
 
@@ -252,7 +242,7 @@ impl Registry {
         *self.initial_launch.lock().expect("initial launch lock") = Some(parsed);
     }
 
-    /// Compute initial tabs to open on webview startup, merging restored tabs with launch paths.
+    /// Merge restored tabs with paths provided on launch.
     pub fn startup_targets_for(&self, client: u64) -> Result<StartupPayload, String> {
         self.check_client(client)?;
         let restore_tabs = (self.load)(LoadOptions::default())
@@ -292,7 +282,7 @@ impl Registry {
         self.recent.lock().expect("recent folders lock").list(limit)
     }
 
-    /// Start a new webview connection. Invalidates stale commands immediately,
+    /// Start a new client connection. Invalidates stale commands immediately,
     /// invalidates pending opens and awaits all previous engines before returning.
     pub async fn connect(&self) -> Result<u64, String> {
         let (client, tabs) = self.retire();
@@ -303,13 +293,13 @@ impl Registry {
         Ok(client)
     }
 
-    /// A full webview navigation discarded its channels. Stop tasks immediately;
-    /// the next connection (or app exit) awaits their completed shutdown.
+    /// Stop the current client's tasks without waiting. The next connection
+    /// (or app exit) awaits their completed shutdown.
     pub fn disconnect(&self) {
         self.retire();
     }
 
-    /// Reject commands from a discarded UI document.
+    /// Reject commands from a retired client connection.
     pub fn check_client(&self, client: u64) -> Result<(), String> {
         if self.tabs.lock().expect("tab map lock").client == client {
             Ok(())
@@ -330,7 +320,7 @@ impl Registry {
     }
 
     /// Load and reserve a workspace, then await its task's first session snapshot.
-    /// Stale config loads cannot publish an engine after a webview reconnect.
+    /// Stale config loads cannot publish an engine after a client reconnects.
     pub async fn open_for(
         &self,
         client: u64,
@@ -430,6 +420,11 @@ impl Registry {
     ) -> Result<(), String> {
         let op: Op = serde_json::from_value(op)
             .map_err(|e| format!("not a protocol op: {e} · regenerate protocol.ts"))?;
+        self.send_typed_op_for(client, tab, op).await
+    }
+
+    /// Send a typed protocol [`Op`] without a JSON round-trip (native GUI clients).
+    pub async fn send_typed_op_for(&self, client: u64, tab: TabId, op: Op) -> Result<(), String> {
         let tab_state = self
             .get_tab(client, tab)?
             .ok_or_else(|| format!("no open tab {tab}"))?;
@@ -470,6 +465,19 @@ impl Registry {
             .entries
             .get(&tab)
             .map(|t| t.cwd.clone())
+    }
+
+    pub(crate) fn load_mcp_editor_for(
+        &self,
+        client: u64,
+        tab: TabId,
+        id: &str,
+    ) -> Result<crate::hooks_ui::McpEditor, String> {
+        let tab = self
+            .get_tab(client, tab)?
+            .ok_or_else(|| "This workspace tab is closed".to_owned())?;
+        let config = (self.load)(LoadOptions::new(tab.cwd.clone()))?;
+        crate::hooks_ui::McpEditor::load(&config, id)
     }
 
     /// List workspace-relative files for `@` mentions off the async runtime.
@@ -592,17 +600,28 @@ impl Registry {
             "image/webp" => "webp",
             other => return Err(format!("unsupported image type: {other}")),
         };
-        static NEXT_PASTE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-        let seq = NEXT_PASTE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis())
-            .unwrap_or(0);
-        let dir = std::env::temp_dir().join("quack-gui-paste");
-        std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create paste folder: {e}"))?;
-        let file = dir.join(format!("paste-{}-{stamp}-{seq}.{ext}", std::process::id()));
-        std::fs::write(&file, bytes).map_err(|e| format!("cannot stage pasted image: {e}"))?;
-        Ok(file.display().to_string())
+        let stage = || -> std::io::Result<PathBuf> {
+            use std::io::Write as _;
+
+            let mut dir = self.paste_dir.lock().expect("paste directory lock");
+            if dir.is_none() {
+                *dir = Some(
+                    tempfile::Builder::new()
+                        .prefix("quack-gui-paste-")
+                        .tempdir()?,
+                );
+            }
+            let dir = dir.as_ref().expect("paste directory initialized");
+            let mut file = tempfile::Builder::new()
+                .prefix("pasted-image-")
+                .suffix(&format!(".{ext}"))
+                .tempfile_in(dir.path())?;
+            file.write_all(bytes)?;
+            Ok(file.keep()?.1)
+        };
+        stage()
+            .map(|file| file.display().to_string())
+            .map_err(|err| format!("cannot stage pasted image: {err}"))
     }
 
     /// Close a tab and await engine shutdown. The reservation remains until done.
@@ -743,7 +762,7 @@ async fn stopping(stop: &mut watch::Receiver<bool>) {
     let _ = stop.wait_for(|stop| *stop).await;
 }
 
-/// The task owns startup and shutdown, even if an IPC command is cancelled.
+/// The task owns startup and shutdown, even if the open request is cancelled.
 async fn run_tab(
     rt: TabRuntime,
     mut engine: EngineHandle,
@@ -867,63 +886,9 @@ async fn run_tab(
     rt.sink.send(TabMessage::closed(rt.id, reason));
 }
 
-/// Keep native resource resolution local to this client, with no process-wide
-/// environment mutation and the same override/reload behavior as other clients.
-fn load_from_resources(
-    opts: &LoadOptions,
-    resource_dir: &Path,
-    env: quack_config::Env<'_>,
-) -> Result<quack_config::Loaded, String> {
-    let defaults = resource_dir.join("defaults");
-    quack_config::load_with(
-        &|key| {
-            env(key).filter(|value| !value.is_empty()).or_else(|| {
-                (key == "QUACK_DEFAULTS_DIR" && defaults.is_dir())
-                    .then(|| defaults.clone().into_os_string())
-            })
-        },
-        opts,
-    )
-    .map_err(|error| error.to_string())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn native_resources_load_without_overriding_an_explicit_defaults_choice() {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let resources = tmp.path().join("resources");
-        let defaults = resources.join("defaults");
-        std::fs::create_dir_all(&defaults).expect("defaults");
-        std::fs::write(defaults.join("config.toml"), "[ui]\ntheme = \"dark\"\n")
-            .expect("default settings");
-        let opts = LoadOptions::new(tmp.path().join("workspace"));
-        let vars = |key: &str| match key {
-            "QUACK_CONFIG_DIR" => Some(tmp.path().join("user").into_os_string()),
-            "QUACK_SYSTEM_DIR" => Some(tmp.path().join("system").into_os_string()),
-            "QUACK_DATA_DIR" => Some(tmp.path().join("data").into_os_string()),
-            "QUACK_CACHE_DIR" => Some(tmp.path().join("cache").into_os_string()),
-            _ => None,
-        };
-        let loaded = load_from_resources(&opts, &resources, &vars).expect("load resources");
-        assert_eq!(loaded.dirs.defaults, Some(defaults));
-        assert_eq!(loaded.settings.ui.theme, "dark");
-        let disabled = load_from_resources(&opts, &resources, &|key| {
-            if key == "QUACK_DEFAULTS_DIR" {
-                Some("none".into())
-            } else {
-                vars(key)
-            }
-        })
-        .expect("load without defaults");
-        assert_eq!(disabled.dirs.defaults, None);
-        assert_eq!(
-            loaded.reload().expect("reload resources").settings.ui.theme,
-            "dark"
-        );
-    }
 
     #[test]
     fn expand_tilde_resolves_home_relative_paths() {
@@ -1003,8 +968,8 @@ mod tests {
         assert_eq!(first.active_index, Some(1));
         assert!(first.targets[1].focus);
 
-        // Second call (e.g. webview reload) uses saved tabs without replaying initial argv.
-        let second = reg.startup_targets_for(client).expect("reload");
+        // The next call uses saved tabs without replaying initial argv.
+        let second = reg.startup_targets_for(client).expect("second startup");
         assert_eq!(second.targets.len(), 1);
         assert_eq!(second.targets[0].path, ws1.display().to_string());
     }
