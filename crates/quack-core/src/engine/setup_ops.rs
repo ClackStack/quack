@@ -420,8 +420,10 @@ impl Engine {
             None => {
                 let resume = std::mem::take(&mut self.resume);
                 let resumed = resume != Resume::New;
-                let (history, plan, loaded_skills) =
-                    self.open_saved(&resume, &setup).unwrap_or_default();
+                let (history, plan, loaded_skills) = match self.suspended_history.take() {
+                    Some(history) => (history, String::new(), Default::default()),
+                    None => self.open_saved(&resume, &setup).unwrap_or_default(),
+                };
                 self.configure_reasoning(&setup);
                 if !plan.is_empty() {
                     setup.tool_ctx.plan.restore(&plan);

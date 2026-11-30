@@ -14,7 +14,7 @@ Milestones are ordered by dependency and value. Each has **exit criteria** that 
   | Windows x64 | 271 → 270 | 260 → 259 | 387 → 381 |
   | Windows Arm64 | 274 → 273 | 263 → 262 | 387 → 381 |
 
-- Follow-up: recheck project configuration trust consistently on startup and live reload, including linked files and files the trust check cannot fully read. This pass does not change existing trust decisions.
+- Project trust follow-up: startup and live reload now require complete verification of trust-sensitive `.quack/` files. Links and incomplete scans are rejected, and a changed project approval triggers a full reload without the old project setup. Older fingerprinted approvals require one-time review. See [project trust](01-configuration.md#project-trust).
 - Separate follow-ups: enforce ACP terminal and LSP request deadlines, keep compaction within its transcript budget, ignore stale GUI symbol suggestions, and preserve the built-in `generic` profile when an override fails to load.
 
 ## Desktop tool cards — 2026-11-29

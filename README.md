@@ -113,6 +113,8 @@ parallel `quack exec` or CI runs on the same repository.
 
 Keys can also be kept out of the keyring entirely: `api_key = { env = "VAR" }` in the provider file reads a shell variable, `{ file = "path" }` a file (mode 0600 recommended), and `{ cmd = [..] }` a command. On Linux without a running Secret Service (WSL, servers, containers), `quack setup` and the TUI save keys to a file under your config folder automatically and say so.
 
+When approved `.quack/` settings change, Quack stops using that project layer and asks you to review `/trust` again. Trust-sensitive settings must be readable, local files: replace symlinks with regular files or directories before approving them. Existing approvals with a fingerprint from an older release need a one-time review.
+
 ---
 
 ## Highlights

@@ -3,24 +3,16 @@
 
 mod common;
 
-#[cfg(unix)]
 use std::sync::Arc;
-#[cfg(unix)]
 use std::time::Duration;
 
-#[cfg(unix)]
 use common::{bodies, sse_text, turn};
-#[cfg(unix)]
 use quack_core::protocol::{Event, Op};
-#[cfg(unix)]
 use quack_core::{Engine, EngineHandle};
-#[cfg(unix)]
 use wiremock::matchers::method;
-#[cfg(unix)]
 use wiremock::{Mock, MockServer};
 
 /// Events up to and including the first that `stop` accepts.
-#[cfg(unix)]
 async fn until(engine: &mut EngineHandle, stop: impl Fn(&Event) -> bool) -> Vec<Event> {
     let mut seen = Vec::new();
     loop {
@@ -110,6 +102,104 @@ async fn untrusted_project_runs_nothing_until_trusted() {
             .iter()
             .any(|e| matches!(e, Event::ProjectTrust { changed: true, .. })),
         "{again:?}"
+    );
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn live_reload_revokes_changed_project_settings_and_keeps_the_conversation() {
+    use quack_config::{ProjectStatus, TrustDecision};
+
+    let llm = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(sse_text("ok"))
+        .mount(&llm)
+        .await;
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let project = tmp.path().join("ws/.quack");
+    std::fs::create_dir_all(&project).expect("project config directory");
+    let settings = project.join("config.toml");
+    std::fs::write(&settings, "[ui]\nascii = true\n# first\n").expect("settings");
+    let loaded = common::workspace(tmp.path(), &llm.uri(), r#"["tiny"]"#, "");
+    loaded
+        .trust_project(TrustDecision::SettingsOnly)
+        .expect("approve settings");
+    let mut engine = Engine::spawn(Arc::new(loaded.reload().expect("load approved settings")));
+    until(&mut engine, |e| matches!(e, Event::StartupComplete)).await;
+    assert!(engine.config().settings.ui.ascii);
+    turn(&mut engine, "first question before approval was revoked").await;
+
+    std::fs::write(settings, "[ui]\nascii = true\n# other\n").expect("edit settings");
+    let events = until(&mut engine, |e| matches!(e, Event::StartupComplete)).await;
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, Event::ProjectTrust { changed: true, .. }))
+    );
+    assert_eq!(engine.config().project, ProjectStatus::Changed);
+    assert!(
+        !engine.config().settings.ui.ascii,
+        "previous settings must no longer apply"
+    );
+
+    turn(&mut engine, "second question").await;
+    let last = bodies(&llm).await.pop().expect("model request");
+    assert!(
+        last.contains("first question before approval was revoked"),
+        "{last}"
+    );
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn revoking_the_only_project_provider_does_not_keep_using_it() {
+    use quack_config::TrustDecision;
+    use quack_core::protocol::{InputItem, TurnOverrides};
+
+    let llm = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(sse_text("ok"))
+        .mount(&llm)
+        .await;
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let loaded = common::workspace(tmp.path(), &llm.uri(), r#"["tiny"]"#, "");
+    let providers = loaded.dirs.project.join("providers.d");
+    std::fs::create_dir_all(&providers).expect("project provider directory");
+    std::fs::rename(
+        loaded.dirs.user_config.join("providers.d/mock.toml"),
+        providers.join("mock.toml"),
+    )
+    .expect("make the mock project-only");
+    let loaded = loaded.reload().expect("resolve project layer");
+    loaded
+        .trust_project(TrustDecision::Trusted)
+        .expect("approve project provider");
+    let mut engine = Engine::spawn(Arc::new(loaded.reload().expect("load approved project")));
+    until(&mut engine, |e| matches!(e, Event::StartupComplete)).await;
+    turn(&mut engine, "use the approved model").await;
+
+    std::fs::write(
+        loaded.dirs.project.join("config.toml"),
+        "[ui]\nascii = true\n",
+    )
+    .expect("edit project settings");
+    engine.submit(Op::ReloadConfig).await;
+    until(&mut engine, |e| matches!(e, Event::StartupComplete)).await;
+    engine
+        .submit(Op::UserTurn {
+            items: vec![InputItem::text("do not use the old model")],
+            overrides: TurnOverrides::default(),
+        })
+        .await;
+    let events = until(&mut engine, |e| {
+        matches!(e, Event::TurnAborted { .. } | Event::TurnComplete { .. })
+    })
+    .await;
+    assert!(matches!(events.last(), Some(Event::TurnAborted { .. })));
+    assert_eq!(
+        bodies(&llm).await.len(),
+        1,
+        "must not use the revoked provider"
     );
     engine.shutdown().await;
 }

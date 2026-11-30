@@ -26,6 +26,8 @@ const SKIP: &[&str] = &["memory", "worktrees", "schemas"];
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(crate) struct WatchEvent {
+    /// The project approval no longer matches the configuration in use.
+    pub project_changed: bool,
     /// Core config (`config.toml`, `providers.d/`, `bundles/`): prompt `/reload`.
     pub core_changed: bool,
     /// Pure-data extension folders that changed (safe to auto hot-reload).
@@ -38,13 +40,15 @@ pub(crate) struct WatchEvent {
 
 impl WatchEvent {
     pub(crate) fn is_empty(&self) -> bool {
-        !self.core_changed
+        !self.project_changed
+            && !self.core_changed
             && self.data_kinds.is_empty()
             && self.mcp_changed.is_empty()
             && self.lsp_changed.is_empty()
     }
 
     pub(crate) fn merge(&mut self, other: WatchEvent) {
+        self.project_changed |= other.project_changed;
         self.core_changed |= other.core_changed;
         for kind in other.data_kinds {
             if !self.data_kinds.contains(&kind) {
@@ -123,9 +127,10 @@ fn diff_map(old: &BTreeMap<String, u64>, new: &BTreeMap<String, u64>) -> Vec<Str
 /// Watch the config folders until the engine (the sender of `config`) is gone.
 pub(crate) fn spawn(mut config: watch::Receiver<Arc<Loaded>>, tx: mpsc::Sender<WatchEvent>) {
     tokio::spawn(async move {
-        let mut roots = folders(&config.borrow_and_update());
-        let mut baseline = snapshot(roots.clone()).await;
+        let mut loaded = config.borrow_and_update().clone();
+        let mut baseline = snapshot(folders(&loaded)).await;
         let mut pending: Option<Snapshot> = None;
+        let mut project_changed = false;
         let mut tick = tokio::time::interval(EVERY);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
@@ -134,23 +139,34 @@ pub(crate) fn spawn(mut config: watch::Receiver<Arc<Loaded>>, tx: mpsc::Sender<W
                     if changed.is_err() {
                         break;
                     }
-                    roots = folders(&config.borrow_and_update());
-                    baseline = snapshot(roots.clone()).await;
+                    loaded = config.borrow_and_update().clone();
+                    baseline = snapshot(folders(&loaded)).await;
                     pending = None;
+                    project_changed = false;
                 }
                 _ = tick.tick() => {
-                    let now = snapshot(roots.clone()).await;
+                    let loaded = loaded.clone();
+                    let (now, stale) = tokio::task::spawn_blocking(move || {
+                        (snapshot_sync(&folders(&loaded)), loaded.project_trust_changed())
+                    })
+                    .await
+                    .unwrap_or_else(|_| (Snapshot::default(), true));
+                    let mut ev = WatchEvent {
+                        project_changed: stale && !project_changed,
+                        ..Default::default()
+                    };
+                    project_changed = stale;
                     if now == baseline {
                         pending = None;
                     } else if pending.as_ref() == Some(&now) {
-                        let ev = baseline.diff(&now);
+                        ev.merge(baseline.diff(&now));
                         baseline = now;
                         pending = None;
-                        if !ev.is_empty() && tx.send(ev).await.is_err() {
-                            break;
-                        }
                     } else {
                         pending = Some(now);
+                    }
+                    if !ev.is_empty() && tx.send(ev).await.is_err() {
+                        break;
                     }
                 }
             }
@@ -161,7 +177,11 @@ pub(crate) fn spawn(mut config: watch::Receiver<Arc<Loaded>>, tx: mpsc::Sender<W
 /// The config folders a user edits: system, user, and the project's `.quack/`.
 fn folders(config: &Loaded) -> Vec<PathBuf> {
     let d = &config.dirs;
-    vec![d.system.clone(), d.user_config.clone(), d.project.clone()]
+    let mut roots = vec![d.system.clone(), d.user_config.clone()];
+    if config.project == quack_config::ProjectStatus::Trusted {
+        roots.push(d.project.clone());
+    }
+    roots
 }
 
 async fn snapshot(roots: Vec<PathBuf>) -> Snapshot {

@@ -251,6 +251,8 @@ pub struct Engine {
     pending_sandbox: Option<bool>,
     /// Deferred scoped config-watcher changes that arrived while a turn was running.
     pending_watch: Option<crate::watch::WatchEvent>,
+    /// Keep history without keeping a setup whose project approval was lost.
+    suspended_history: Option<Vec<Message>>,
     /// Told to the model at the start of the next turn, e.g. that the user undid an edit.
     notes: Vec<String>,
     /// The pinned opening context no longer describes the current skills.
@@ -362,6 +364,7 @@ impl Engine {
             saved_session_context: None,
             pending_sandbox: None,
             pending_watch: None,
+            suspended_history: None,
             notes: Vec::new(),
             skills_changed: false,
             stats: Arc::default(),
@@ -476,9 +479,14 @@ impl Engine {
                             self.reloading = false;
                             match result {
                                 Ok((config, note)) => {
-                                    self.replace_config(Arc::new(*config));
-                                    self.load_hooks().await;
-                                    self.emit(Event::ConfigReloaded);
+                                    if self.config.project != config.project {
+                                        self.reloading = true;
+                                        self.on_reread(Ok(config), None, &reload_tx).await;
+                                    } else {
+                                        self.replace_config(Arc::new(*config));
+                                        self.load_hooks().await;
+                                        self.emit(Event::ConfigReloaded);
+                                    }
                                     match crate::hook_setup::inspect(&self.config, &id) {
                                         Ok(info) if info.enabled && !self.hooks.contains(&id) => self.emit(Event::HookSetupFailed { request, message: "The settings were saved, but the hook did not load. Check /hooks and /doctor before using it.".into() }),
                                         Ok(info) => self.emit(Event::HookSetupSaved { request, info, note }),
@@ -502,20 +510,16 @@ impl Engine {
                     if let Some((setup, prompt)) = self.pending_title.take() {
                         self.generate_title(&setup, &prompt);
                     }
-                    if let Some(ev) = self.pending_watch.take() {
-                        self.apply_watch(ev).await;
-                    }
                     self.next_queued(&done_tx, &reload_tx).await;
                 }
                 Some(ev) = watch_rx.recv() => {
-                    if self.running.is_some() || self.reloading {
-                        match &mut self.pending_watch {
-                            Some(pending) => pending.merge(ev),
-                            None => self.pending_watch = Some(ev),
-                        }
-                    } else {
-                        self.apply_watch(ev).await;
+                    if ev.project_changed && let Some((_, cancel)) = &self.running
+                        && self.project_trust_changed().await
+                    {
+                        cancel.cancel();
                     }
+                    self.pending_watch.get_or_insert_with(Default::default).merge(ev);
+                    self.next_queued(&done_tx, &reload_tx).await;
                 }
                 result = self.title_tasks.join_next(), if !self.title_tasks.is_empty() => {
                     if let Some(Ok((session, title))) = result
@@ -1166,6 +1170,17 @@ impl Engine {
         reload: &mpsc::Sender<Reload>,
     ) {
         while self.started && self.running.is_none() && !self.reloading && !self.switching {
+            if let Some(ev) = self.pending_watch.take() {
+                self.apply_watch(ev, reload).await;
+                continue;
+            }
+            if matches!(self.queued.front(), Some(Queued::Turn { .. }))
+                && self.convo.is_some()
+                && self.project_trust_changed().await
+            {
+                self.begin_reload(reload.clone(), None);
+                continue;
+            }
             match self.queued.pop_front() {
                 Some(Queued::Turn { items, submitted }) => {
                     self.start_queued_input(items, submitted, done.clone())
