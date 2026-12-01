@@ -754,15 +754,13 @@ task
 
 # Build TUI (`quack`), desktop GUI (`quack-gui`), or both
 task build-tui
-task build-gui         # builds crates/quack-gui/ui + quack-gui (--features desktop)
+task build-gui         # builds the native Iced desktop app with Cargo
 task build             # builds both (add -release suffix for release builds)
 
 # Run from checkout (automatically points QUACK_DEFAULTS_DIR at defaults/)
 task run-tui
 task run-gui
-task gui-dev           # Vite HMR dev server + live-reloading Tauri desktop window
-task gui-ui-dev        # GUI frontend Vite dev server only (browser scripted mode)
-task website-dev       # marketing website Vite dev server
+task website-dev       # marketing website only
 
 # Build from source & install into ~/.local (wraps scripts/install.sh --from-source)
 task install           # installs both TUI and GUI
@@ -770,11 +768,11 @@ task install-tui       # TUI only
 task install-gui       # GUI only
 
 # Checks & tests
-task check             # fmt, clippy, workspace tests, and GUI checks
-task gui:protocol-ts   # regenerate ui/src/lib/protocol.ts from quack-protocol
+task check             # fmt, Clippy, and workspace tests
+task gui:check         # standalone GUI checks
 ```
 
-On glibc Linux, building or running the desktop GUI requires `libwebkit2gtk-4.1-dev` and `libgtk-3-dev` (plus Node.js and `pnpm` or `npm`).
+The Iced desktop app has no separate frontend build and does not require Node.js or WebKitGTK.
 
 Direct Cargo commands (without `task`):
 
@@ -782,9 +780,8 @@ Direct Cargo commands (without `task`):
 # Build CLI/TUI binary (default-members is quack-cli)
 cargo build
 
-# Build desktop GUI (requires built SPA in crates/quack-gui/ui/build)
-(cd crates/quack-gui/ui && pnpm install --frozen-lockfile && pnpm run build)
-cargo build -p quack-gui --features desktop
+# Build desktop GUI
+cargo build --locked -p quack-gui
 
 # Run interactive TUI with bundled defaults from checkout
 QUACK_DEFAULTS_DIR=defaults cargo run

@@ -8,7 +8,7 @@ default-members = ["crates/quack-cli"]
 # with scripts/set-version.sh, so an untagged tree reports 0.0.0 (a dev build).
 version = "0.0.0"
 edition = "2024"
-rust-version = "1.97"
+rust-version = "1.100.1"
 license = "Apache-2.0"
 repository = "https://github.com/ClackStack/quack"
 authors = ["Paul Hovey <paul@paulhovey.org>"]

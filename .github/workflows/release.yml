@@ -87,12 +87,23 @@ jobs:
         run: |
           if (Get-Command makensis.exe -ErrorAction SilentlyContinue) { exit 0 }
           $nsis = Join-Path ${env:ProgramFiles(x86)} 'NSIS'
-          if (-not (Test-Path (Join-Path $nsis 'makensis.exe'))) {
+          $makensis = Join-Path $nsis 'makensis.exe'
+          $maxAttempts = 3
+          $PSNativeCommandUseErrorActionPreference = $false
+          for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
+            if (Test-Path -LiteralPath $makensis -PathType Leaf) { break }
             choco install nsis --yes --no-progress
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $installExitCode = $LASTEXITCODE
+            if (Test-Path -LiteralPath $makensis -PathType Leaf) { break }
+            if ($attempt -eq $maxAttempts) {
+              throw "NSIS installation not found after $maxAttempts attempts (Chocolatey exit code: $installExitCode)"
+            }
+            $delay = 5 * $attempt
+            Write-Warning "NSIS install attempt $attempt/$maxAttempts did not produce makensis.exe (Chocolatey exit code: $installExitCode). Retrying in $delay seconds."
+            Start-Sleep -Seconds $delay
           }
-          if (-not (Test-Path (Join-Path $nsis 'makensis.exe'))) { throw 'NSIS installation not found' }
           $nsis >> $env:GITHUB_PATH
+          exit 0
       - name: Package native GUI
         if: matrix.gui
         run: |

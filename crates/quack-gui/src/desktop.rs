@@ -12,6 +12,9 @@ use serde::{Deserialize, Serialize};
 use crate::tabs::{LaunchTarget, parse_argv};
 use crate::theme::ThemePreference;
 
+mod notification;
+pub(crate) use notification::notify;
+
 fn data_dir() -> PathBuf {
     quack_config::user_data_dir(&|key| std::env::var_os(key)).join("gui")
 }
@@ -173,21 +176,6 @@ pub(crate) fn clipboard_image() -> Result<Option<Vec<u8>>, String> {
         .write_image(&img.bytes, width, height, ExtendedColorType::Rgba8)
         .map_err(|err| err.to_string())?;
     Ok(Some(png))
-}
-
-pub(crate) async fn notify(title: &str, body: &str) {
-    let mut notification = notify_rust::Notification::new();
-    notification.appname("quack").summary(title).body(body);
-    #[cfg(target_os = "linux")]
-    let result = notification.show_async().await.map(|_| ());
-    #[cfg(not(target_os = "linux"))]
-    let result = tokio::task::spawn_blocking(move || notification.show().map(|_| ()))
-        .await
-        .map_err(|err| err.to_string())
-        .and_then(|result| result.map_err(|err| err.to_string()));
-    if let Err(err) = result {
-        tracing::debug!(%err, "desktop notification unavailable");
-    }
 }
 
 #[cfg(test)]

@@ -21,7 +21,7 @@ if ! command -v musl-gcc >/dev/null || ! command -v cc >/dev/null; then
   apt-get install -y -qq build-essential musl-tools
 fi
 if ! command -v cargo >/dev/null; then
-  curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain 1.99.1 --profile minimal
+  curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain 1.100.1 --profile minimal
   . "$HOME/.cargo/env"
 fi
 case "$(uname -m)" in

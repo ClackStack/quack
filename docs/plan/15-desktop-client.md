@@ -12,6 +12,7 @@ Decision (2026-11-29): the Iced app is `quack-gui`, the only desktop client. It 
 | App | `app.rs`, `session.rs`, `views/` | Apply GUI messages and engine events, update session state, and render the Field Guide interface |
 | Bridge | `bridge.rs`, `registry.rs`, `coalesce.rs`, `appinfo.rs` | Send typed `Op`s and receive `Event`s over in-process channels; one engine per workspace, with workspace reservations across startup and shutdown, a 16 ms delta coalescer, and static config snapshots |
 | Desktop state | `desktop.rs`, `tabs.rs`, `recent.rs` | Forward launches through a per-user file lock and local mailbox, merge launch targets with restored tabs, and remember recent folders, window geometry, theme, zoom, and model speeds |
+| Desktop notifications | `desktop/notification.rs` | Send text notifications over the Linux session bus, through macOS Notification Center, or via Windows WinRT; no WebView or Tauri dependencies |
 
 The registry shuts down engines on tab close and app quit. Startup, shutdown, and engine I/O run outside the registry map lock so other workspaces stay responsive. The GUI uses the same trust rules, egress gate, sandbox policies, and on-disk `defaults/` as the TUI. Fonts and artwork load from bytes embedded in the binary, not from the network.
 

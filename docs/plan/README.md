@@ -56,7 +56,7 @@ User documentation: [Work modes and approvals](../modes.md), [Company rollout](.
 | 2026-10-17 | Primary test target: hosted open-model services | Local servers covered by CPU-only CI containers; see [roadmap](roadmap.md) |
 | 2026-10-17 | First scaffold: full workspace, M1 crates real | See [roadmap](roadmap.md#scaffold-m1-kickoff) |
 | 2026-10-17 | Model profiles (prompt + tool surface per model family) are data, not code | Inspired by Open Interpreter's per-model harnesses, which are compiled in |
-| 2026-10-17 | Edition 2024; toolchain pinned to 1.99.1; MSRV = pinned minus two releases (1.97) | `rust-toolchain.toml`; CI runs a separate MSRV check |
+| 2026-10-17 | Edition 2024; pinned toolchain; MSRV = pinned minus two releases | `rust-toolchain.toml` and workspace `rust-version`; CI runs a separate MSRV check |
 | 2026-10-17 | Scaffold landed | Workspace compiles on Linux, macOS and Windows targets; see [roadmap](roadmap.md#scaffold-m1-kickoff) |
 | 2026-11-08 | Desktop client initially used Tauri + SvelteKit, with no standalone server | Superseded by Iced |
 | 2026-11-29 | Iced becomes the only desktop GUI; the typed engine protocol stays in-process | [15](15-desktop-client.md) |

@@ -35,7 +35,7 @@ task install | install-tui | install-gui      # explicitly install both clients,
 task check | test | clippy | fmt | gui:check  # verification tasks
 ```
 
-- The toolchain is pinned to 1.99.1 (`rust-toolchain.toml`). The workspace MSRV is 1.97 (`rust-version`), checked by a separate CI job with `cargo check`, so avoid language and std features newer than that.
+- The toolchain is pinned in `rust-toolchain.toml`. The workspace MSRV (`rust-version` in `Cargo.toml`) is two releases behind and checked by a separate CI job with `cargo check`, so avoid language and std features newer than that.
 - `default-members` is `quack-cli`, so a bare `cargo build` or `cargo run` builds only the CLI and its dependencies. Use `-p <crate>` or `--workspace` for the others.
 - `cargo-deny` (`deny.toml`) gates licenses and advisories: only Apache-2.0-compatible licenses pass.
 

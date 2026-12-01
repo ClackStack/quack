@@ -15,6 +15,7 @@ Milestones are ordered by dependency and value. Each has **exit criteria** that 
   | Windows Arm64 | 274 → 273 | 263 → 262 | 387 → 381 |
 
 - Project trust follow-up: startup and live reload now require complete verification of trust-sensitive `.quack/` files. Links and incomplete scans are rejected, and a changed project approval triggers a full reload without the old project setup. Older fingerprinted approvals require one-time review. See [project trust](01-configuration.md#project-trust).
+- The Iced GUI sends background notifications through existing platform libraries directly. This removes the final Tauri helper and seven lockfile entries without adding a package. Standalone GUI normal-dependency counts went from 449 to 444 on Linux x64, 380 to 379 on macOS Arm64, and 381 to 378 on both Windows targets. `quack-providers` now declares TOML parsing as test-only.
 - Separate follow-ups: enforce ACP terminal and LSP request deadlines, keep compaction within its transcript budget, ignore stale GUI symbol suggestions, and preserve the built-in `generic` profile when an override fails to load.
 
 ## Desktop tool cards — 2026-11-29
