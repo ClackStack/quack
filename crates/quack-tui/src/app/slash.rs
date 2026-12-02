@@ -299,6 +299,7 @@ impl App {
                 self.speed = None;
                 self.cache_hit_percent = None;
                 self.loaded_skills.clear();
+                self.used_mcp_servers.clear();
                 self.starting_new = true;
                 self.session_saved = false;
                 self.ops.push(Op::NewSession);

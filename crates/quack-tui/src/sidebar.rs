@@ -242,6 +242,30 @@ pub(crate) fn build(app: &App, area: Rect) -> Sidebar {
         details.push(Line::styled("Skills", heading));
         draw_skills(app, &mut details, width, ascii);
     }
+    let used = &app.used_mcp_servers;
+    let unused = app
+        .info
+        .mcp_items
+        .iter()
+        .filter(|s| s.enabled && !used.contains(&s.id));
+    if !used.is_empty() || unused.clone().next().is_some() {
+        details.push(Line::raw(""));
+        details.push(Line::styled("MCP", heading));
+        let rows = used
+            .iter()
+            .map(|id| (id, "Used", t.ok))
+            .chain(unused.map(|s| (&s.id, "Unused", t.dim)));
+        for (id, status, style) in rows {
+            let room = width.saturating_sub(status.len() + 2);
+            let label = clip(id, room, ascii);
+            let gap = width.saturating_sub(label.width() + status.len());
+            details.push(Line::from(vec![
+                Span::raw(label),
+                Span::raw(" ".repeat(gap)),
+                Span::styled(status, style),
+            ]));
+        }
+    }
     let shows_plan = if !app.plan.is_empty() {
         let remaining = height.saturating_sub(rows.len());
         // Give the lists below the plan room before expanding it. Long lists scroll

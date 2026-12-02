@@ -676,6 +676,11 @@ pub enum Event {
     LoadedSkills {
         skills: Vec<String>,
     },
+    /// Server IDs used by successful MCP tools, resource reads or prompts in the session.
+    /// Replaces the previous list, including when the session starts over.
+    McpUsage {
+        servers: Vec<String>,
+    },
     /// User messages `/rewind` can go back to, most recent first.
     RewindPoints {
         points: Vec<RewindPoint>,
@@ -1888,6 +1893,12 @@ mod tests {
                 skills: vec!["release".into()],
             }),
             r#"{"event":"loaded_skills","skills":["release"]}"#
+        );
+        assert_eq!(
+            wire_json(&Event::McpUsage {
+                servers: vec!["notes-box".into()],
+            }),
+            r#"{"event":"mcp_usage","servers":["notes-box"]}"#
         );
         assert_eq!(
             wire_json(&Event::ContextUpdate {

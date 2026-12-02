@@ -57,7 +57,7 @@ request redraws when scrolled out of view. Small panes show just the tips.
 
 At 140 columns × 24 rows and above, the right sidebar shows **Session**,
 **Working folder** (with Git branch or short detached commit), **Model** (with
-profile), **Context**, **Plan**, **Sub-agents**, **LSP**, and **Skills**, in that
+profile), **Context**, **Plan**, **Sub-agents**, **LSP**, **Skills**, and **MCP**, in that
 order. Context shows token usage, the summarization threshold, generation speed,
 and cache hits. The sidebar is 36 columns wide at 140, takes one of every four
 columns past that, and stops at 48; the conversation always keeps at least 104.
@@ -68,7 +68,9 @@ usage is labeled. Themes, `NO_COLOR` and ASCII mode apply to the sidebar too.
 Sub-agents lists every `task` run started in the session, showing a spinner and
 step count while it runs and a summary when it finishes (`/tasks` has the full
 detail). LSP shows active servers. Skills lists all available skills and marks
-the ones loaded into the session (`/skills` has descriptions). When the sidebar
+the ones loaded into the session (`/skills` has descriptions). MCP shows used
+servers first, including servers removed from configuration, followed by unused
+servers. Open `/mcp` for connection status and controls. When the sidebar
 overflows, use the mouse wheel over it or Alt-PageUp / Alt-PageDown to scroll
 independently of the transcript.
 

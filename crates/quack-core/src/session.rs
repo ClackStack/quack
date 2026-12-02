@@ -13,6 +13,7 @@
 //! run started; its own records are in `agents/<id>.jsonl`, which replay never reads),
 //! `plan` (the `todo` checklist after a change; the last one is the plan on resume),
 //! `skill` (a skill loaded into the session via the `skill` tool or `/<skill>`).
+//! `mcp_usage` records the first successful use of a server and its history index.
 //! `mode` remembers independent work mode and approval defaults (never session grants).
 //! `planner_start` marks the planner's history boundary for a resumed handoff.
 //! `reasoning_effort` remembers each model's session selection; null restores its default.
@@ -21,6 +22,7 @@
 //! `request_start` / `agent_request_start` identify requests interrupted before usage
 //! could be saved. A `usage` / `agent_usage` record may have null usage when unreported.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -150,8 +152,8 @@ pub(crate) fn modes(
         })
 }
 
-pub(crate) fn reasoning_efforts(records: &[Record]) -> std::collections::BTreeMap<String, String> {
-    let mut efforts = std::collections::BTreeMap::new();
+pub(crate) fn reasoning_efforts(records: &[Record]) -> BTreeMap<String, String> {
+    let mut efforts = BTreeMap::new();
     for record in records.iter().filter(|r| r.kind == "reasoning_effort") {
         let Some(model) = record.data.get("model").and_then(|v| v.as_str()) else {
             continue;
@@ -258,6 +260,37 @@ impl LoadedSkills {
     }
 }
 
+/// Only the first use of each server matters: rewinds and handoffs remove suffixes,
+/// and compaction preserves the relative order of the remaining indices.
+#[derive(Debug, Default)]
+pub(crate) struct McpUsage(BTreeMap<String, usize>);
+
+impl McpUsage {
+    pub(crate) fn record(&mut self, at: usize, server: &str) -> bool {
+        if self.0.contains_key(server) {
+            return false;
+        }
+        self.0.insert(server.to_owned(), at);
+        true
+    }
+
+    pub(crate) fn servers(&self) -> Vec<String> {
+        self.0.keys().cloned().collect()
+    }
+
+    pub(crate) fn truncate(&mut self, to: usize) -> bool {
+        let before = self.0.len();
+        self.0.retain(|_, at| *at < to);
+        self.0.len() != before
+    }
+
+    pub(crate) fn on_compaction(&mut self, cut: usize) {
+        for at in self.0.values_mut() {
+            *at = if *at < cut { 0 } else { *at - cut + 1 };
+        }
+    }
+}
+
 /// A session rebuilt from its records.
 #[derive(Debug, Default)]
 pub(crate) struct Replayed {
@@ -271,6 +304,7 @@ pub(crate) struct Replayed {
     pub plan: String,
     /// Skills loaded in this session, in load order.
     pub loaded_skills: LoadedSkills,
+    pub mcp_usage: McpUsage,
     pub planner_start: Option<usize>,
     /// Pinned opening `<context>` text recorded at session start, when present.
     pub session_context: Option<String>,
@@ -284,6 +318,7 @@ pub(crate) fn replay(records: &[Record]) -> Replayed {
     // A rewind leaves the plan as it was, as it does live.
     let mut plan = String::new();
     let mut loaded_skills = LoadedSkills::default();
+    let mut mcp_usage = McpUsage::default();
     let mut saw_skill_record = false;
     let mut planner_start: Option<usize> = None;
     let mut session_context: Option<String> = None;
@@ -322,15 +357,15 @@ pub(crate) fn replay(records: &[Record]) -> Replayed {
                             });
                         }
                         if !content.trim().is_empty() {
-                            let text = if r.data.get("plan_submitted").and_then(|v| v.as_bool())
+                            let plan = if r.data.get("plan_submitted").and_then(|v| v.as_bool())
                                 == Some(true)
                             {
-                                crate::plan_reply::submitted(content).unwrap_or(content)
+                                crate::plan_reply::submitted(content)
                             } else {
-                                content
+                                None
                             };
                             items.push(ReplayItem::Assistant {
-                                text: text.to_owned(),
+                                text: plan.map_or_else(|| content.clone(), |plan| plan.display()),
                             });
                         }
                     }
@@ -385,6 +420,7 @@ pub(crate) fn replay(records: &[Record]) -> Replayed {
                     });
                     apply_compaction(&mut history, cut, msg, native);
                     loaded_skills.on_compaction(cut);
+                    mcp_usage.on_compaction(cut);
                     planner_start =
                         planner_start.map(|start| if start >= cut { start - cut + 1 } else { 0 });
                     marks.retain(|(i, _)| *i >= cut);
@@ -411,6 +447,7 @@ pub(crate) fn replay(records: &[Record]) -> Replayed {
                 turns = turns.saturating_sub(u32::try_from(dropped).unwrap_or(u32::MAX));
                 history.truncate(to);
                 loaded_skills.truncate(to);
+                mcp_usage.truncate(to);
                 planner_start = planner_start.map(|start| start.min(history.len()));
             }
             "handoff" => {
@@ -424,6 +461,7 @@ pub(crate) fn replay(records: &[Record]) -> Replayed {
                     marks.retain(|(i, _)| *i < to);
                     history.truncate(to);
                     loaded_skills.truncate(to);
+                    mcp_usage.truncate(to);
                 }
             }
             // The live session repaired its history when it resumed; do the same at the
@@ -438,6 +476,18 @@ pub(crate) fn replay(records: &[Record]) -> Replayed {
                 saw_skill_record = true;
                 if let Some(name) = r.data.get("name").and_then(|v| v.as_str()) {
                     loaded_skills.record(history.len(), name.to_owned());
+                }
+            }
+            "mcp_usage" => {
+                if let Some(server) = r.data.get("server").and_then(|v| v.as_str())
+                    && let Some(at) = r
+                        .data
+                        .get("at")
+                        .and_then(|v| v.as_u64())
+                        .and_then(|at| usize::try_from(at).ok())
+                    && at < history.len()
+                {
+                    mcp_usage.record(at, server);
                 }
             }
             "planner_start" => {
@@ -469,6 +519,7 @@ pub(crate) fn replay(records: &[Record]) -> Replayed {
         turns,
         plan,
         loaded_skills,
+        mcp_usage,
         planner_start,
         session_context,
     }
@@ -729,6 +780,49 @@ mod tests {
         ];
         repair_dangling_calls(&mut h);
         assert!(matches!(&h[2], Message::Tool { call_id, .. } if call_id == "a"));
+    }
+
+    #[test]
+    fn replay_mcp_usage_keeps_first_use_across_compaction_rewind_and_handoff() {
+        let user = |s: &str| Message::User {
+            content: s.into(),
+            images: Vec::new(),
+        };
+        let msg = |s| rec("message", json!({ "message": user(s) }));
+        let use_server = |at, server| rec("mcp_usage", json!({ "at": at, "server": server }));
+        let mut records = vec![
+            msg("first"),
+            use_server(0, "old-server"),
+            msg("second"),
+            rec(
+                "compaction",
+                json!({ "cut": 1, "message": user("summary") }),
+            ),
+            use_server(1, "old-server"),
+            use_server(1, "second-server"),
+            msg("planner"),
+            use_server(2, "planner-server"),
+        ];
+        assert_eq!(
+            replay(&records).mcp_usage.servers(),
+            ["old-server", "planner-server", "second-server"]
+        );
+        records.push(rec("handoff", json!({ "to": 2 })));
+        assert_eq!(
+            replay(&records).mcp_usage.servers(),
+            ["old-server", "second-server"]
+        );
+        records.push(rec("rewind", json!({ "to": 1 })));
+        assert_eq!(replay(&records).mcp_usage.servers(), ["old-server"]);
+    }
+
+    #[test]
+    fn replay_mcp_usage_does_not_infer_usage_from_legacy_tool_records() {
+        let records = [rec(
+            "tool",
+            json!({ "summary": "mcp__server__echo", "ok": true }),
+        )];
+        assert!(replay(&records).mcp_usage.servers().is_empty());
     }
 
     #[test]

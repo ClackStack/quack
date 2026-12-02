@@ -1,7 +1,7 @@
 //! Collapsible 344px Pond Right Context Rail:
 //! Context gauge + segments, Plan river + circled field-mark checklist,
 //! Modified files + diff + undo, Usage metrics + sparkline, Sub-agents, LSP,
-//! Loaded/Available Skills, and Memory.
+//! Loaded/Available Skills, MCP usage, and Memory.
 
 use iced::widget::{button, column, container, row, scrollable, space, stack, text};
 use iced::{Alignment, Color, Element, Fill, Length, Padding, Theme};
@@ -706,7 +706,59 @@ pub fn view<'a>(
     }
 
     // -----------------------------------------------------------------------
-    // 8. MEMORY
+    // 8. MCP
+    // -----------------------------------------------------------------------
+    let used = session.used_mcp_servers.len();
+    let unused = session.unused_mcp_servers().count();
+    if used + unused > 0 {
+        let mut head = row![
+            kicker("MCP", t.cloth_mut),
+            text(format!("{used}/{} used", used + unused))
+                .font(fonts::MONO)
+                .size(12.5)
+                .color(t.cloth_dim),
+            space::horizontal(),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center);
+        if unused > 0 {
+            let toggle = if session.mcp_drawer_open {
+                "Hide unused"
+            } else {
+                "Show unused"
+            };
+            head = head.push(
+                button(text(toggle).font(fonts::UI_MEDIUM).size(12.5))
+                    .padding([2, 7])
+                    .style(theme::btn_pond_mini)
+                    .on_press(Message::ToggleMcpDrawer),
+            );
+        }
+        let mut mcp = column![head].spacing(5).width(Fill);
+        for (server, used) in session.visible_mcp_servers() {
+            mcp = mcp.push(
+                row![
+                    text(server)
+                        .font(fonts::MONO)
+                        .size(13)
+                        .color(t.cloth_ink)
+                        .width(Fill)
+                        .wrapping(text::Wrapping::WordOrGlyph),
+                    text(if used { "Used" } else { "Unused" })
+                        .font(fonts::UI_MEDIUM)
+                        .size(12)
+                        .color(if used { t.cloth_ok } else { t.cloth_mut }),
+                ]
+                .spacing(6)
+                .width(Fill)
+                .align_y(Alignment::Start),
+            );
+        }
+        sections = sections.push(hairline(t.pond_border())).push(mcp);
+    }
+
+    // -----------------------------------------------------------------------
+    // 9. MEMORY
     // -----------------------------------------------------------------------
     let mut mem_sec = column![
         row![

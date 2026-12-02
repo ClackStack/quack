@@ -126,6 +126,18 @@ M3 MCP landed early, with these parts:
 - **2026-07-28 `input_required`.** Answered since elicitation landed (below).
 - **Tests.** The stdio fixture server has a prompt, a resource and a template (`quack-mcp/tests/stdio.rs`); the engine test runs `/fx:review`, a missing argument, and a `read_mcp_resource` call against the in-process HTTP server (`quack-core/tests/mcp.rs`).
 
+## Session usage (2026-12-02)
+
+The TUI sidebar and desktop Context rail show **Used** after a successful tool
+call or resource read (including from a sub-agent), or when a fetched prompt is
+added to the conversation. Connections, discovery (`tool_search` and cached
+resource listing included), and failed or denied operations do not count. The
+engine records the original server ID and the history index of its first use
+and sends the full set as `Event::McpUsage`. The set survives compaction, resume,
+and forks. Conversation rewind and planner handoff drop servers used only in
+discarded turns. Older logs do not infer usage from tool names. The sidebar
+adds no network requests; use `/mcp` or desktop Settings for connection status.
+
 ## Elicitation and sampling (2026-10-21)
 
 - **Both ways of asking.** Older servers send `elicitation/create` or `sampling/createMessage` mid-call; 2026-07-28 servers answer `tools/call`, `prompts/get` or `resources/read` with `input_required`, and the client retries with the answers. Calls go through rmcp's `RunningService` helpers, which drive those rounds (up to 10) through the same `ClientHandler` methods, so one implementation serves both. The connection is shared as an `Arc<RunningService>`; stopping a server that a request still holds cancels it instead of waiting.

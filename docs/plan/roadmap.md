@@ -2,6 +2,10 @@
 
 Milestones are ordered by dependency and value. Each has **exit criteria** that must pass on **Linux, macOS and Windows** in CI before moving on. Dates are left out on purpose; scope is what's fixed.
 
+## MCP usage in both clients — 2026-12-02
+
+- The TUI sidebar and native desktop Context rail show which MCP servers a session used through tools, prompts, or resources. Usage survives resume, compaction, and forks without adding network requests. See [MCP session usage](09-mcp.md#session-usage-2026-12-02).
+
 ## Rust maintenance and dependency audit — 2026-11-30
 
 - Shell changes without original bytes no longer look like new files to undo. Partial undo records each restored file, rewind checks for conflicts before changing files or history, and worktree reuse requires Git registration in the same repository. Foreground shell output has a fixed post-exit drain deadline; headless runs fail on lost events or stdout errors.
@@ -25,6 +29,7 @@ Milestones are ordered by dependency and value. Each has **exit criteria** that 
 ## Explicit plan review — 2026-11-29
 
 - Plan mode now offers review in the TUI and both desktop clients only for an explicitly submitted plan. Ordinary answers stay in Plan mode without a review prompt, even if an earlier checklist is still visible. Both prose and checklist plans work, and planner evals only auto-accept a submission.
+- 2026-12-02: A complete tagged plan opens review in the TUI and desktop app even when the tags touch the plan text or surrounding prose. The transcript preserves the prose and hides the tags; code examples don't trigger review. Tested with a mocked Responses stream through the desktop registry and the TUI review renderer.
 
 ## Desktop polish, TUI parity & standalone build fix — 2026-11-28
 

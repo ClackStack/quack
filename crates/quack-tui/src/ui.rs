@@ -912,6 +912,76 @@ mod tests {
     }
 
     #[test]
+    fn sidebar_shows_and_scrolls_mcp_usage() {
+        use crossterm::event::{Event as TermEvent, KeyCode, KeyEvent, KeyModifiers};
+        use quack_config::{LayerKind, McpSummary};
+
+        let mut app = App::new(test_info());
+        started(&mut app);
+        assert!(!render(&app, 140, 24).contains("MCP"));
+
+        let server = |id: String| McpSummary {
+            id,
+            layer: LayerKind::User,
+            path: Default::default(),
+            enabled: true,
+            disabled_reason: None,
+            parse_error: None,
+            description: String::new(),
+            transport: "http".into(),
+            target: String::new(),
+            env_vars: Vec::new(),
+        };
+        app.info.mcp_items = vec![McpSummary {
+            enabled: false,
+            ..server("disabled-example".into())
+        }];
+        assert!(!render(&app, 140, 24).contains("MCP"));
+
+        let mut servers = vec![server("notes-box".into())];
+        servers.extend((0..35).map(|i| server(format!("server-{i:02}"))));
+        servers.push(server("last-server-with-a-long-name-that-will-clip".into()));
+        app.info.mcp_items = servers;
+        app.on_engine(Event::McpUsage {
+            servers: vec!["notes-box".into(), "removed-server".into()],
+        });
+        let rendered = render(&app, 140, 24);
+        let notes = rendered
+            .lines()
+            .find(|l| l.contains("notes-box"))
+            .expect("used row");
+        assert!(notes.contains("Used"));
+        assert_eq!(rendered.matches("notes-box").count(), 1);
+        assert!(rendered.contains("removed-server"));
+        assert!(!rendered.contains("last-server"));
+
+        app.info.ui.ascii = true;
+        app.glyphs = crate::theme::Glyphs::new(true);
+        for _ in 0..3 {
+            app.on_terminal(TermEvent::Key(KeyEvent::new(
+                KeyCode::PageDown,
+                KeyModifiers::ALT,
+            )));
+            render(&app, 140, 24);
+        }
+        let bottom = render(&app, 140, 24);
+        let last = bottom
+            .lines()
+            .find(|l| l.contains("last-server"))
+            .expect("last row");
+        assert!(last.contains("...") && last.contains("Unused") && !last.contains('…'));
+
+        app.execute("/new");
+        assert_eq!(app.sidebar_scroll.get(), 0);
+        let new = render(&app, 140, 24);
+        assert!(!new.contains("removed-server"));
+        assert!(
+            new.lines()
+                .any(|l| l.contains("notes-box") && l.contains("Unused"))
+        );
+    }
+
+    #[test]
     fn sidebar_lists_sub_agents_while_they_run_and_after_they_finish() {
         use quack_protocol::CallId;
         let mut app = started_app();
@@ -1958,14 +2028,23 @@ mod tests {
 
         app.on_engine(Event::TurnStarted { turn: TurnId(2) });
         app.on_engine(Event::AssistantDelta {
-            text: "Instead, add an option to disable caching.".into(),
+            text: "Here's what I suggest.<proposed_".into(),
+        });
+        app.on_engine(Event::AssistantDelta {
+            text: "plan>\nAdd an option to disable caching.</proposed_plan>".into(),
+        });
+        app.on_engine(Event::AssistantRewrite {
+            text: "Here's what I suggest.\n\nAdd an option to disable caching.".into(),
         });
         app.on_engine(Event::PlanSubmitted { turn: TurnId(2) });
+        assert!(!render(&app, 100, 30).contains("Ready to carry out this plan?"));
         app.on_engine(Event::TurnComplete {
             turn: TurnId(2),
             usage: Usage::default(),
         });
         let s = render(&app, 100, 30);
+        assert!(s.contains("Add an option to disable caching."), "{s}");
+        assert!(!s.contains("proposed_plan"), "{s}");
         let (_, after_title) = s.split_once("Ready to carry out this plan?").expect(&s);
         let (review_bar, progress) = after_title.split_once("esc keep planning").expect(&s);
         assert!(!review_bar.contains("follow-up step"), "{s}");

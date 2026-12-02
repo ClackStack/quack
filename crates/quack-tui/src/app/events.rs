@@ -341,6 +341,9 @@ impl App {
                 });
                 self.mcp_servers_cache = Some(servers);
             }
+            Event::McpUsage { servers } => {
+                self.used_mcp_servers = servers;
+            }
             Event::McpChanged { message, .. } => {
                 self.note(message);
             }
@@ -532,6 +535,7 @@ impl App {
             }
             Event::SessionResumed { session, items } => {
                 self.sidebar_scroll.set(0);
+                self.used_mcp_servers.clear();
                 self.review = None;
                 self.plan_turn = None;
                 if std::mem::take(&mut self.resuming) {

@@ -811,6 +811,19 @@ impl Tool for ReadResource {
         })
     }
 
+    fn prepare<'a>(
+        &'a self,
+        mut args: Value,
+        _ctx: &'a ToolCtx,
+    ) -> BoxFuture<'a, Result<Value, String>> {
+        Box::pin(async move {
+            // Pin an inferred server so execution uses the same one permission checks saw.
+            let (server, _) = self.server(&args)?;
+            args["server"] = Value::String(server);
+            Ok(args)
+        })
+    }
+
     fn subject(&self, args: &Value, _ctx: &ToolCtx) -> Result<Subject, String> {
         let (server, _) = self.server(args)?;
         // Reading what the server offers to read: allowed unless a rule says otherwise

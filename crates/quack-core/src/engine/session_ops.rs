@@ -33,6 +33,7 @@ impl Engine {
             turns,
             plan,
             loaded_skills,
+            mcp_usage,
             planner_start,
             session_context,
         } = session::replay(&records);
@@ -71,6 +72,8 @@ impl Engine {
             session: Box::new(self.session.clone()),
             items: items.into(),
         });
+        self.mcp_usage = Arc::new(Mutex::new(mcp_usage));
+        self.emit_mcp_usage();
         let (entries, stats) = self.ledger.snapshot();
         self.emit(Event::EgressLedger { entries, stats });
         Some((history, plan, loaded_skills))
@@ -157,10 +160,8 @@ impl Engine {
                         "at": records.len(),
                     }),
                 )?;
-                for r in records
-                    .iter()
-                    .filter(|r| !matches!(r.kind.as_str(), "session_start" | "resume"))
-                {
+                // Resume records repair dangling calls in place, keeping later indices valid.
+                for r in records.iter().filter(|r| r.kind != "session_start") {
                     log.copy(r)?;
                 }
                 copy_dir(&dir.join("checkpoints"), &log.dir().join("checkpoints"))?;
@@ -201,6 +202,7 @@ impl Engine {
             session: Box::new(self.session.clone()),
             items: items.into_boxed_slice(),
         });
+        self.emit_mcp_usage();
         let short: String = parent.0.chars().take(8).collect();
         self.emit(Event::Notice {
             message: format!(
@@ -264,12 +266,10 @@ impl Engine {
                         }),
                     )
                     .map_err(|e| format!("cannot write worktree session_start: {e}"))?;
-                    for r in records.iter().filter(|r| {
-                        !matches!(
-                            r.kind.as_str(),
-                            "session_start" | "resume" | "session_context"
-                        )
-                    }) {
+                    for r in records
+                        .iter()
+                        .filter(|r| !matches!(r.kind.as_str(), "session_start" | "session_context"))
+                    {
                         log.copy(r)
                             .map_err(|e| format!("cannot copy session record: {e}"))?;
                     }
@@ -356,6 +356,7 @@ impl Engine {
                 setup.set_session_context(None);
                 self.session.id = new_session_id();
                 self.stats = Arc::default();
+                self.mcp_usage = Arc::default();
                 self.turns = 0;
                 self.title_tasks = JoinSet::new();
                 self.pending_title = None;
@@ -399,6 +400,9 @@ impl Engine {
         self.emit(Event::SessionConfigured {
             session: Box::new(self.session.clone()),
         });
+        if !resumed {
+            self.emit_mcp_usage();
+        }
         if resumed {
             self.stats_report();
         }
@@ -618,10 +622,29 @@ impl Engine {
         if let Some(skills) = skills_changed {
             self.emit(Event::LoadedSkills { skills });
         }
+        self.truncate_mcp_usage(point.index);
         self.emit(Event::Rewound {
             back,
             text: point.point.text,
         });
+    }
+
+    pub(super) fn truncate_mcp_usage(&self, to: usize) {
+        if let Ok(mut usage) = self.mcp_usage.lock()
+            && usage.truncate(to)
+        {
+            self.emit(Event::McpUsage {
+                servers: usage.servers(),
+            });
+        }
+    }
+
+    pub(super) fn emit_mcp_usage(&self) {
+        if let Ok(usage) = self.mcp_usage.lock() {
+            self.emit(Event::McpUsage {
+                servers: usage.servers(),
+            });
+        }
     }
 
     /// Create the session log on the first turn.

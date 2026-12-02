@@ -269,12 +269,18 @@ fn failed(text: impl Into<String>) -> TaskReport {
 pub(crate) fn run<'a>(
     parent: &'a TurnCtx,
     call_key: &'a str,
+    history_index: usize,
     req: TaskRequest,
 ) -> BoxFuture<'a, TaskReport> {
-    Box::pin(start(parent, call_key, req))
+    Box::pin(start(parent, call_key, history_index, req))
 }
 
-async fn start(parent: &TurnCtx, call_key: &str, req: TaskRequest) -> TaskReport {
+async fn start(
+    parent: &TurnCtx,
+    call_key: &str,
+    history_index: usize,
+    req: TaskRequest,
+) -> TaskReport {
     let Some((_, def)) = parent.setup.agents.iter().find(|(id, _)| *id == req.agent) else {
         return failed(format!("there is no agent `{}`", req.agent));
     };
@@ -343,6 +349,8 @@ async fn start(parent: &TurnCtx, call_key: &str, req: TaskRequest) -> TaskReport
         perms,
         nested,
         loaded_skills: Arc::default(),
+        mcp_usage: parent.mcp_usage.clone(),
+        parent_mcp_index: Some(parent.parent_mcp_index.unwrap_or(history_index)),
         approvals: parent.approvals.clone(),
         questions: parent.questions.clone(),
         continues: parent.continues.clone(),
@@ -376,6 +384,7 @@ async fn start(parent: &TurnCtx, call_key: &str, req: TaskRequest) -> TaskReport
     let prompt = turn::Prompt {
         text: req.prompt.clone(),
         typed: req.prompt,
+        mcp_server: None,
         images: Vec::new(),
         start: None,
         planning: false,

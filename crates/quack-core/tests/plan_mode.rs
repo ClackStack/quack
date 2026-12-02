@@ -7,7 +7,8 @@ use std::time::Duration;
 
 use common::{bodies, sse_call, sse_raw, sse_text, turn};
 use quack_core::protocol::{
-    ApprovalDecision, ApprovalPolicy, Event, InputItem, Op, PermissionMode, TurnOverrides, WorkMode,
+    ApprovalDecision, ApprovalPolicy, Event, InputItem, Op, PermissionMode, ReplayItem,
+    TurnOverrides, WorkMode,
 };
 use quack_core::{Engine, EngineHandle, Resume};
 use serde_json::json;
@@ -128,6 +129,67 @@ async fn only_an_explicit_final_plan_is_submitted_for_review() {
         "submitting adds no model call"
     );
     engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_streamed_plan_with_surrounding_prose_is_submitted_and_replayed_without_tags() {
+    let server = MockServer::start().await;
+    let parts = [
+        "Here is the plan:\n\n<proposed_",
+        "plan>\n1. Edit and test.\n</proposed_plan>\n\nReady for review.",
+    ];
+    let [first, second] = parts.map(|text| {
+        json!({"choices":[{"delta":{"content":[{"type":"text","text":text}]}}]}).to_string()
+    });
+    let finish = json!({"choices":[{"finish_reason":"stop"}]}).to_string();
+    Mock::given(method("POST"))
+        .respond_with(sse_raw(&[first, second, finish]))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .respond_with(sse_text("No other changes are needed."))
+        .mount(&server)
+        .await;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let spawn = |resume| {
+        let loaded = common::workspace_in(
+            tmp.path(),
+            &server.uri(),
+            r#"["mistral-large-4"]"#,
+            "",
+            None,
+        );
+        Engine::spawn_with(Arc::new(loaded), resume)
+    };
+    let mut engine = spawn(Resume::New);
+    let events = turn(&mut engine, "Plan a change.").await;
+    let display = "Here is the plan:\n\n1. Edit and test.\n\nReady for review.";
+    assert!(matches!(events.last(), Some(Event::PlanSubmitted { .. })));
+    assert!(events.iter().any(|e| matches!(
+        e, Event::AssistantRewrite { text } if text == display
+    )));
+    engine.shutdown().await;
+
+    let mut resumed = spawn(Resume::Latest);
+    let events = turn(&mut resumed, "Anything else?").await;
+    assert!(events.iter().any(|e| matches!(e, Event::SessionResumed { items, .. }
+        if items.iter().any(|item| matches!(item, ReplayItem::Assistant { text } if text == display))
+    )));
+    let requests = bodies(&server).await;
+    assert_eq!(requests.len(), 2, "submitting adds no model call");
+    let request: serde_json::Value = serde_json::from_str(&requests[1]).expect("chat request");
+    let original = parts.concat();
+    assert!(
+        request["messages"]
+            .as_array()
+            .expect("messages")
+            .iter()
+            .any(|m| m["role"] == "assistant" && m["content"] == original),
+        "provider history keeps the original reply: {request}"
+    );
+    resumed.shutdown().await;
 }
 
 #[tokio::test]

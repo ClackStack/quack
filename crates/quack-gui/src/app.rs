@@ -1342,6 +1342,12 @@ impl QuackApp {
                 }
                 Task::none()
             }
+            Message::ToggleMcpDrawer => {
+                if let Some(s) = self.active_session_mut() {
+                    s.mcp_drawer_open = !s.mcp_drawer_open;
+                }
+                Task::none()
+            }
             Message::HoverRailSpark(idx) => {
                 self.forms.rail_spark_hover = idx;
                 Task::none()
@@ -4241,6 +4247,112 @@ mod tests {
             is_editor_focused(tree),
             "composer TextEditor lost focus after: {label}"
         );
+    }
+
+    #[test]
+    fn mcp_usage_is_scoped_to_each_tab_and_restored_after_resume() {
+        use quack_protocol::{McpServerInfo, McpServerState};
+
+        let mut app = app_with_ready_session();
+        let _ = app.update(Message::Bridge(BridgeEvent::TabOpened {
+            tab: 2,
+            cwd: "/tmp/other".into(),
+            focus: false,
+        }));
+        let server = |id: &str| McpServerInfo {
+            id: id.into(),
+            transport: "http".into(),
+            target: String::new(),
+            description: String::new(),
+            state: McpServerState::Ready,
+            error: String::new(),
+            tools: Vec::new(),
+            prompts: Vec::new(),
+            resources: Vec::new(),
+            deferred: false,
+            tool_tokens: 0,
+            log: Vec::new(),
+        };
+        send_event(
+            &mut app,
+            Event::McpServers {
+                servers: vec![server("available"), server("used-server")],
+            },
+        );
+        send_event(
+            &mut app,
+            Event::McpUsage {
+                servers: vec!["removed-server".into(), "used-server".into()],
+            },
+        );
+        let visible = |app: &QuackApp| {
+            app.sessions
+                .iter()
+                .find(|s| s.tab == 1)
+                .expect("tab")
+                .visible_mcp_servers()
+                .map(|(id, used)| (id.to_owned(), used))
+                .collect::<Vec<_>>()
+        };
+        let used = [
+            ("removed-server".to_owned(), true),
+            ("used-server".to_owned(), true),
+        ];
+        assert_eq!(visible(&app), used);
+        assert!(
+            app.sessions
+                .iter()
+                .find(|s| s.tab == 2)
+                .expect("other tab")
+                .used_mcp_servers
+                .is_empty()
+        );
+        let _ = app.update(Message::ToggleMcpDrawer);
+        assert_eq!(
+            visible(&app),
+            [
+                used[0].clone(),
+                used[1].clone(),
+                ("available".into(), false)
+            ]
+        );
+
+        let session = |id: &str| {
+            Box::new(SessionInfo {
+                id: SessionId::from(id),
+                cwd: "/tmp/demo".into(),
+                model: Some("mock/tiny".into()),
+                profile: "generic".into(),
+                reasoning_effort: None,
+                reasoning_efforts: Vec::new(),
+            })
+        };
+        send_event(
+            &mut app,
+            Event::SessionConfigured {
+                session: session("new"),
+            },
+        );
+        assert!(visible(&app).is_empty());
+        let _ = app.update(Message::ToggleMcpDrawer);
+        assert_eq!(
+            visible(&app),
+            [("available".into(), false), ("used-server".into(), false)]
+        );
+        send_event(
+            &mut app,
+            Event::SessionResumed {
+                session: session("s1"),
+                items: Box::new([]),
+            },
+        );
+        send_event(
+            &mut app,
+            Event::McpUsage {
+                servers: vec!["removed-server".into(), "used-server".into()],
+            },
+        );
+        assert_eq!(visible(&app), used);
     }
 
     #[test]

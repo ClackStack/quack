@@ -259,6 +259,7 @@ pub struct Engine {
     skills_changed: bool,
     /// MCP servers, shared by every model the session switches to.
     mcp: Arc<crate::mcp::Mcp>,
+    mcp_usage: Arc<Mutex<session::McpUsage>>,
     /// Language servers, likewise.
     lsp: Arc<LspManager>,
     /// This session's usage, for `/stats`.
@@ -383,6 +384,7 @@ impl Engine {
                 PathBuf::new(),
                 Default::default(),
             )),
+            mcp_usage: Arc::default(),
             lsp: LspManager::empty(),
             ledger,
             ledger_log,

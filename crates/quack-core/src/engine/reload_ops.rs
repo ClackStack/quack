@@ -518,6 +518,7 @@ impl Engine {
         self.emit(Event::SessionConfigured {
             session: Box::new(self.session.clone()),
         });
+        self.emit_mcp_usage();
         self.emit_mode();
         if self
             .convo

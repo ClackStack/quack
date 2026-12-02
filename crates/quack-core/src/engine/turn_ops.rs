@@ -131,6 +131,8 @@ impl Engine {
             perms,
             nested,
             loaded_skills,
+            mcp_usage: self.mcp_usage.clone(),
+            parent_mcp_index: None,
             approvals: self.approvals.clone(),
             questions: self.questions.clone(),
             tx: self.tx.clone(),
@@ -492,11 +494,11 @@ impl Engine {
         let turn = ctx.turn;
         let is_mcp_prompt = mcp_prompt.is_some();
         tokio::spawn(async move {
-            let body = match mcp_prompt {
-                None => expanded.unwrap_or_else(|| typed.clone()),
+            let (body, mcp_server) = match mcp_prompt {
+                None => (expanded.unwrap_or_else(|| typed.clone()), None),
                 Some((server, name, args)) => {
                     match manager.get_prompt(&server, &name, args).await {
-                        Ok(text) => text,
+                        Ok(text) => (text, Some(server)),
                         Err(e) => {
                             let reason = format!("/{server}:{name}: {e}");
                             ctx.emit(Event::TurnStarted { turn });
@@ -544,6 +546,7 @@ impl Engine {
             let prompt = turn::Prompt {
                 text: compose(body),
                 typed,
+                mcp_server,
                 images,
                 start,
                 planning,

@@ -130,6 +130,7 @@ pub struct App {
     pub(crate) cache_hit_percent: Option<u8>,
     /// Skills loaded into the current session, in load order.
     pub(crate) loaded_skills: Vec<String>,
+    pub(crate) used_mcp_servers: Vec<String>,
     /// Latest language server snapshot pushed by the engine.
     pub(crate) lsp_servers: Vec<quack_protocol::LspServerInfo>,
     /// Errors and warnings the language servers report.
@@ -298,6 +299,7 @@ impl App {
             speed: None,
             cache_hit_percent: None,
             loaded_skills: Vec::new(),
+            used_mcp_servers: Vec::new(),
             lsp_servers: Vec::new(),
             diagnostics: (0, 0),
             turn_started: None,

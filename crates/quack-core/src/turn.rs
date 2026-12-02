@@ -111,6 +111,9 @@ pub(crate) struct TurnCtx {
     pub perms: Arc<Mutex<Permissions>>,
     pub nested: Arc<quack_instructions::agents_md::Nested>,
     pub loaded_skills: Arc<Mutex<session::LoadedSkills>>,
+    pub mcp_usage: Arc<Mutex<session::McpUsage>>,
+    /// For an agent, the root session's assistant message that started it.
+    pub parent_mcp_index: Option<usize>,
     pub approvals: Approvals,
     pub questions: Questions,
     pub continues: Continues,
@@ -160,6 +163,7 @@ pub(crate) struct TurnCtx {
 pub(crate) struct Prompt {
     pub text: String,
     pub typed: String,
+    pub mcp_server: Option<String>,
     /// Images the user attached, encoded and ready for the wire.
     pub images: Vec<quack_protocol::Image>,
     /// Context from `session_start` hooks, for the session's first prompt.
@@ -169,6 +173,22 @@ pub(crate) struct Prompt {
 }
 
 impl TurnCtx {
+    fn record_mcp_usage(&self, server: &str, history_index: usize) {
+        let at = self.parent_mcp_index.unwrap_or(history_index);
+        if let Ok(mut usage) = self.mcp_usage.lock()
+            && usage.record(at, server)
+        {
+            session::record(
+                self.main_log.as_ref(),
+                "mcp_usage",
+                json!({ "at": at, "server": server }),
+            );
+            self.emit(Event::McpUsage {
+                servers: usage.servers(),
+            });
+        }
+    }
+
     pub(crate) fn start_request(&self) {
         session::record(self.log.as_ref(), "request_start", json!({}));
         if let Some(agent) = &self.agent {
@@ -410,12 +430,14 @@ impl TurnCtx {
         if let Ok(mut s) = self.stats.lock() {
             s.observe(&e);
         }
-        // A sub-agent's events go to clients wrapped, except the approvals they answer.
+        // Sub-agent events are wrapped except shared approvals and session-wide MCP usage.
         let e = match &self.agent {
-            Some(id) if !matches!(e, Event::ApprovalRequest { .. }) => Event::Agent {
-                id: id.clone(),
-                inner: Box::new(e),
-            },
+            Some(id) if !matches!(e, Event::ApprovalRequest { .. } | Event::McpUsage { .. }) => {
+                Event::Agent {
+                    id: id.clone(),
+                    inner: Box::new(e),
+                }
+            }
             _ => e,
         };
         let _ = self.tx.send(e);
@@ -758,6 +780,9 @@ pub(crate) async fn run(ctx: TurnCtx, mut history: Vec<Message>, prompt: Prompt)
             images: prompt.images,
         },
     );
+    if let Some(server) = &prompt.mcp_server {
+        ctx.record_mcp_usage(server, history.len() - 1);
+    }
     let mut total = Usage::default();
     let mut recent = RecentCalls::default();
     let mut nudged = false;
@@ -919,7 +944,7 @@ pub(crate) async fn run(ctx: TurnCtx, mut history: Vec<Message>, prompt: Prompt)
                             .lock()
                             .is_ok_and(|p| p.work_mode == WorkMode::Plan) =>
                 {
-                    crate::plan_reply::submitted(content).map(str::to_owned)
+                    crate::plan_reply::submitted(content).map(|plan| plan.display())
                 }
                 _ => None,
             };
@@ -2311,11 +2336,16 @@ async fn execute(
                     }
                 }
                 Some((request, reply)) = srx.recv() => {
-                    let _ = reply.send(crate::agent::run(ctx, &call_id.0, request).await);
+                    let _ = reply.send(crate::agent::run(ctx, &call_id.0, history_index, request).await);
                 }
             }
         }
     };
+    if out.ok
+        && let Subject::Mcp { server, .. } = &subject
+    {
+        ctx.record_mcp_usage(server, history_index);
+    }
     if s.tool_ctx.plan.version() != plan_version {
         let checklist = s.tool_ctx.plan.checklist();
         // The session's plan is restored from the log on resume; a sub-agent's is its own.

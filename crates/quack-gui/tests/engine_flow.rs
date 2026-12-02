@@ -27,12 +27,12 @@ fn sse_raw(chunks: &[String]) -> ResponseTemplate {
         .set_body_string(body + "data: [DONE]\n\n")
 }
 
-fn isolated_workspace(root: &Path, base_url: &str) -> Loaded {
+fn isolated_workspace(root: &Path, base_url: &str, api: &str) -> Loaded {
     let user = root.join("user");
     std::fs::create_dir_all(user.join("providers.d")).expect("mkdir providers.d");
     std::fs::write(
         user.join("providers.d").join("mock.toml"),
-        format!("base_url = \"{base_url}/v1\"\nmodels = [\"tiny\"]\n"),
+        format!("base_url = \"{base_url}/v1\"\napi = \"{api}\"\nmodels = [\"tiny\"]\n"),
     )
     .expect("write mock provider");
     let mut vars: HashMap<String, OsString> = HashMap::new();
@@ -88,7 +88,7 @@ async fn typed_ops_approval_and_diff_flow_through_session_state() {
         .await;
 
     let tmp = tempfile::tempdir().expect("tempdir");
-    let loaded = isolated_workspace(tmp.path(), &server.uri());
+    let loaded = isolated_workspace(tmp.path(), &server.uri(), "openai-chat");
     let ws = loaded.dirs.workspace_root.clone();
     let loader: Loader = Arc::new(move |_| Ok(loaded.clone()));
     let registry = Registry::with_parts(loader, tmp.path().join("gui"));
@@ -208,4 +208,133 @@ async fn typed_ops_approval_and_diff_flow_through_session_state() {
     );
 
     registry.close_all().await;
+}
+
+#[cfg(feature = "proto-openai-responses")]
+#[tokio::test]
+async fn responses_plan_stream_opens_gui_review_and_accepts_the_plan() {
+    use serde_json::json;
+
+    let server = MockServer::start().await;
+    let commentary = "Here's what I suggest.";
+    let plan = "<proposed_plan>\n1. Add an example.\n2. Check the docs.</proposed_plan>";
+    let message = |phase: &str, text: &str| {
+        json!({"type":"message", "role":"assistant", "phase":phase,
+            "content":[{"type":"output_text", "text":text}]})
+    };
+    let events = [
+        json!({"type":"response.output_text.delta", "output_index":0, "delta":commentary}),
+        json!({"type":"response.output_item.done", "output_index":0,
+            "item":message("commentary", commentary)}),
+        json!({"type":"response.output_text.delta", "output_index":1, "delta":"<proposed_"}),
+        json!({"type":"response.output_text.delta", "output_index":1,
+            "delta":plan.strip_prefix("<proposed_").expect("the remaining text")}),
+        json!({"type":"response.output_item.done", "output_index":1,
+            "item":message("final_answer", plan)}),
+        json!({"type":"response.completed", "response":{"id":"resp_plan", "status":"completed",
+            "output":[message("commentary", commentary), message("final_answer", plan)]}}),
+    ];
+    Mock::given(method("POST"))
+        .and(path("/v1/responses"))
+        .and(body_string_contains("Propose the docs change"))
+        .respond_with(sse_raw(&events.map(|event| event.to_string())))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/responses"))
+        .and(body_string_contains("Carry out the plan above."))
+        .respond_with(sse_raw(&[
+            json!({"type":"response.output_text.delta", "delta":"Done."}).to_string(),
+            json!({"type":"response.completed", "response":{"id":"resp_implementation"}})
+                .to_string(),
+        ]))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let mut loaded = isolated_workspace(tmp.path(), &server.uri(), "openai-responses");
+    loaded.settings.permissions.work_mode = WorkMode::Plan;
+    let ws = loaded.dirs.workspace_root.clone();
+    let loader: Loader = Arc::new(move |_| Ok(loaded.clone()));
+    let registry = Registry::with_parts(loader, tmp.path().join("gui"));
+    let client = registry.connect().await.expect("connect");
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let sink: Arc<dyn Sink> = Arc::new(move |m| {
+        let _ = tx.send(m);
+    });
+    let tab = registry
+        .open_for(client, ws.clone(), Resume::New, sink)
+        .await
+        .expect("open workspace");
+    let mut session = SessionState::new(tab, ws.display().to_string());
+    registry
+        .send_typed_op_for(
+            client,
+            tab,
+            Op::UserTurn {
+                items: vec![InputItem::text("Propose the docs change")],
+                overrides: TurnOverrides::default(),
+            },
+        )
+        .await
+        .expect("submit planning turn");
+    complete_turn(&mut rx, &mut session).await;
+
+    assert!(!session.is_busy());
+    assert!(session.plan_review.is_some(), "GUI must offer plan review");
+    assert_eq!(describe_job(&session).status_label, "Plan ready");
+    let display = format!("{commentary}\n\n1. Add an example.\n2. Check the docs.");
+    assert!(session.items.iter().any(|item| matches!(
+        item, TranscriptItem::Assistant { text, streaming: false, .. } if text == &display
+    )));
+    let requests = server.received_requests().await.expect("requests");
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|req| req.method.as_str() == "POST" && req.url.path() == "/v1/responses")
+            .count(),
+        1,
+        "the implementation doesn't start before approval"
+    );
+
+    registry
+        .send_typed_op_for(
+            client,
+            tab,
+            Op::AcceptPlan {
+                mode: String::new(),
+                clear_context: false,
+            },
+        )
+        .await
+        .expect("accept the plan");
+    complete_turn(&mut rx, &mut session).await;
+    assert_eq!(session.work_mode, WorkMode::Edit);
+    assert!(session.plan_review.is_none());
+    registry.close_all().await;
+}
+
+#[cfg(feature = "proto-openai-responses")]
+async fn complete_turn(
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<TabMessage>,
+    session: &mut SessionState,
+) {
+    loop {
+        let msg = next_msg(rx).await;
+        let done = match &msg.payload {
+            Payload::Event { event } => match &**event {
+                Event::TurnComplete { .. } => true,
+                Event::TurnAborted { reason, .. } => panic!("turn aborted: {reason}"),
+                Event::Error { error } => panic!("engine error: {}", error.message),
+                _ => false,
+            },
+            _ => false,
+        };
+        session.apply_payload(msg.payload);
+        if done {
+            break;
+        }
+    }
 }

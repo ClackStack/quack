@@ -338,6 +338,7 @@ pub struct SessionState {
     pub lsp_diagnostics: Vec<LspDiagnosticItem>,
     pub diagnostics_counts: (u32, u32),
     pub mcp_servers: Vec<McpServerInfo>,
+    pub used_mcp_servers: Vec<String>,
     pub skills: Vec<SkillInfo>,
     pub loaded_skills: Vec<String>,
     pub commands: Vec<CommandInfo>,
@@ -367,6 +368,7 @@ pub struct SessionState {
     pub setup_working: bool,
     pub context_drawer_open: bool,
     pub skills_drawer_open: bool,
+    pub mcp_drawer_open: bool,
 }
 
 #[derive(Debug)]
@@ -489,6 +491,7 @@ impl SessionState {
             lsp_diagnostics: Vec::new(),
             diagnostics_counts: (0, 0),
             mcp_servers: Vec::new(),
+            used_mcp_servers: Vec::new(),
             skills: Vec::new(),
             loaded_skills: Vec::new(),
             commands: Vec::new(),
@@ -516,6 +519,7 @@ impl SessionState {
             setup_working: false,
             context_drawer_open: false,
             skills_drawer_open: false,
+            mcp_drawer_open: false,
         }
     }
 
@@ -782,6 +786,7 @@ impl SessionState {
                 self.trust = None;
                 self.setup_working = false;
                 self.compat_importing = None;
+                outcome.refresh_mcp = true;
             }
             Event::ProjectTrust {
                 path,
@@ -1462,6 +1467,9 @@ impl SessionState {
             Event::McpServers { servers } => {
                 self.mcp_servers = servers;
             }
+            Event::McpUsage { servers } => {
+                self.used_mcp_servers = servers;
+            }
             Event::McpChanged { id, message } => {
                 self.push_system_note(NoticeTone::Info, format!("MCP {id}: {message}"));
                 outcome.refresh_mcp = true;
@@ -1757,6 +1765,8 @@ impl SessionState {
         self.transcript_scroll_y = 0.0;
         self.edited_files.clear();
         self.agents.clear();
+        self.used_mcp_servers.clear();
+        self.mcp_drawer_open = false;
         self.plan.clear();
         self.plan_review = None;
         self.plan_turn = None;
@@ -1772,6 +1782,24 @@ impl SessionState {
         self.queued_reason = None;
         self.restore_conflicts.clear();
         self.pending_restore = None;
+    }
+
+    pub fn unused_mcp_servers(&self) -> impl Iterator<Item = &str> {
+        self.mcp_servers
+            .iter()
+            .filter(|s| !self.used_mcp_servers.contains(&s.id))
+            .map(|s| s.id.as_str())
+    }
+
+    pub fn visible_mcp_servers(&self) -> impl Iterator<Item = (&str, bool)> {
+        self.used_mcp_servers
+            .iter()
+            .map(|s| (s.as_str(), true))
+            .chain(
+                self.unused_mcp_servers()
+                    .filter(|_| self.mcp_drawer_open)
+                    .map(|s| (s, false)),
+            )
     }
 
     fn rebuild_edited_files(&mut self) {

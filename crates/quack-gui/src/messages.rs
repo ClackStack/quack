@@ -461,6 +461,7 @@ pub enum Message {
     // Context rail & modals
     ToggleContextDrawer,
     ToggleSkillsDrawer,
+    ToggleMcpDrawer,
     HoverRailSpark(Option<usize>),
     HoverStatsSpark(Option<usize>),
     CompactContext,

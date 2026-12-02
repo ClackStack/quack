@@ -32,7 +32,7 @@ async fn the_planner_plans_and_the_session_model_gets_a_brief() {
         .and(body_string_contains(r#""model":"big""#))
         .and(body_string_contains(r#""role":"tool""#))
         .respond_with(sse_text(
-            "<proposed_plan>\n1. Retry fetch three times.\n</proposed_plan>",
+            "Here is the plan:\n\n<proposed_plan>\n1. Retry fetch three times.\n</proposed_plan>",
         ))
         .mount(&server)
         .await;
@@ -137,6 +137,7 @@ async fn the_planner_plans_and_the_session_model_gets_a_brief() {
     );
     assert!(!brief.contains("[Plan mode]"), "{brief}");
     assert!(!brief.contains("proposed_plan"), "{brief}");
+    assert!(!brief.contains("Here is the plan:"), "{brief}");
 
     // A resume rebuilds the same history: the next request extends the last one.
     let mut resumed = spawn(Resume::Latest);

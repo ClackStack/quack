@@ -359,6 +359,7 @@ impl Engine {
                     "handoff",
                     serde_json::json!({ "to": start, "from": planner }),
                 );
+                self.truncate_mcp_usage(start);
                 text
             }
             None => "Carry out the plan above.".to_owned(),

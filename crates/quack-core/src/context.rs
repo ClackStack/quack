@@ -442,6 +442,11 @@ fn finish_compaction(
     if let Ok(mut loaded) = ctx.loaded_skills.lock() {
         loaded.on_compaction(cut);
     }
+    if ctx.parent_mcp_index.is_none()
+        && let Ok(mut usage) = ctx.mcp_usage.lock()
+    {
+        usage.on_compaction(cut);
+    }
     // Earlier reminder messages may have been compacted away; let the next step refresh them.
     ctx.reset_reminders();
     ctx.emit(Event::Compacted {

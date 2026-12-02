@@ -41,8 +41,8 @@ pub(crate) fn brief(
                 ..
             } => {
                 if !content.trim().is_empty() {
-                    summary =
-                        crate::plan_reply::submitted(content).unwrap_or_else(|| content.trim());
+                    summary = crate::plan_reply::submitted(content)
+                        .map_or_else(|| content.trim(), |plan| plan.body);
                 }
                 asks.extend(
                     tool_calls
