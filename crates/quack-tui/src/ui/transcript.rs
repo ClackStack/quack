@@ -110,6 +110,10 @@ pub(super) fn entry_fingerprint(
             0u8.hash(&mut h);
             s.hash(&mut h);
         }
+        Entry::Steer(s) => {
+            9u8.hash(&mut h);
+            s.hash(&mut h);
+        }
         Entry::TurnSummary(s) => {
             1u8.hash(&mut h);
             s.hash(&mut h);
@@ -177,6 +181,23 @@ pub(super) fn render_entry(
                     Span::styled(row, t.user.patch(t.user_bg)),
                     Span::styled(" ".repeat(pad), t.user_bg),
                 ]));
+            }
+            (Arc::new(rows), 3, true)
+        }
+        Entry::Steer(s) => {
+            let mut rows = Vec::new();
+            let prefix = "! steer · ";
+            let first_width = body_width.saturating_sub(prefix.width());
+            let mut wrapped = wrap(s, first_width.max(12)).into_iter();
+            if let Some(first) = wrapped.next() {
+                rows.push(Line::from(vec![
+                    Span::styled(" ! ", t.warn),
+                    Span::styled("steer · ", t.warn),
+                    Span::raw(first),
+                ]));
+            }
+            for row in wrapped {
+                rows.push(Line::from(vec![Span::raw("   "), Span::raw(row)]));
             }
             (Arc::new(rows), 3, true)
         }
@@ -330,9 +351,11 @@ fn transcript_pieces(app: &App, area: Rect) -> Vec<Piece> {
                     // Consecutive tool calls read as one block.
                     !matches!(app.transcript.get(i + 1), Some(Entry::Tool(_)) | None),
                 ),
-                Entry::User(_) | Entry::System(_) | Entry::Warning(_) | Entry::Error(_) => {
-                    (3, true)
-                }
+                Entry::User(_)
+                | Entry::Steer(_)
+                | Entry::System(_)
+                | Entry::Warning(_)
+                | Entry::Error(_) => (3, true),
                 Entry::TurnSummary(_) => (0, true),
                 Entry::Assistant(s) => (2 + app.glyphs.assistant.width(), !s.trim().is_empty()),
                 Entry::Reasoning(_) => (3, app.show_reasoning != ShowReasoning::Hidden),

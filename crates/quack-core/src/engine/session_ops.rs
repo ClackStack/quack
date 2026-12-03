@@ -36,9 +36,12 @@ impl Engine {
             mcp_usage,
             planner_start,
             session_context,
+            saved_tours,
         } = session::replay(&records);
         self.saved_plan_start = planner_start;
         self.saved_session_context = session_context;
+        self.cancel_tour();
+        self.saved_tours = saved_tours;
         setup.set_session_context(self.saved_session_context.clone());
         self.saved_mode = session::modes(&records);
         self.reasoning_efforts = session::reasoning_efforts(&records);
@@ -64,6 +67,8 @@ impl Engine {
         self.sync_ledger_log();
         self.session.id = SessionId(entry.id.clone());
         self.turns = turns;
+        let max_cp_turn = self.checkpoints().map_or(0, |cp| cp.max_turn());
+        self.next_turn = self.next_turn.max(u64::from(turns)).max(max_cp_turn);
         self.title_tasks = JoinSet::new();
         self.pending_title = None;
         self.set_title(Some(entry.title));
@@ -360,6 +365,8 @@ impl Engine {
                 self.turns = 0;
                 self.title_tasks = JoinSet::new();
                 self.pending_title = None;
+                self.cancel_tour();
+                self.saved_tours.clear();
                 self.set_title(None);
                 self.emit(Event::EgressLedger {
                     entries: Vec::new(),
@@ -467,6 +474,239 @@ impl Engine {
             }
             Err(e) => self.warn(format!("undo failed: {e}")),
         }
+    }
+
+    pub(super) async fn get_net_diff(&mut self, scope: quack_protocol::DiffScope) {
+        let cp = self.checkpoints();
+        let root = self.config.dirs.workspace_root.clone();
+        let report = tokio::task::spawn_blocking(move || {
+            crate::net_diff::compute(cp.as_deref(), &root, scope)
+        })
+        .await
+        .unwrap_or_else(|_| quack_protocol::NetDiffReport {
+            scope,
+            fingerprint: 0,
+            turn: None,
+            files: Vec::new(),
+            total_adds: 0,
+            total_dels: 0,
+        });
+        self.emit(Event::NetDiff {
+            report: Box::new(report),
+        });
+    }
+
+    pub(super) async fn reject_hunk(
+        &mut self,
+        scope: quack_protocol::DiffScope,
+        path: String,
+        hunk_id: String,
+        expected_disk_hash: Option<u64>,
+    ) {
+        if self.running.is_some() {
+            return self
+                .warn("wait for the current turn to finish before rejecting diff hunks".into());
+        }
+        let Some(cp) = self.checkpoints() else {
+            return self.warn("no file changes are recorded in this session yet".into());
+        };
+        let root = self.config.dirs.workspace_root.clone();
+        let res = tokio::task::spawn_blocking(move || {
+            crate::net_diff::reject_hunk(&cp, &root, scope, &path, &hunk_id, expected_disk_hash)
+        })
+        .await
+        .unwrap_or_else(|e| {
+            Err(crate::net_diff::RevertError {
+                message: format!("hunk revert task failed: {e}"),
+                refreshed: None,
+            })
+        });
+        self.finish_revert(res).await;
+    }
+
+    pub(super) async fn revert_diff_file(
+        &mut self,
+        scope: quack_protocol::DiffScope,
+        path: String,
+        expected_disk_hash: Option<u64>,
+    ) {
+        if self.running.is_some() {
+            return self.warn("wait for the current turn to finish before reverting files".into());
+        }
+        let Some(cp) = self.checkpoints() else {
+            return self.warn("no file changes are recorded in this session yet".into());
+        };
+        let root = self.config.dirs.workspace_root.clone();
+        let res = tokio::task::spawn_blocking(move || {
+            crate::net_diff::revert_file(&cp, &root, scope, &path, expected_disk_hash)
+        })
+        .await
+        .unwrap_or_else(|e| {
+            Err(crate::net_diff::RevertError {
+                message: format!("file revert task failed: {e}"),
+                refreshed: None,
+            })
+        });
+        self.finish_revert(res).await;
+    }
+
+    async fn finish_revert(
+        &mut self,
+        res: Result<crate::net_diff::RevertOutcome, crate::net_diff::RevertError>,
+    ) {
+        match res {
+            Ok(outcome) => {
+                if let Some(c) = &self.convo {
+                    c.setup.tool_ctx.reads.invalidate(&outcome.abs_path);
+                    if let Some(editor) = &c.editor {
+                        editor.tool_ctx.reads.invalidate(&outcome.abs_path);
+                    }
+                }
+                let change_kind = if outcome.abs_path.exists() {
+                    quack_lsp::WatchChangeType::Changed
+                } else {
+                    quack_lsp::WatchChangeType::Deleted
+                };
+                self.lsp
+                    .notify_watched_files(&[(outcome.abs_path, change_kind)])
+                    .await;
+                self.notes.push(outcome.note);
+                self.emit(Event::NetDiff {
+                    report: Box::new(outcome.report),
+                });
+            }
+            Err(err) => {
+                self.warn(err.message);
+                if let Some(report) = err.refreshed {
+                    self.emit(Event::NetDiff {
+                        report: Box::new(report),
+                    });
+                }
+            }
+        }
+    }
+
+    pub(super) fn cancel_tour(&mut self) {
+        if let Some(cancel) = self.active_tour.take() {
+            cancel.cancel();
+        }
+        self.tour_tasks.abort_all();
+    }
+
+    pub(super) async fn start_tour(&mut self, scope: quack_protocol::DiffScope, regenerate: bool) {
+        if self.running.is_some() {
+            self.emit(Event::TourUpdated {
+                report: Box::new(quack_protocol::TourReport {
+                    scope,
+                    fingerprint: 0,
+                    status: quack_protocol::TourStatus::Error {
+                        message:
+                            "Wait for the current turn to finish before starting a walkthrough."
+                                .into(),
+                    },
+                    summary: String::new(),
+                    steps: Vec::new(),
+                }),
+            });
+            return;
+        }
+        let Some((setup, user_context)) = self.convo.as_ref().map(|c| {
+            let ctx = c
+                .history
+                .as_deref()
+                .map(crate::tour::recent_user_context)
+                .unwrap_or_default();
+            (c.setup.clone(), ctx)
+        }) else {
+            self.emit(Event::TourUpdated {
+                report: Box::new(quack_protocol::TourReport {
+                    scope,
+                    fingerprint: 0,
+                    status: quack_protocol::TourStatus::Error {
+                        message: "No model is configured yet · run /setup or /models first.".into(),
+                    },
+                    summary: String::new(),
+                    steps: Vec::new(),
+                }),
+            });
+            return;
+        };
+
+        let cp = self.checkpoints();
+        let root = self.config.dirs.workspace_root.clone();
+        let diff = tokio::task::spawn_blocking(move || {
+            crate::net_diff::compute(cp.as_deref(), &root, scope)
+        })
+        .await
+        .unwrap_or_else(|_| quack_protocol::NetDiffReport {
+            scope,
+            fingerprint: 0,
+            turn: None,
+            files: Vec::new(),
+            total_adds: 0,
+            total_dels: 0,
+        });
+
+        if diff.files.is_empty() {
+            self.emit(Event::TourUpdated {
+                report: Box::new(quack_protocol::TourReport {
+                    scope,
+                    fingerprint: diff.fingerprint,
+                    status: quack_protocol::TourStatus::Error {
+                        message: format!(
+                            "No active file changes in {} to walk through yet.",
+                            scope.label()
+                        ),
+                    },
+                    summary: String::new(),
+                    steps: Vec::new(),
+                }),
+            });
+            return;
+        }
+
+        if !regenerate
+            && let Some(cached) = self.saved_tours.get(&scope)
+            && cached.fingerprint == diff.fingerprint
+            && cached.status == quack_protocol::TourStatus::Ready
+        {
+            self.emit(Event::TourUpdated {
+                report: Box::new(cached.clone()),
+            });
+            return;
+        }
+
+        self.cancel_tour();
+        let cancel = CancellationToken::new();
+        self.active_tour = Some(cancel.clone());
+        let fingerprint = diff.fingerprint;
+        self.emit(Event::TourUpdated {
+            report: Box::new(quack_protocol::TourReport {
+                scope,
+                fingerprint,
+                status: quack_protocol::TourStatus::Generating,
+                summary: String::new(),
+                steps: Vec::new(),
+            }),
+        });
+
+        let session_id = self.session.id.clone();
+        let job = crate::tour::TourJob {
+            setup,
+            diff,
+            user_context,
+            network: self.config.settings.network.clone(),
+            ledger: self.ledger.clone(),
+            secret_allowlist: self.secret_allowlist.clone(),
+            approvals: self.approvals.clone(),
+            prompt_lock: self.prompt_lock.clone(),
+            stats: self.stats.clone(),
+            log: self.log.clone(),
+            tx: self.tx.clone(),
+            cancel,
+        };
+        self.tour_tasks
+            .spawn(async move { (session_id, crate::tour::run(job).await) });
     }
 
     /// The user messages still in the history, most recent first, with the tool calls

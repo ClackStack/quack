@@ -687,6 +687,36 @@ impl App {
             "compact" => self.ops.push(Op::Compact {
                 focus: Some(args.to_owned()).filter(|a| !a.is_empty()),
             }),
+            "diff" => {
+                let scope = match args.trim() {
+                    "session" | "all" => quack_protocol::DiffScope::Session,
+                    _ => quack_protocol::DiffScope::LastTurn,
+                };
+                self.open_diff_review(scope, None);
+            }
+            "tour" => {
+                let mut scope = quack_protocol::DiffScope::LastTurn;
+                let mut regenerate = false;
+                for word in args.split_whitespace() {
+                    match word {
+                        "session" | "all" => scope = quack_protocol::DiffScope::Session,
+                        "--fresh" | "fresh" | "--regenerate" => regenerate = true,
+                        _ => {}
+                    }
+                }
+                self.open_tour(scope, regenerate);
+            }
+            "steer" => {
+                let text = args.trim();
+                if text.is_empty() {
+                    self.note(
+                        "usage: /steer <message> (or start input with '!' while a turn is running)"
+                            .into(),
+                    );
+                } else {
+                    self.send_steer(text.to_owned());
+                }
+            }
             "rewind" if args.is_empty() => self.open_rewind(),
             "rewind" => {
                 let mut words = args.split_whitespace();

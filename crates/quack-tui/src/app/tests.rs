@@ -298,6 +298,7 @@ fn complete_turn(app: &mut App, turn: TurnId) {
     app.on_engine(Event::TurnComplete {
         turn,
         usage: quack_protocol::Usage::default(),
+        diff_summary: None,
     });
 }
 
@@ -444,6 +445,7 @@ fn resuming_discards_in_flight_plan_submission() {
     });
     app.on_engine(Event::TurnStarted { turn: TurnId(1) });
     app.on_engine(Event::PlanSubmitted { turn: TurnId(1) });
+    let plan = "Raise the timeout to **5 minutes**.\n\n1. Change the default.";
     app.on_engine(Event::SessionResumed {
         session: Box::new(quack_protocol::SessionInfo {
             id: SessionId("resumed".into()),
@@ -453,10 +455,13 @@ fn resuming_discards_in_flight_plan_submission() {
             reasoning_effort: None,
             reasoning_efforts: Vec::new(),
         }),
-        items: Vec::new().into(),
+        items: vec![ReplayItem::Assistant { text: plan.into() }].into(),
     });
     complete_turn(&mut app, TurnId(1));
     assert!(app.review.is_none());
+    assert!(app.transcript.iter().any(|entry| matches!(
+        entry, Entry::Assistant(text) if text == plan
+    )));
 }
 
 #[test]
@@ -1604,6 +1609,7 @@ fn resume_id_only_reported_for_saved_sessions() {
     app.on_engine(Event::TurnComplete {
         turn: TurnId(1),
         usage: quack_protocol::Usage::default(),
+        diff_summary: None,
     });
     assert_eq!(app.resume_id().as_deref(), Some("0123456789ab"));
 
@@ -2060,4 +2066,257 @@ fn changing_work_mode_and_approvals_directly_preserves_input_text() {
         }]
     );
     assert_eq!(app.input.text(), "refactor the authentication middleware");
+}
+
+#[test]
+fn bang_prefix_tab_and_ctrl_g_steer_running_turn_without_affecting_idle() {
+    let mut app = App::new(info());
+    // While idle, leading `!` is sent verbatim as a normal user turn.
+    type_str(&mut app, "!important CSS rule");
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(
+        app.take_ops(),
+        vec![Op::UserTurn {
+            items: vec![InputItem::text("!important CSS rule")],
+            overrides: TurnOverrides::default(),
+        }]
+    );
+
+    // Start a running turn: leading `!` switches input into steer mode and emits Op::Steer.
+    app.on_engine(Event::TurnStarted { turn: TurnId(1) });
+    type_str(&mut app, "! edit v2 instead");
+    assert!(app.is_steer_input());
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(
+        app.take_ops(),
+        vec![Op::Steer {
+            text: "edit v2 instead".into(),
+        }]
+    );
+
+    // Engine SteerQueued / SteerApplied updates pending badge and appends Entry::Steer.
+    app.on_engine(Event::SteerQueued {
+        turn: TurnId(1),
+        text: "edit v2 instead".into(),
+    });
+    assert_eq!(app.steer_queued, 1);
+    app.on_engine(Event::SteerApplied {
+        turn: TurnId(1),
+        text: "edit v2 instead".into(),
+    });
+    assert_eq!(app.steer_queued, 0);
+    assert!(
+        app.transcript
+            .contains(&Entry::Steer("edit v2 instead".into()))
+    );
+
+    // Tab toggles steer mode while running (no popup open); plain Enter then steers.
+    press(&mut app, KeyCode::Tab);
+    assert!(app.steer_mode);
+    type_str(&mut app, "keep the old helper");
+    press(&mut app, KeyCode::Enter);
+    assert!(!app.steer_mode);
+    assert_eq!(
+        app.take_ops(),
+        vec![Op::Steer {
+            text: "keep the old helper".into(),
+        }]
+    );
+
+    // Ctrl-G steers immediately even without `!` or Tab toggle.
+    type_str(&mut app, "also run tests");
+    app.on_terminal(TermEvent::Key(KeyEvent::new(
+        KeyCode::Char('g'),
+        KeyModifiers::CONTROL,
+    )));
+    assert_eq!(
+        app.take_ops(),
+        vec![Op::Steer {
+            text: "also run tests".into(),
+        }]
+    );
+
+    // Plain input without `!` still queues a normal UserTurn.
+    type_str(&mut app, "next task after this");
+    assert!(!app.is_steer_input());
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(
+        app.take_ops(),
+        vec![Op::UserTurn {
+            items: vec![InputItem::text("next task after this")],
+            overrides: TurnOverrides::default(),
+        }]
+    );
+}
+
+#[test]
+fn diff_review_rejects_hunk_and_submits_inline_comments() {
+    use quack_protocol::{
+        DiffHunk, DiffLine, DiffLineKind, DiffScope, FileChangeStatus, NetDiffReport, NetFileDiff,
+        NetFileKind,
+    };
+
+    let mut app = App::new(info());
+    // Ctrl-D opens the net-diff overlay and requests DiffScope::LastTurn.
+    app.on_terminal(TermEvent::Key(KeyEvent::new(
+        KeyCode::Char('d'),
+        KeyModifiers::CONTROL,
+    )));
+    assert!(app.diff_review.is_some());
+    assert_eq!(
+        app.take_ops(),
+        vec![Op::GetNetDiff {
+            scope: DiffScope::LastTurn,
+        }]
+    );
+
+    app.on_engine(Event::NetDiff {
+        report: Box::new(NetDiffReport {
+            scope: DiffScope::LastTurn,
+            fingerprint: 42,
+            turn: Some(1),
+            total_adds: 1,
+            total_dels: 1,
+            files: vec![NetFileDiff {
+                path: "src/auth.rs".into(),
+                status: FileChangeStatus::Modified,
+                kind: NetFileKind::Text,
+                adds: 1,
+                dels: 1,
+                externally_modified: false,
+                disk_hash: Some(99),
+                hunks: vec![DiffHunk {
+                    id: "hunk_1".into(),
+                    header: "@@ -10,2 +10,2 @@".into(),
+                    old_start: 10,
+                    old_count: 2,
+                    new_start: 10,
+                    new_count: 2,
+                    lines: vec![
+                        DiffLine {
+                            kind: DiffLineKind::Remove,
+                            old_line: Some(10),
+                            new_line: None,
+                            text: "let x = parse(h)?;".into(),
+                            no_newline: false,
+                        },
+                        DiffLine {
+                            kind: DiffLineKind::Add,
+                            old_line: None,
+                            new_line: Some(10),
+                            text: "let x = parse(h).unwrap();".into(),
+                            no_newline: false,
+                        },
+                    ],
+                }],
+            }],
+        }),
+    });
+
+    // Reject hunk with 'x' sends Op::RejectHunk with disk hash guard.
+    press(&mut app, KeyCode::Char('x'));
+    assert_eq!(
+        app.take_ops(),
+        vec![Op::RejectHunk {
+            scope: DiffScope::LastTurn,
+            path: "src/auth.rs".into(),
+            hunk_id: "hunk_1".into(),
+            expected_disk_hash: Some(99),
+        }]
+    );
+
+    // Move down to the added line (index 2: 0=hunk header, 1=removed, 2=added), press 'c', write comment, press Enter.
+    press(&mut app, KeyCode::Char('j'));
+    press(&mut app, KeyCode::Char('j'));
+    press(&mut app, KeyCode::Char('c'));
+    type_str(&mut app, "do not unwrap here");
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(app.diff_review.as_ref().expect("open").comments.len(), 1);
+
+    // Submit review with 'S': closes overlay and sends structured Op::UserTurn.
+    press(&mut app, KeyCode::Char('S'));
+    assert!(app.diff_review.is_none());
+    let ops = app.take_ops();
+    assert_eq!(ops.len(), 1);
+    let Op::UserTurn { items, .. } = &ops[0] else {
+        panic!("expected UserTurn, got {ops:?}");
+    };
+    let InputItem::Text { text } = &items[0] else {
+        panic!("expected text item");
+    };
+    assert!(text.contains("src/auth.rs:L10"), "{text}");
+    assert!(text.contains("do not unwrap here"), "{text}");
+}
+
+#[test]
+fn tour_overlay_navigates_steps_jumps_to_diff_and_asks_about_step() {
+    use quack_protocol::{
+        DiffLine, DiffLineKind, DiffScope, TourReport, TourRole, TourStatus, TourStep,
+    };
+
+    let mut app = App::new(info());
+    type_str(&mut app, "/tour");
+    press(&mut app, KeyCode::Enter);
+    assert!(app.tour_view.is_some());
+    assert_eq!(
+        app.take_ops(),
+        vec![Op::StartTour {
+            scope: DiffScope::LastTurn,
+            regenerate: false,
+        }]
+    );
+
+    app.on_engine(Event::TourUpdated {
+        report: Box::new(TourReport {
+            scope: DiffScope::LastTurn,
+            fingerprint: 7,
+            status: TourStatus::Ready,
+            summary: "Fixed missing bearer header panic.".into(),
+            steps: vec![
+                TourStep {
+                    index: 1,
+                    role: TourRole::Cause,
+                    title: "Unchecked unwrap".into(),
+                    file: "src/auth.rs".into(),
+                    start_line: Some(10),
+                    end_line: Some(12),
+                    explanation: "Previously panicked when Authorization header was absent.".into(),
+                    excerpt: vec![DiffLine {
+                        kind: DiffLineKind::Remove,
+                        old_line: Some(10),
+                        new_line: None,
+                        text: "let tok = header.unwrap();".into(),
+                        no_newline: false,
+                    }],
+                },
+                TourStep {
+                    index: 2,
+                    role: TourRole::Fix,
+                    title: "Return typed error".into(),
+                    file: "src/auth.rs".into(),
+                    start_line: Some(10),
+                    end_line: Some(12),
+                    explanation: "Returns AuthErr::Missing cleanly.".into(),
+                    excerpt: vec![],
+                },
+            ],
+        }),
+    });
+
+    // Step forward with 'n', then ask about step 2 with 'a'.
+    press(&mut app, KeyCode::Char('n'));
+    assert_eq!(app.tour_view.as_ref().expect("tour").step_index, 1);
+    press(&mut app, KeyCode::Char('a'));
+    type_str(&mut app, "should this log a warning too?");
+    press(&mut app, KeyCode::Enter);
+    assert!(app.tour_view.is_none());
+    let ops = app.take_ops();
+    let Op::UserTurn { items, .. } = &ops[0] else {
+        panic!("expected UserTurn, got {ops:?}");
+    };
+    let InputItem::Text { text } = &items[0] else {
+        panic!("expected text item");
+    };
+    assert!(text.contains("src/auth.rs:L10-L12"), "{text}");
+    assert!(text.contains("should this log a warning too?"), "{text}");
 }

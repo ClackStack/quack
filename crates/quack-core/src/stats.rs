@@ -139,6 +139,27 @@ impl Stats {
 
     /// One model call, with its price when the model it went to has one.
     pub(crate) fn request(&mut self, usage: Option<&Usage>, cost: Option<f64>, took: Duration) {
+        self.record_request(usage, cost, took, true);
+    }
+
+    /// A standalone side/utility request (such as `/tour`) whose usage and cost count
+    /// toward `/stats` without overwriting `last_cache_hit` for the main conversation.
+    pub(crate) fn request_side(
+        &mut self,
+        usage: Option<&Usage>,
+        cost: Option<f64>,
+        took: Duration,
+    ) {
+        self.record_request(usage, cost, took, false);
+    }
+
+    fn record_request(
+        &mut self,
+        usage: Option<&Usage>,
+        cost: Option<f64>,
+        took: Duration,
+        update_last_cache_hit: bool,
+    ) {
         self.model += took;
         self.timing = usage.is_some();
         let Some(u) = usage else {
@@ -146,7 +167,11 @@ impl Stats {
             self.unreported += 1;
             return;
         };
+        let prev_cache_hit = self.last_cache_hit;
         self.tokens(u, cost);
+        if !update_last_cache_hit {
+            self.last_cache_hit = prev_cache_hit;
+        }
         self.price(cost);
     }
 

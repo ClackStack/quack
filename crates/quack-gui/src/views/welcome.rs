@@ -13,6 +13,8 @@ use crate::messages::Message;
 use crate::theme::{self, NoticeTone, ThemePreference, Tokens};
 use crate::widgets::canvas::welcome_pond;
 
+pub const MANUAL_PATH_ID: &str = "quack-welcome-manual-path";
+
 pub fn view<'a>(
     recent: &'a [RecentFolder],
     manual_path: &'a str,
@@ -81,6 +83,7 @@ pub fn view<'a>(
         .align_y(Alignment::Center),
         row![
             text_input("…or enter a workspace path", manual_path)
+                .id(MANUAL_PATH_ID)
                 .font(fonts::MONO)
                 .size(14.5)
                 .padding([8, 12])

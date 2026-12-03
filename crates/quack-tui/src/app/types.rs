@@ -227,6 +227,7 @@ pub(crate) struct HookRun {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Entry {
     User(String),
+    Steer(String),
     Assistant(String),
     Reasoning(String),
     Tool(Box<ToolEntry>),

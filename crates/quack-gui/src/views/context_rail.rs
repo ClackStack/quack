@@ -320,6 +320,22 @@ pub fn view<'a>(
                     .size(12.5)
                     .color(t.cloth_dim),
                 space::horizontal(),
+                button(text("Review").font(fonts::UI_MEDIUM).size(12.5))
+                    .padding([2, 7])
+                    .style(theme::btn_pond_mini)
+                    .on_press_maybe((!session.awaiting_decision()).then_some(
+                        Message::OpenDiffReview {
+                            scope: quack_protocol::DiffScope::LastTurn,
+                            path: None,
+                        }
+                    )),
+                button(text("Tour").font(fonts::UI_MEDIUM).size(12.5))
+                    .padding([2, 7])
+                    .style(theme::btn_pond_mini)
+                    .on_press_maybe((!disabled).then_some(Message::OpenTour {
+                        scope: quack_protocol::DiffScope::LastTurn,
+                        regenerate: false,
+                    })),
                 button(text("Undo last").font(fonts::UI_MEDIUM).size(12.5))
                     .padding([2, 7])
                     .style(theme::btn_pond_mini)

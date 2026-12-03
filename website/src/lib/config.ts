@@ -161,7 +161,7 @@ export const reference: Group[] = [
 		title: 'Agent',
 		file: 'config.toml [agent]',
 		rows: [
-			['max_steps', '100', 'Model calls before a turn pauses and asks whether to continue (headless stops instead; sub-agents use their own limit)']
+			['max_steps', '250', 'Model calls before a turn pauses and asks whether to continue (headless stops instead; sub-agents use their own limit)']
 		]
 	},
 	{

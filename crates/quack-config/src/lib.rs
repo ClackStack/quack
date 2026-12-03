@@ -60,7 +60,7 @@ pub use mcp_manage::{
     collect_mcp_env_vars, collect_secret_env_vars, derive_mcp_id_from_command,
     derive_mcp_id_from_url, split_command_words,
 };
-pub use paths::{Dirs, Env, LayerKind, find_workspace_root, user_data_dir};
+pub use paths::{Dirs, Env, LayerKind, find_workspace_root, user_cache_dir, user_data_dir};
 pub use provider::ProviderFile;
 pub use secret::{
     Secret, SecretError, expand_home, keyring_available, keyring_delete, keyring_parts, keyring_set,

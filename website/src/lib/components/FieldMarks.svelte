@@ -27,6 +27,8 @@
 				['Forgiving edit matching', 'Handles stray whitespace, copied line numbers and smart quotes when matching edits, while preserving CRLF line endings and BOMs.'],
 				['Atomic multi-file edits', 'If a multi-file patch fails partway through, every modified file rolls back cleanly.'],
 				['Undo, rewind & shell rollback', 'Roll back file edits and mutating shell commands (via a private shadow git repo) with `/undo`, or rewind conversation history, files, or both with `/rewind`.'],
+				['Local PR review', 'Open `/diff` (`Ctrl-D` / `Ctrl/Cmd-D`) to review the net diff across the last turn or whole session, reject individual hunks cleanly, mark files reviewed, and submit PR-style inline line comments in one turn.'],
+				['Guided walkthroughs', 'Run `/tour` (`/walkthrough`) for a step-by-step architectural tour grounded in verified diff excerpts—off-history and cached by diff fingerprint so your prompt cache stays warm.'],
 				['Code intelligence', 'Integrates with language servers across 11 languages, tracks Cargo workspaces and shell file changes, and offers `lsp` for definitions, references, hover, project-wide renames, and `code_action` quickfixes.'],
 				['Symbol outlines', 'Use `index` (cached per file snapshot) to summarize a file or folder with tree-sitter, or `read` to inspect a specific symbol by name.']
 			]
@@ -35,6 +37,7 @@
 			name: 'Long tasks',
 			color: 'var(--color-sky)',
 			items: [
+				['Mid-flight steering', 'Start input with `!` while a turn runs (or toggle with `Tab`, `Ctrl-G` / `Ctrl+Enter`, or `/steer`) to course-correct at the next tool boundary without aborting or busting KV caches; plain `Enter` still queues your next turn.'],
 				['Live todo list', 'The model maintains a working checklist that stays visible across steps.'],
 				['Sub-agents', 'Built-in `explore` and `general` sub-agents scout or implement in isolated contexts and return concise reports, with optional per-agent `reasoning_effort`.'],
 				['Managed background jobs', 'Run dev servers and watchers via `shell` (`background: true`), blocking `wait_secs`, delta polls, and automatic process-tree cleanup.'],

@@ -102,6 +102,7 @@ Section: devel
 Priority: optional
 Homepage: $homepage
 Depends: ${shlibs:+$shlibs, }libwayland-client0, libx11-6, libx11-xcb1, libxcb1, libxcursor1, libxi6, libxkbcommon0, libxkbcommon-x11-0
+Recommends: zenity | xdg-desktop-portal-gtk | xdg-desktop-portal-gnome | xdg-desktop-portal-kde | xdg-desktop-portal-xapp | xdg-desktop-portal-wlr
 Description: $summary
  $description
 EOF
@@ -119,6 +120,7 @@ Summary: $summary
 License: Apache-2.0
 URL: $homepage
 Requires: libwayland-client.so.0()(64bit), libX11.so.6()(64bit), libX11-xcb.so.1()(64bit), libxcb.so.1()(64bit), libXcursor.so.1()(64bit), libXi.so.6()(64bit), libxkbcommon.so.0()(64bit), libxkbcommon-x11.so.0()(64bit)
+Recommends: (zenity or xdg-desktop-portal-gtk or xdg-desktop-portal-gnome or xdg-desktop-portal-kde)
 
 %description
 $description

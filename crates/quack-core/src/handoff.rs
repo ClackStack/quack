@@ -38,10 +38,11 @@ pub(crate) fn brief(
             Message::Assistant {
                 content,
                 tool_calls,
+                sealed,
                 ..
             } => {
                 if !content.trim().is_empty() {
-                    summary = crate::plan_reply::submitted(content)
+                    summary = crate::plan_reply::submitted(content, sealed.as_ref())
                         .map_or_else(|| content.trim(), |plan| plan.body);
                 }
                 asks.extend(

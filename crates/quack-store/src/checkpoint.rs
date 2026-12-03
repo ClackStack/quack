@@ -37,6 +37,9 @@ enum Line {
     Undo { call_id: String },
     /// A single checkpoint was restored.
     Restored { seq: u64 },
+    /// A partial revert updated the expected post-image hash for an active checkpoint,
+    /// keeping subsequent `/undo` and `/rewind` conflict-free while preserving `.pre`.
+    Rebased { seq: u64, hash: Option<u64> },
 }
 
 /// One file changed by one call.
@@ -199,10 +202,53 @@ impl Checkpoints {
                 }
                 Line::Undo { call_id } => out.retain(|c| &c.call_id != call_id),
                 Line::Restored { seq } => out.retain(|c| c.seq != *seq),
+                Line::Rebased { seq, hash } => {
+                    if let Some(c) = out.iter_mut().find(|c| c.seq == *seq) {
+                        c.after = *hash;
+                    }
+                }
             }
         }
         out.retain(|c| c.ok);
         out
+    }
+
+    /// Highest turn number ever recorded in this checkpoint manifest (0 when empty).
+    pub fn max_turn(&self) -> u64 {
+        read_lines(&self.dir)
+            .iter()
+            .filter_map(|l| match l {
+                Line::Pre { turn, .. } => Some(*turn),
+                _ => None,
+            })
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Read the exact saved pre-image bytes for checkpoint `seq`.
+    pub fn read_pre(&self, seq: u64) -> std::io::Result<Vec<u8>> {
+        std::fs::read(self.blob(seq))
+    }
+
+    /// FNV-1a hash of the bytes currently on disk at `path` (`None` if absent/unreadable).
+    pub fn hash_path(path: &Path) -> Option<u64> {
+        hash_file(path)
+    }
+
+    /// Mark checkpoint sequence numbers as restored (e.g. after reverting a file or its
+    /// last remaining hunk back to its pre-image).
+    pub fn mark_restored(&self, seqs: &[u64]) -> std::io::Result<()> {
+        for &seq in seqs {
+            self.append(&Line::Restored { seq })?;
+        }
+        Ok(())
+    }
+
+    /// Update the expected post-image hash for `seq` after a partial hunk revert so
+    /// subsequent `/undo` or `/rewind` does not flag the user's intentional revert as an
+    /// external conflict while still restoring the original pre-image.
+    pub fn rebase_post(&self, seq: u64, hash: Option<u64>) -> std::io::Result<()> {
+        self.append(&Line::Rebased { seq, hash })
     }
 
     /// The changes of the most recent call that changed files.

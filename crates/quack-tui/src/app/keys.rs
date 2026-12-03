@@ -12,6 +12,10 @@ impl App {
                 self.selection = None;
                 if let Some(form) = &mut self.hook_form {
                     form.paste(&text);
+                } else if let Some(diff) = &mut self.diff_review {
+                    diff.paste(&text);
+                } else if let Some(tour) = &mut self.tour_view {
+                    tour.paste(&text);
                 } else if let Some(p) = &mut self.prompt {
                     p.text
                         .push_str(text.lines().next().unwrap_or_default().trim());
@@ -34,24 +38,30 @@ impl App {
                 self.selection = None;
                 self.dirty = true;
             }
-            TermEvent::Mouse(m) if self.modal.is_none() && self.hook_form.is_none() => match m.kind
+            TermEvent::Mouse(m)
+                if self.modal.is_none()
+                    && self.hook_form.is_none()
+                    && self.diff_review.is_none()
+                    && self.tour_view.is_none() =>
             {
-                MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
-                    let up = m.kind == MouseEventKind::ScrollUp;
-                    let area = self.sidebar_view.get().area;
-                    if area.contains((m.column, m.row).into()) {
-                        self.scroll_sidebar(up, WHEEL_ROWS);
-                    } else if up {
-                        self.scroll_up(WHEEL_ROWS);
-                    } else {
-                        self.scroll_down(WHEEL_ROWS);
+                match m.kind {
+                    MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+                        let up = m.kind == MouseEventKind::ScrollUp;
+                        let area = self.sidebar_view.get().area;
+                        if area.contains((m.column, m.row).into()) {
+                            self.scroll_sidebar(up, WHEEL_ROWS);
+                        } else if up {
+                            self.scroll_up(WHEEL_ROWS);
+                        } else {
+                            self.scroll_down(WHEEL_ROWS);
+                        }
                     }
+                    MouseEventKind::Down(MouseButton::Left) => self.press(m.column, m.row),
+                    MouseEventKind::Drag(MouseButton::Left) => self.drag(m.column, m.row),
+                    MouseEventKind::Up(MouseButton::Left) => self.release(),
+                    _ => {}
                 }
-                MouseEventKind::Down(MouseButton::Left) => self.press(m.column, m.row),
-                MouseEventKind::Drag(MouseButton::Left) => self.drag(m.column, m.row),
-                MouseEventKind::Up(MouseButton::Left) => self.release(),
-                _ => {}
-            },
+            }
             _ => {}
         }
     }
@@ -180,6 +190,138 @@ impl App {
         (first + usize::from(y - area.y), col)
     }
 
+    pub(super) fn open_diff_review(
+        &mut self,
+        scope: quack_protocol::DiffScope,
+        jump: Option<(String, Option<usize>)>,
+    ) {
+        self.modal = None;
+        self.pending_diff_jump = jump;
+        let comments = std::mem::take(&mut self.review_comments);
+        let reviewed = std::mem::take(&mut self.reviewed_files);
+        self.diff_review = Some(DiffReview::open(scope, comments, reviewed));
+        self.ops.push(Op::GetNetDiff { scope });
+    }
+
+    pub(super) fn close_diff_review(&mut self) {
+        if let Some(diff) = self.diff_review.take() {
+            self.review_comments = diff.comments;
+            self.reviewed_files = diff.reviewed;
+        }
+        self.pending_diff_jump = None;
+    }
+
+    pub(super) fn on_diff_review_key(&mut self, key: KeyEvent) {
+        let Some(mut diff) = self.diff_review.take() else {
+            return;
+        };
+        let action = diff.on_key(key);
+        match action {
+            DiffAction::None => {
+                self.diff_review = Some(diff);
+            }
+            DiffAction::Close => {
+                self.review_comments = diff.comments;
+                self.reviewed_files = diff.reviewed;
+                self.pending_diff_jump = None;
+            }
+            DiffAction::RequestScope(scope) => {
+                self.diff_review = Some(diff);
+                self.ops.push(Op::GetNetDiff { scope });
+            }
+            DiffAction::RejectHunk {
+                scope,
+                path,
+                hunk_id,
+                expected_disk_hash,
+            } => {
+                self.diff_review = Some(diff);
+                self.ops.push(Op::RejectHunk {
+                    scope,
+                    path,
+                    hunk_id,
+                    expected_disk_hash,
+                });
+            }
+            DiffAction::RevertFile {
+                scope,
+                path,
+                expected_disk_hash,
+            } => {
+                self.diff_review = Some(diff);
+                self.ops.push(Op::RevertDiffFile {
+                    scope,
+                    path,
+                    expected_disk_hash,
+                });
+            }
+            DiffAction::SubmitReview { prompt } => {
+                self.review_comments.clear();
+                self.reviewed_files = diff.reviewed;
+                self.pending_diff_jump = None;
+                self.send(prompt, Vec::new());
+            }
+            DiffAction::OpenTour { scope } => {
+                self.review_comments = diff.comments;
+                self.reviewed_files = diff.reviewed;
+                self.pending_diff_jump = None;
+                let cmd = if scope == quack_protocol::DiffScope::Session {
+                    "/tour session"
+                } else {
+                    "/tour"
+                };
+                self.execute(cmd);
+            }
+        }
+    }
+
+    pub(super) fn open_tour(&mut self, scope: quack_protocol::DiffScope, regenerate: bool) {
+        self.modal = None;
+        self.close_diff_review();
+        self.tour_view = Some(TourView::open(scope));
+        self.ops.push(Op::StartTour { scope, regenerate });
+    }
+
+    pub(super) fn close_tour(&mut self) {
+        if let Some(tour) = self.tour_view.take()
+            && tour.is_generating()
+        {
+            self.ops.push(Op::CancelTour);
+        }
+    }
+
+    pub(super) fn on_tour_key(&mut self, key: KeyEvent) {
+        let Some(mut tour) = self.tour_view.take() else {
+            return;
+        };
+        match tour.on_key(key) {
+            TourAction::None => {
+                self.tour_view = Some(tour);
+            }
+            TourAction::Close { cancel_running } => {
+                if cancel_running {
+                    self.ops.push(Op::CancelTour);
+                }
+            }
+            TourAction::Start { scope, regenerate } => {
+                self.tour_view = Some(tour);
+                self.ops.push(Op::StartTour { scope, regenerate });
+            }
+            TourAction::OpenInDiff { scope, file, line } => {
+                if tour.is_generating() {
+                    self.ops.push(Op::CancelTour);
+                }
+                self.open_diff_review(scope, Some((file, line)));
+            }
+            TourAction::AskAboutStep { prompt } => {
+                if tour.is_generating() {
+                    self.ops.push(Op::CancelTour);
+                }
+                self.send(prompt, Vec::new());
+            }
+        }
+    }
+
     pub(super) fn open_hook_setup(&mut self, id: &str) {
         self.hook_request += 1;
         self.hook_inspect = Some(self.hook_request);
@@ -268,6 +410,10 @@ impl App {
     pub(super) fn focus(&self) -> Focus {
         if self.hook_form.is_some() {
             Focus::HookForm
+        } else if self.diff_review.is_some() {
+            Focus::DiffReview
+        } else if self.tour_view.is_some() {
+            Focus::TourView
         } else if self.approval.is_some() {
             Focus::Approval
         } else if self.asking.is_some() {
@@ -318,6 +464,8 @@ impl App {
         }
         match self.focus() {
             // These take every key; ones they don't use are swallowed.
+            Focus::DiffReview => self.on_diff_review_key(key),
+            Focus::TourView => self.on_tour_key(key),
             Focus::Approval => self.on_approval_key(key),
             Focus::Asking => self.on_asking_key(key),
             Focus::Prompt => self.on_prompt_key(key),
@@ -434,6 +582,12 @@ impl App {
                 self.input.insert('\n');
             }
             KeyCode::Char('j') if ctrl => self.input.insert('\n'),
+            KeyCode::Enter if ctrl && self.can_steer_input() && popup.is_empty() => {
+                self.submit_steer();
+            }
+            KeyCode::Char('g') if ctrl && self.can_steer_input() => {
+                self.submit_steer();
+            }
             KeyCode::Enter => {
                 let idx = self.popup_selected.min(popup.len().saturating_sub(1));
                 self.submit(popup.get(idx).cloned());
@@ -449,10 +603,15 @@ impl App {
                     } else {
                         self.input.set(&format!("/{} ", item.name));
                     }
+                } else if self.can_steer_input() {
+                    self.steer_mode = !self.steer_mode;
                 }
             }
             _ if self.scroll_key(key) => {}
             KeyCode::Char('t') if ctrl => self.toggle_reasoning(None),
+            KeyCode::Char('d') if ctrl => {
+                self.open_diff_review(quack_protocol::DiffScope::LastTurn, None)
+            }
             KeyCode::Up if !popup.is_empty() => {
                 self.popup_selected = self.popup_selected.saturating_sub(1);
             }
@@ -1010,6 +1169,14 @@ impl App {
         if self.modal.take().is_some() {
             return;
         }
+        if self.diff_review.is_some() {
+            self.close_diff_review();
+            return;
+        }
+        if self.tour_view.is_some() {
+            self.close_tour();
+            return;
+        }
         if self.approval.is_some() || self.asking.is_some() {
             self.approval = None;
             self.asking = None;
@@ -1084,7 +1251,55 @@ impl App {
             self.attachments = attachments;
             return self.execute(&text);
         }
+        if self.can_steer_input()
+            && attachments.is_empty()
+            && (self.steer_mode || text.trim_start().starts_with('!'))
+        {
+            let body = text
+                .trim_start()
+                .strip_prefix('!')
+                .map_or(text.as_str(), str::trim_start)
+                .trim();
+            if body.is_empty() {
+                self.note(
+                    "start input with '!' followed by a steering note (e.g. !edit v2 instead)"
+                        .into(),
+                );
+                return;
+            }
+            self.steer_mode = false;
+            self.send_steer(body.to_owned());
+            return;
+        }
         self.send(text, attachments);
+    }
+
+    pub(super) fn submit_steer(&mut self) {
+        let text = self.input.submit();
+        let body = text
+            .trim_start()
+            .strip_prefix('!')
+            .map_or(text.as_str(), str::trim_start)
+            .trim();
+        if body.is_empty() {
+            return;
+        }
+        if let Some(path) = &self.info.history_path {
+            let _ = quack_core::append_history(path, &text);
+        }
+        self.scroll.set(0);
+        self.steer_mode = false;
+        self.send_steer(body.to_owned());
+    }
+
+    pub(super) fn send_steer(&mut self, text: String) {
+        self.review = None;
+        self.startup_dismissed = true;
+        if self.turn_running {
+            self.ops.push(Op::Steer { text });
+        } else {
+            self.send(text, Vec::new());
+        }
     }
 
     pub(super) fn send(&mut self, text: String, attachments: Vec<Attachment>) {

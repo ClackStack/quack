@@ -27,12 +27,12 @@ fn sse_raw(chunks: &[String]) -> ResponseTemplate {
         .set_body_string(body + "data: [DONE]\n\n")
 }
 
-fn isolated_workspace(root: &Path, base_url: &str, api: &str) -> Loaded {
+fn isolated_workspace(root: &Path, provider: &str, config: &str) -> Loaded {
     let user = root.join("user");
     std::fs::create_dir_all(user.join("providers.d")).expect("mkdir providers.d");
     std::fs::write(
-        user.join("providers.d").join("mock.toml"),
-        format!("base_url = \"{base_url}/v1\"\napi = \"{api}\"\nmodels = [\"tiny\"]\n"),
+        user.join("providers.d").join(format!("{provider}.toml")),
+        config,
     )
     .expect("write mock provider");
     let mut vars: HashMap<String, OsString> = HashMap::new();
@@ -88,7 +88,11 @@ async fn typed_ops_approval_and_diff_flow_through_session_state() {
         .await;
 
     let tmp = tempfile::tempdir().expect("tempdir");
-    let loaded = isolated_workspace(tmp.path(), &server.uri(), "openai-chat");
+    let loaded = isolated_workspace(
+        tmp.path(),
+        "mock",
+        &format!("base_url = \"{}/v1\"\nmodels = [\"tiny\"]\n", server.uri()),
+    );
     let ws = loaded.dirs.workspace_root.clone();
     let loader: Loader = Arc::new(move |_| Ok(loaded.clone()));
     let registry = Registry::with_parts(loader, tmp.path().join("gui"));
@@ -210,13 +214,15 @@ async fn typed_ops_approval_and_diff_flow_through_session_state() {
     registry.close_all().await;
 }
 
-#[cfg(feature = "proto-openai-responses")]
+#[cfg(feature = "auth-chatgpt")]
 #[tokio::test]
-async fn responses_plan_stream_opens_gui_review_and_accepts_the_plan() {
+async fn chatgpt_sol_final_plan_opens_gui_review_and_can_be_accepted() {
+    use quack_providers::login::Credentials;
     use serde_json::json;
+    use wiremock::matchers::header_exists;
 
     let server = MockServer::start().await;
-    let commentary = "Here's what I suggest.";
+    let commentary = "I checked the `docs directory.";
     let plan = "<proposed_plan>\n1. Add an example.\n2. Check the docs.</proposed_plan>";
     let message = |phase: &str, text: &str| {
         json!({"type":"message", "role":"assistant", "phase":phase,
@@ -236,6 +242,8 @@ async fn responses_plan_stream_opens_gui_review_and_accepts_the_plan() {
     ];
     Mock::given(method("POST"))
         .and(path("/v1/responses"))
+        .and(header_exists("authorization"))
+        .and(body_string_contains(r#""model":"gpt-6.2-sol""#))
         .and(body_string_contains("Propose the docs change"))
         .respond_with(sse_raw(&events.map(|event| event.to_string())))
         .up_to_n_times(1)
@@ -243,6 +251,7 @@ async fn responses_plan_stream_opens_gui_review_and_accepts_the_plan() {
         .await;
     Mock::given(method("POST"))
         .and(path("/v1/responses"))
+        .and(header_exists("authorization"))
         .and(body_string_contains("Carry out the plan above."))
         .respond_with(sse_raw(&[
             json!({"type":"response.output_text.delta", "delta":"Done."}).to_string(),
@@ -254,7 +263,32 @@ async fn responses_plan_stream_opens_gui_review_and_accepts_the_plan() {
         .await;
 
     let tmp = tempfile::tempdir().expect("tempdir");
-    let mut loaded = isolated_workspace(tmp.path(), &server.uri(), "openai-responses");
+    let auth_dir = tmp.path().join("data").join("auth");
+    std::fs::create_dir_all(&auth_dir).expect("create auth dir");
+    let credentials = Credentials {
+        client_id: "fixture-client".into(),
+        access_token: "fixture-access".into(),
+        refresh_token: "fixture-refresh".into(),
+        expires_at: u64::MAX,
+        scopes: vec!["chatgpt.tokens.use.direct".into()],
+        ..Credentials::default()
+    };
+    std::fs::write(
+        auth_dir.join("chatgpt.json"),
+        serde_json::to_vec(&credentials).expect("serialize mock credentials"),
+    )
+    .expect("save mock credentials");
+    let mut loaded = isolated_workspace(
+        tmp.path(),
+        "chatgpt",
+        &format!(
+            "api = \"openai-responses\"\nbase_url = \"{0}/v1\"\n\
+             auth = {{ type = \"chatgpt\", issuer = \"{0}\" }}\n\
+             models = [{{ id = \"gpt-6.2-sol\", alias = \"sol\" }}]\n",
+            server.uri()
+        ),
+    );
+    loaded.settings.model.default = "chatgpt/sol".into();
     loaded.settings.permissions.work_mode = WorkMode::Plan;
     let ws = loaded.dirs.workspace_root.clone();
     let loader: Loader = Arc::new(move |_| Ok(loaded.clone()));
@@ -283,7 +317,10 @@ async fn responses_plan_stream_opens_gui_review_and_accepts_the_plan() {
     complete_turn(&mut rx, &mut session).await;
 
     assert!(!session.is_busy());
-    assert!(session.plan_review.is_some(), "GUI must offer plan review");
+    assert!(
+        session.plan_review.is_some(),
+        "Markdown in a commentary item must not hide the plan in the final answer"
+    );
     assert_eq!(describe_job(&session).status_label, "Plan ready");
     let display = format!("{commentary}\n\n1. Add an example.\n2. Check the docs.");
     assert!(session.items.iter().any(|item| matches!(
@@ -313,10 +350,24 @@ async fn responses_plan_stream_opens_gui_review_and_accepts_the_plan() {
     complete_turn(&mut rx, &mut session).await;
     assert_eq!(session.work_mode, WorkMode::Edit);
     assert!(session.plan_review.is_none());
+    let requests = server.received_requests().await.expect("requests");
+    let followup = requests
+        .iter()
+        .find(|req| String::from_utf8_lossy(&req.body).contains("Carry out the plan above."))
+        .expect("implementation request");
+    let body: serde_json::Value = serde_json::from_slice(&followup.body).expect("request JSON");
+    let input = body["input"].as_array().expect("Responses input");
+    for (phase, text) in [("commentary", commentary), ("final_answer", plan)] {
+        assert!(
+            input
+                .iter()
+                .any(|item| item["phase"] == phase && item["content"] == text)
+        );
+    }
     registry.close_all().await;
 }
 
-#[cfg(feature = "proto-openai-responses")]
+#[cfg(feature = "auth-chatgpt")]
 async fn complete_turn(
     rx: &mut tokio::sync::mpsc::UnboundedReceiver<TabMessage>,
     session: &mut SessionState,

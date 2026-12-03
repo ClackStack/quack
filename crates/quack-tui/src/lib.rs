@@ -8,6 +8,7 @@ mod app;
 mod charts;
 mod clipboard;
 mod commands;
+mod diff_review;
 mod fuzzy;
 mod highlight;
 mod hook_form;
@@ -17,6 +18,7 @@ mod modal;
 mod select;
 mod sidebar;
 mod theme;
+mod tour_view;
 mod ui;
 mod wrap;
 

@@ -133,6 +133,19 @@ pub(crate) fn draw(f: &mut Frame<'_>, app: &App) {
         modal.draw(f, &app.theme, &app.glyphs);
     }
     draw_prompt(f, app);
+    if let Some(diff) = &app.diff_review {
+        diff.draw(f, &app.theme, &app.glyphs, app.info.ui.ascii);
+    }
+    if let Some(tour) = &app.tour_view {
+        tour.draw(
+            f,
+            &app.theme,
+            &app.glyphs,
+            app.info.ui.ascii,
+            app.spinner(),
+            &app.highlights,
+        );
+    }
     if let Some(form) = &app.hook_form {
         form.draw(f, &app.theme, &app.glyphs, app.info.ui.ascii);
     }
@@ -2016,6 +2029,7 @@ mod tests {
         app.on_engine(Event::TurnComplete {
             turn: TurnId(1),
             usage: Usage::default(),
+            diff_summary: None,
         });
         let s = render(&app, 100, 30);
         assert!(
@@ -2028,21 +2042,23 @@ mod tests {
 
         app.on_engine(Event::TurnStarted { turn: TurnId(2) });
         app.on_engine(Event::AssistantDelta {
-            text: "Here's what I suggest.<proposed_".into(),
+            text: "I checked the `docs directory.".into(),
         });
         app.on_engine(Event::AssistantDelta {
-            text: "plan>\nAdd an option to disable caching.</proposed_plan>".into(),
+            text: "<proposed_plan>\nAdd an option to disable caching.</proposed_plan>".into(),
         });
         app.on_engine(Event::AssistantRewrite {
-            text: "Here's what I suggest.\n\nAdd an option to disable caching.".into(),
+            text: "I checked the `docs directory.\n\nAdd an option to disable caching.".into(),
         });
         app.on_engine(Event::PlanSubmitted { turn: TurnId(2) });
         assert!(!render(&app, 100, 30).contains("Ready to carry out this plan?"));
         app.on_engine(Event::TurnComplete {
             turn: TurnId(2),
             usage: Usage::default(),
+            diff_summary: None,
         });
         let s = render(&app, 100, 30);
+        assert!(s.contains("I checked the `docs directory."), "{s}");
         assert!(s.contains("Add an option to disable caching."), "{s}");
         assert!(!s.contains("proposed_plan"), "{s}");
         let (_, after_title) = s.split_once("Ready to carry out this plan?").expect(&s);
@@ -2082,6 +2098,7 @@ mod tests {
                 cache_write_tokens: None,
                 reasoning_tokens: None,
             },
+            diff_summary: None,
         });
         let Some(Entry::TurnSummary(s)) = app.transcript.last() else {
             panic!("no summary: {:?}", app.transcript);

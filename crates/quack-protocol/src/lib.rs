@@ -8,12 +8,14 @@ mod hooks;
 mod ids;
 pub mod image;
 mod modes;
+mod review;
 mod startup;
 
 pub use hooks::*;
 pub use ids::{CallId, CheckpointId, EventIndex, ModelId, ProviderId, SessionId, TurnId};
 pub use image::Image;
 pub use modes::{ApprovalPolicy, PermissionMode, WorkMode};
+pub use review::*;
 pub use startup::{LoadState, Subsystem};
 
 use std::collections::BTreeMap;
@@ -28,6 +30,11 @@ pub enum Op {
         items: Vec<InputItem>,
         #[serde(default)]
         overrides: TurnOverrides,
+    },
+    /// Inject a steering message into the active turn at the next safe tool-result
+    /// boundary without aborting. If no turn is running, runs as a normal user turn.
+    Steer {
+        text: String,
     },
     Interrupt,
     ApprovalResponse {
@@ -379,6 +386,39 @@ pub enum Op {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         server_id: Option<String>,
     },
+    /// Compute the net diff of agent-modified files for `scope`; answered with `Event::NetDiff`.
+    GetNetDiff {
+        #[serde(default)]
+        scope: DiffScope,
+    },
+    /// Safely revert a single hunk in a file from the current net diff; answered with an
+    /// updated `Event::NetDiff` (or `Event::Warning` if stale/running).
+    RejectHunk {
+        #[serde(default)]
+        scope: DiffScope,
+        path: String,
+        hunk_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_disk_hash: Option<u64>,
+    },
+    /// Revert an entire file back to its earliest pre-image in `scope`; answered with an
+    /// updated `Event::NetDiff`.
+    RevertDiffFile {
+        #[serde(default)]
+        scope: DiffScope,
+        path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_disk_hash: Option<u64>,
+    },
+    /// Generate (or return cached) Guided Walkthrough over the net diff (`/tour`).
+    StartTour {
+        #[serde(default)]
+        scope: DiffScope,
+        #[serde(default)]
+        regenerate: bool,
+    },
+    /// Cancel an in-progress Guided Walkthrough generation.
+    CancelTour,
     Shutdown,
 }
 
@@ -521,6 +561,16 @@ pub enum Event {
     TurnQueued {
         waiting_for: String,
     },
+    /// A mid-turn steer was accepted and will be injected at the next tool boundary.
+    SteerQueued {
+        turn: TurnId,
+        text: String,
+    },
+    /// A mid-turn steer was injected into the running turn's history.
+    SteerApplied {
+        turn: TurnId,
+        text: String,
+    },
     AssistantDelta {
         text: String,
     },
@@ -572,6 +622,9 @@ pub enum Event {
     TurnComplete {
         turn: TurnId,
         usage: Usage,
+        /// Net file changes made during this turn, when any files were modified.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        diff_summary: Option<DiffSummary>,
     },
     TurnAborted {
         turn: TurnId,
@@ -695,6 +748,14 @@ pub enum Event {
     FilesRestored {
         restored: Vec<String>,
         conflicts: Vec<String>,
+    },
+    /// Net diff of files changed in the requested scope (`Op::GetNetDiff` / `RejectHunk`).
+    NetDiff {
+        report: Box<NetDiffReport>,
+    },
+    /// Incremental or completed Guided Walkthrough (`/tour`).
+    TourUpdated {
+        report: Box<TourReport>,
     },
     /// The session's permission mode, e.g. `ask` or `plan`.
     PermissionMode {
@@ -1342,6 +1403,10 @@ pub enum ReplayItem {
     User {
         text: String,
     },
+    /// A mid-turn steering message injected during a running turn.
+    Steer {
+        text: String,
+    },
     Assistant {
         text: String,
     },
@@ -1836,6 +1901,32 @@ mod tests {
                 text: "thinking".into(),
             }),
             r#"{"kind":"reasoning","text":"thinking"}"#
+        );
+        assert_eq!(
+            wire_json(&ReplayItem::Steer {
+                text: "edit v2 instead".into(),
+            }),
+            r#"{"kind":"steer","text":"edit v2 instead"}"#
+        );
+        assert_eq!(
+            wire_json(&Op::Steer {
+                text: "edit v2 instead".into(),
+            }),
+            r#"{"op":"steer","text":"edit v2 instead"}"#
+        );
+        assert_eq!(
+            wire_json(&Event::SteerQueued {
+                turn: TurnId(2),
+                text: "edit v2 instead".into(),
+            }),
+            r#"{"event":"steer_queued","turn":2,"text":"edit v2 instead"}"#
+        );
+        assert_eq!(
+            wire_json(&Event::SteerApplied {
+                turn: TurnId(2),
+                text: "edit v2 instead".into(),
+            }),
+            r#"{"event":"steer_applied","turn":2,"text":"edit v2 instead"}"#
         );
 
         assert_eq!(

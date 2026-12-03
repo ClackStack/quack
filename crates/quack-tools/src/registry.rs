@@ -167,6 +167,17 @@ impl ReadTracker {
         }
     }
 
+    /// Drop any recorded read stamp or hashline views for `path` (e.g. after the user
+    /// rejected a hunk or reverted a file) so the model must re-read before editing.
+    pub fn invalidate(&self, path: &Path) {
+        if let Ok(mut seen) = self.seen.lock() {
+            seen.remove(path);
+        }
+        if let Ok(mut views) = self.views.lock() {
+            views.remove(path);
+        }
+    }
+
     /// True when the file changed on disk since the model last read or wrote it.
     pub fn is_stale(&self, path: &Path) -> bool {
         let Ok(seen) = self.seen.lock() else {

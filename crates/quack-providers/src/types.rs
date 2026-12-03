@@ -121,6 +121,41 @@ pub struct Sealed {
     pub items: Vec<serde_json::Value>,
 }
 
+impl Sealed {
+    /// Locate the final answer in the streamed text when Responses preserved message phases.
+    /// An empty range means the response ended with only commentary; `None` means there is
+    /// no usable phase layout. Check the whole layout before using its byte offsets.
+    pub fn final_answer_range(&self, content: &str) -> Option<std::ops::Range<usize>> {
+        let mut remaining = content;
+        let mut answer = None;
+        let mut unlabelled_answer = None;
+        let mut commentary = false;
+        for item in &self.items {
+            if item["type"] != "message" {
+                continue;
+            }
+            let start = content.len() - remaining.len();
+            remaining = remaining.strip_prefix(item["text"].as_str()?)?;
+            let end = content.len() - remaining.len();
+            match item["phase"].as_str() {
+                Some("final_answer") => answer = Some(start..end),
+                Some("commentary") => {
+                    commentary = true;
+                    unlabelled_answer = None;
+                }
+                _ if commentary => unlabelled_answer = Some(start..end),
+                _ => {}
+            }
+        }
+        if !remaining.is_empty() {
+            return None;
+        }
+        answer
+            .or(unlabelled_answer)
+            .or_else(|| commentary.then_some(content.len()..content.len()))
+    }
+}
+
 /// A short stable hash of a request's system prompt and tools (FNV-1a, hex).
 pub fn fingerprint(req: &ChatRequest) -> String {
     fingerprint_with(req, &[])

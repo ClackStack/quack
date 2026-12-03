@@ -1,5 +1,9 @@
 //! The Plan-mode submission format, independent of the provider's wire protocol.
 
+use std::ops::Range;
+
+use quack_providers::Sealed;
+
 pub(crate) const GUIDANCE: &str = "Use the planning steps above only when the user wants a plan \
     or asks for work that needs one. If the user only asks for information, answer normally and \
     stay in Plan mode. Do not create a checklist or submit a plan for an ordinary answer, a \
@@ -34,13 +38,44 @@ impl Submission<'_> {
     }
 }
 
-pub(crate) fn submitted(text: &str) -> Option<Submission<'_>> {
-    let mut offset = 0;
+pub(crate) fn submitted<'a>(text: &'a str, sealed: Option<&Sealed>) -> Option<Submission<'a>> {
+    submitted_in(text, answer_range(text, sealed))
+}
+
+/// Older logs may not say whether a reply was submitted. Treat an outer pair of tags
+/// on their own lines as display markup only, not as evidence of a submission.
+pub(crate) fn historical<'a>(text: &'a str, sealed: Option<&Sealed>) -> Option<Submission<'a>> {
+    let range = answer_range(text, sealed);
+    let whole = 0..text.len();
+    if range != whole && standalone_wrapper(&text[range.clone()]) {
+        return submitted_in(text, range);
+    }
+    if standalone_wrapper(text) {
+        return submitted_in(text, whole);
+    }
+    None
+}
+
+fn standalone_wrapper(text: &str) -> bool {
+    let mut lines = text.lines().filter(|line| !line.trim().is_empty());
+    lines.next().map(str::trim_end) == Some(OPEN)
+        && lines.next_back().map(str::trim_end) == Some(CLOSE)
+}
+
+fn answer_range(text: &str, sealed: Option<&Sealed>) -> Range<usize> {
+    // A progress update is a separate message, not Markdown surrounding the final answer.
+    sealed
+        .and_then(|sealed| sealed.final_answer_range(text))
+        .unwrap_or(0..text.len())
+}
+
+fn submitted_in(text: &str, range: Range<usize>) -> Option<Submission<'_>> {
+    let mut offset = range.start;
     let mut opening = None;
     let mut plan = None;
     let mut fence = None;
     let mut inline_ticks = 0;
-    for raw in text.split_inclusive('\n') {
+    for raw in text[range].split_inclusive('\n') {
         let start = offset;
         offset += raw.len();
         let line = raw.trim_start_matches(' ');
@@ -138,7 +173,21 @@ fn markers<'a>(
 
 #[cfg(test)]
 mod tests {
-    use super::submitted;
+    use super::{Sealed, Submission};
+    use serde_json::{Value, json};
+
+    fn submitted(text: &str) -> Option<Submission<'_>> {
+        super::submitted(text, None)
+    }
+
+    fn sealed(items: Vec<Value>) -> Sealed {
+        Sealed {
+            provider: "mock".into(),
+            model: "test".into(),
+            fingerprint: String::new(),
+            items,
+        }
+    }
 
     #[test]
     fn requires_one_complete_nonempty_plan() {
@@ -205,5 +254,63 @@ mod tests {
             plan.display(),
             "I recommend this.\n\nUse `make test`.\n\nReady?"
         );
+    }
+
+    #[test]
+    fn a_completed_final_answer_has_its_own_markdown_context() {
+        let commentary = "I checked résumé `docs.";
+        let answer = "<proposed_plan>Update the docs.</proposed_plan>";
+        let layout = sealed(vec![
+            json!({"type":"message", "phase":"commentary", "text":commentary}),
+            json!({"type":"message", "phase":"final_answer", "text":answer}),
+        ]);
+        let text = format!("{commentary}{answer}");
+        let plan = super::submitted(&text, Some(&layout)).expect("independent final item");
+        assert_eq!(plan.body, "Update the docs.");
+        assert_eq!(plan.display(), format!("{commentary}\n\nUpdate the docs."));
+    }
+
+    #[test]
+    fn historical_rendering_requires_a_complete_standalone_wrapper() {
+        let text = "<proposed_plan>\r\n**Update the docs.**\r\n</proposed_plan>";
+        assert_eq!(
+            super::historical(text, None).map(|plan| plan.display()),
+            Some("**Update the docs.**".into())
+        );
+        for text in [
+            "<proposed_plan>Update the docs.</proposed_plan>",
+            "Here is an example:\n<proposed_plan>\nExample\n</proposed_plan>",
+            "```xml\n<proposed_plan>\nExample\n</proposed_plan>\n```",
+            "> <proposed_plan>\n> Example\n> </proposed_plan>",
+            "<proposed_plan>\nIncomplete",
+            "<proposed_plan>\n\n</proposed_plan>",
+            "<proposed_plan>\nOne\n</proposed_plan>\n<proposed_plan>\nTwo\n</proposed_plan>",
+        ] {
+            assert!(super::historical(text, None).is_none(), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_draft_in_a_commentary_item_is_not_a_submission() {
+        let draft = "<proposed_plan>Edit the docs.</proposed_plan>";
+        let answer = "No changes are needed.";
+        let commentary = json!({"type":"message", "phase":"commentary", "text":draft});
+        assert!(super::submitted(draft, Some(&sealed(vec![commentary.clone()]))).is_none());
+        let layout = sealed(vec![
+            commentary,
+            json!({"type":"message", "phase":"final_answer", "text":answer}),
+        ]);
+        assert!(super::submitted(&format!("{draft}{answer}"), Some(&layout)).is_none());
+    }
+
+    #[test]
+    fn historical_rendering_does_not_require_a_final_answer_phase() {
+        let draft = "<proposed_plan>\nUpdate the docs.\n</proposed_plan>";
+        let layout = sealed(vec![
+            json!({"type":"message", "phase":"commentary", "text":draft}),
+        ]);
+        assert!(super::submitted(draft, Some(&layout)).is_none());
+        let plan = super::historical(draft, Some(&layout)).expect("standalone display markup");
+        assert_eq!(plan.body, "Update the docs.");
     }
 }

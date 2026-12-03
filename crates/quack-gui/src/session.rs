@@ -8,10 +8,11 @@ use std::time::Instant;
 use iced::widget::text_editor;
 use quack_protocol::{
     ApprovalPolicy, ApprovalRequest, CallId, CommandInfo, CompatFolder, ContextReport,
-    DetectedServer, DoctorCheck, EgressEntry, EgressStats, Event, HookSetupInfo, InstructionFile,
-    LspDiagnosticItem, LspServerInfo, McpServerInfo, MemoryNote, ProfileInfo, ProviderConnection,
-    ProviderModels, Question, ReplayItem, RewindPoint, ServiceInfo, SessionSummary, SkillInfo,
-    StatsReport, ToolProbeReport, TurnId, Usage, WorkMode,
+    DetectedServer, DiffScope, DiffSummary, DoctorCheck, EgressEntry, EgressStats, Event,
+    HookSetupInfo, InstructionFile, LspDiagnosticItem, LspServerInfo, McpServerInfo, MemoryNote,
+    NetDiffReport, ProfileInfo, ProviderConnection, ProviderModels, Question, ReplayItem,
+    RewindPoint, ServiceInfo, SessionSummary, SkillInfo, StatsReport, ToolProbeReport, TourReport,
+    TurnId, Usage, WorkMode,
 };
 
 use crate::domain::{
@@ -30,6 +31,10 @@ pub enum TranscriptItem {
         text: String,
         files: Vec<String>,
         images: Vec<String>,
+    },
+    Steer {
+        id: u64,
+        text: String,
     },
     Assistant {
         id: u64,
@@ -73,6 +78,7 @@ pub enum TranscriptItem {
     TurnSummary {
         id: u64,
         text: String,
+        diff_summary: Option<DiffSummary>,
     },
 }
 
@@ -283,7 +289,22 @@ pub struct SessionState {
     pub turn_tools_count: u32,
     pub queued_reason: Option<String>,
     queued_prompts: VecDeque<SubmittedPrompt>,
+    /// User toggled composer into mid-turn steer mode (`Tab` or toggle pill while busy).
+    pub steer_mode: bool,
+    /// Steer notes accepted by the engine and waiting for the next tool boundary.
+    pub pending_steers: Vec<String>,
     pub last_usage: Option<Usage>,
+
+    // Net-diff PR review state
+    pub net_diff: Option<NetDiffReport>,
+    pub net_diff_loading: bool,
+    pub net_diff_scope: DiffScope,
+    pub reviewed_files: HashSet<String>,
+    pub review_comments: Vec<crate::messages::ReviewCommentItem>,
+    pub next_review_comment_id: u64,
+
+    // Guided Walkthrough (`/tour`) state
+    pub tour: Option<TourReport>,
 
     // Composer draft & attachments
     pub draft: text_editor::Content,
@@ -446,7 +467,16 @@ impl SessionState {
             turn_tools_count: 0,
             queued_reason: None,
             queued_prompts: VecDeque::new(),
+            steer_mode: false,
+            pending_steers: Vec::new(),
             last_usage: None,
+            net_diff: None,
+            net_diff_loading: false,
+            net_diff_scope: DiffScope::LastTurn,
+            reviewed_files: HashSet::new(),
+            review_comments: Vec::new(),
+            next_review_comment_id: 1,
+            tour: None,
             draft: text_editor::Content::new(),
             attached_files: Vec::new(),
             attached_images: Vec::new(),
@@ -622,6 +652,8 @@ impl SessionState {
     pub fn cancel_queued_prompts(&mut self) {
         self.queued_prompts.clear();
         self.queued_reason = None;
+        self.steer_mode = false;
+        self.pending_steers.clear();
     }
 
     pub fn push_user_message(&mut self, text: String, files: Vec<String>, images: Vec<String>) {
@@ -887,6 +919,16 @@ impl SessionState {
                 self.queued_reason = Some(waiting_for.clone());
                 outcome.scroll_to_end = true;
             }
+            Event::SteerQueued { text, .. } => {
+                self.pending_steers.push(text);
+                outcome.scroll_to_end = true;
+            }
+            Event::SteerApplied { text, .. } => {
+                self.pending_steers.clear();
+                let id = self.alloc_id();
+                self.items.push(TranscriptItem::Steer { id, text });
+                outcome.scroll_to_end = true;
+            }
             Event::AssistantDelta { text } => {
                 self.streaming = true;
                 self.turn_pending = false;
@@ -1066,7 +1108,11 @@ impl SessionState {
                 outcome.attention = Some("Turn paused at the step limit");
                 outcome.scroll_to_end = true;
             }
-            Event::TurnComplete { turn, usage } => {
+            Event::TurnComplete {
+                turn,
+                usage,
+                diff_summary,
+            } => {
                 if self
                     .plan_turn
                     .as_ref()
@@ -1079,6 +1125,8 @@ impl SessionState {
                 self.streaming = false;
                 self.turn_pending = false;
                 self.queued_reason = None;
+                self.steer_mode = false;
+                self.pending_steers.clear();
                 self.approval = None;
                 self.questions = None;
                 self.step_limit = None;
@@ -1102,7 +1150,11 @@ impl SessionState {
                     .take()
                     .map(|t| t.elapsed().as_millis() as u64);
                 let tools_used = std::mem::take(&mut self.turn_tools_count);
-                if tools_used > 0 || usage.prompt_tokens > 0 || usage.completion_tokens > 0 {
+                if tools_used > 0
+                    || usage.prompt_tokens > 0
+                    || usage.completion_tokens > 0
+                    || diff_summary.is_some()
+                {
                     let mut parts = Vec::new();
                     if tools_used > 0 {
                         parts.push(format!(
@@ -1134,6 +1186,7 @@ impl SessionState {
                     self.items.push(TranscriptItem::TurnSummary {
                         id,
                         text: parts.join(" · "),
+                        diff_summary,
                     });
                 }
                 outcome.refresh_inspectors = true;
@@ -1154,6 +1207,8 @@ impl SessionState {
                 self.turn_started_at = None;
                 self.turn_tools_count = 0;
                 self.queued_reason = None;
+                self.steer_mode = false;
+                self.pending_steers.clear();
                 self.approval = None;
                 self.questions = None;
                 self.step_limit = None;
@@ -1569,6 +1624,14 @@ impl SessionState {
                 outcome.refresh_inspectors = true;
                 outcome.focus_composer = true;
             }
+            Event::NetDiff { report } => {
+                self.net_diff_loading = false;
+                self.net_diff_scope = report.scope;
+                self.net_diff = Some(*report);
+            }
+            Event::TourUpdated { report } => {
+                self.tour = Some(*report);
+            }
             Event::FilesRestored {
                 restored,
                 conflicts,
@@ -1780,6 +1843,13 @@ impl SessionState {
         self.turn_started_at = None;
         self.turn_tools_count = 0;
         self.queued_reason = None;
+        self.steer_mode = false;
+        self.pending_steers.clear();
+        self.net_diff = None;
+        self.net_diff_loading = false;
+        self.reviewed_files.clear();
+        self.review_comments.clear();
+        self.tour = None;
         self.restore_conflicts.clear();
         self.pending_restore = None;
     }
@@ -1871,6 +1941,10 @@ impl SessionState {
                     files: Vec::new(),
                     images: Vec::new(),
                 });
+            }
+            ReplayItem::Steer { text } => {
+                let id = self.alloc_id();
+                self.items.push(TranscriptItem::Steer { id, text });
             }
             ReplayItem::Assistant { text } => {
                 let id = self.alloc_id();
@@ -2143,6 +2217,7 @@ mod tests {
             Event::TurnComplete {
                 turn,
                 usage: Usage::default(),
+                diff_summary: None,
             },
         );
     }
@@ -2200,6 +2275,7 @@ mod tests {
             Event::TurnComplete {
                 turn: TurnId(1),
                 usage: Usage::default(),
+                diff_summary: None,
             },
         );
         emit(&mut s, Event::UserTurnStarting);
@@ -2351,14 +2427,64 @@ mod tests {
         let turn = TurnId(2);
         emit(&mut session, Event::TurnStarted { turn });
         emit(&mut session, Event::PlanSubmitted { turn });
+        let plan = "Raise the timeout to **5 minutes**.\n\n1. Change the default.";
         emit(
             &mut session,
             Event::SessionResumed {
                 session: test_session_info("resumed"),
-                items: Vec::new().into(),
+                items: vec![ReplayItem::Assistant { text: plan.into() }].into(),
             },
         );
         complete_turn(&mut session, turn);
         assert!(session.plan_review.is_none());
+        assert!(session.items.iter().any(|item| matches!(
+            item, TranscriptItem::Assistant { text, streaming: false, .. } if text == plan
+        )));
+    }
+
+    #[test]
+    fn steer_events_and_replay_render_distinct_steer_items() {
+        let mut session = plan_session();
+        let turn = TurnId(1);
+        emit(&mut session, Event::TurnStarted { turn });
+        emit(
+            &mut session,
+            Event::SteerQueued {
+                turn,
+                text: "switch to v2".into(),
+            },
+        );
+        assert_eq!(session.pending_steers, vec!["switch to v2"]);
+
+        emit(
+            &mut session,
+            Event::SteerApplied {
+                turn,
+                text: "switch to v2".into(),
+            },
+        );
+        assert!(session.pending_steers.is_empty());
+        assert!(session.items.iter().any(
+            |item| matches!(item, TranscriptItem::Steer { text, .. } if text == "switch to v2")
+        ));
+
+        emit(
+            &mut session,
+            Event::SessionResumed {
+                session: test_session_info("resumed-steer"),
+                items: vec![
+                    ReplayItem::User {
+                        text: "fix it".into(),
+                    },
+                    ReplayItem::Steer {
+                        text: "switch to v2".into(),
+                    },
+                ]
+                .into(),
+            },
+        );
+        assert!(session.items.iter().any(
+            |item| matches!(item, TranscriptItem::Steer { text, .. } if text == "switch to v2")
+        ));
     }
 }

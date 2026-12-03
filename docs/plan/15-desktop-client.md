@@ -8,10 +8,11 @@ Decision (2026-11-29): the Iced app is `quack-gui`, the only desktop client. It 
 
 | Piece | Where | Responsibility |
 |---|---|---|
-| Window | `crates/quack-gui/src/main.rs` | Recover login-shell `PATH`, embed fonts and artwork, and start the Iced application |
+| Window & startup | `crates/quack-gui/src/main.rs`, `desktop/display.rs`, `desktop/logging.rs` | Recover login-shell `PATH`, validate Linux display availability, apply WSLg-safe defaults (`tiny-skia` + X11 unless overridden), write `quack-gui.log`, embed fonts and artwork, and start Iced |
 | App | `app.rs`, `session.rs`, `views/` | Apply GUI messages and engine events, update session state, and render the Field Guide interface |
 | Bridge | `bridge.rs`, `registry.rs`, `coalesce.rs`, `appinfo.rs` | Send typed `Op`s and receive `Event`s over in-process channels; one engine per workspace, with workspace reservations across startup and shutdown, a 16 ms delta coalescer, and static config snapshots |
 | Desktop state | `desktop.rs`, `tabs.rs`, `recent.rs` | Forward launches through a per-user file lock and local mailbox, merge launch targets with restored tabs, and remember recent folders, window geometry, theme, zoom, and model speeds |
+| Native dialogs | `desktop/dialog.rs` | Run `rfd` file/folder pickers; on Linux/BSD probe `org.freedesktop.portal.FileChooser` first, then fall back to `zenity` or `kdialog` and surface an actionable notice if none is installed |
 | Desktop notifications | `desktop/notification.rs` | Send text notifications over the Linux session bus, through macOS Notification Center, or via Windows WinRT; no WebView or Tauri dependencies |
 
 The registry shuts down engines on tab close and app quit. Startup, shutdown, and engine I/O run outside the registry map lock so other workspaces stay responsive. The GUI uses the same trust rules, egress gate, sandbox policies, and on-disk `defaults/` as the TUI. Fonts and artwork load from bytes embedded in the binary, not from the network.
@@ -24,6 +25,7 @@ The registry shuts down engines on tab close and app quit. Startup, shutdown, an
 - The Context rail shows MCP usage beside Skills. Used servers stay visible for the session, even if removed from configuration. **Show unused** reveals the other servers. Usage follows the current session in each tab; connection status and controls are in Settings.
 - The command palette (`Ctrl-K` / `Cmd-K`) runs slash commands and switches workspaces. Settings provides provider setup, project trust, typed config controls, MCP editing and OAuth, schema-driven hook setup and live checks, and manual version checks. Inspectors cover context, usage, sub-agent output, LSP diagnostics, profiles, instructions, diffs, and the network boundary. Background jobs request OS notifications for decisions, errors and completed turns.
 - Iced provides window position and drag-and-drop on supported backends. Its current Wayland backend exposes neither window position nor file-drop events. The composer also provides an attachment picker.
+- Under WSL2/WSLg, `quack-gui` automatically defaults to `ICED_BACKEND=tiny-skia` and X11 (`DISPLAY`) when neither `ICED_BACKEND` nor `WGPU_BACKEND` is explicitly set, avoiding Mesa EGL/Zink stalls while keeping X11 window position and drag-and-drop (`QUACK_GUI_WAYLAND=1` keeps Wayland; `QUACK_GUI_WSL_DEFAULTS=0` disables all WSL overrides). When no XDG portal is running, file and folder dialogs fall back to `zenity` or `kdialog`, or report what to install and focus the manual path input on the welcome screen.
 
 ## CI and release
 

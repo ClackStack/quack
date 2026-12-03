@@ -208,6 +208,13 @@ fn nested(config: &Loaded, setup: &Setup, history: &[Message]) -> Arc<Nested> {
 }
 
 #[derive(Debug)]
+struct RunningTurn {
+    turn: TurnId,
+    cancel: CancellationToken,
+    steer_tx: Option<mpsc::UnboundedSender<String>>,
+}
+
+#[derive(Debug)]
 pub struct Engine {
     config: Arc<Loaded>,
     config_tx: watch::Sender<Arc<Loaded>>,
@@ -225,7 +232,7 @@ pub struct Engine {
     convo: Option<Conversation>,
     next_turn: u64,
     queued: VecDeque<Queued>,
-    running: Option<(TurnId, CancellationToken)>,
+    running: Option<RunningTurn>,
     approvals: Approvals,
     questions: Questions,
     continues: turn::Continues,
@@ -279,6 +286,11 @@ pub struct Engine {
     sign_in: Option<JoinHandle<()>>,
     hook_tasks: JoinSet<()>,
     hook_checks: BTreeMap<u64, CancellationToken>,
+    /// Active Guided Walkthrough (`/tour`) cancellation token, when generating.
+    active_tour: Option<CancellationToken>,
+    tour_tasks: JoinSet<(SessionId, Option<quack_protocol::TourReport>)>,
+    /// Cached Guided Walkthroughs by scope for zero-cost reopen & `/resume`.
+    saved_tours: std::collections::HashMap<quack_protocol::DiffScope, quack_protocol::TourReport>,
     /// Live session outbound/blocked network ledger.
     ledger: Arc<EgressLedger>,
     /// Active session log handle shared with `ledger`'s recording hook.
@@ -379,6 +391,9 @@ impl Engine {
             sign_in: None,
             hook_tasks: JoinSet::new(),
             hook_checks: BTreeMap::new(),
+            active_tour: None,
+            tour_tasks: JoinSet::new(),
+            saved_tours: std::collections::HashMap::new(),
             mcp: crate::mcp::Mcp::new(McpManager::new(
                 Vec::new(),
                 PathBuf::new(),
@@ -506,7 +521,7 @@ impl Engine {
                         c.history = Some(history);
                     }
                     self.sync_log();
-                    if self.running.as_ref().is_some_and(|(t, _)| *t == turn) {
+                    if self.running.as_ref().is_some_and(|r| r.turn == turn) {
                         self.running = None;
                     }
                     if let Some((setup, prompt)) = self.pending_title.take() {
@@ -515,10 +530,10 @@ impl Engine {
                     self.next_queued(&done_tx, &reload_tx).await;
                 }
                 Some(ev) = watch_rx.recv() => {
-                    if ev.project_changed && let Some((_, cancel)) = &self.running
+                    if ev.project_changed && let Some(running) = &self.running
                         && self.project_trust_changed().await
                     {
-                        cancel.cancel();
+                        running.cancel.cancel();
                     }
                     self.pending_watch.get_or_insert_with(Default::default).merge(ev);
                     self.next_queued(&done_tx, &reload_tx).await;
@@ -546,6 +561,16 @@ impl Engine {
                 _ = self.hook_tasks.join_next(), if !self.hook_tasks.is_empty() => {
                     self.hook_checks.retain(|_, cancel| !cancel.is_cancelled());
                 }
+                result = self.tour_tasks.join_next(), if !self.tour_tasks.is_empty() => {
+                    if let Some(Ok((session, Some(report)))) = result
+                        && self.session.id == session
+                    {
+                        self.saved_tours.insert(report.scope, report);
+                    }
+                    if self.tour_tasks.is_empty() {
+                        self.active_tour = None;
+                    }
+                }
                 op = ops.recv() => {
                     let Some(op) = op else { break };
                     if !self.handle(op, &done_tx, &reload_tx).await {
@@ -554,13 +579,17 @@ impl Engine {
                 }
             }
         }
-        if let Some((_, cancel)) = self.running.take() {
-            cancel.cancel();
+        if let Some(running) = self.running.take() {
+            running.cancel.cancel();
         }
         for cancel in self.hook_checks.values() {
             cancel.cancel();
         }
         self.hook_tasks.abort_all();
+        if let Some(cancel) = self.active_tour.take() {
+            cancel.cancel();
+        }
+        self.tour_tasks.abort_all();
         if let Some(task) = self.sign_in.take() {
             task.abort();
             let _ = task.await;
@@ -664,7 +693,7 @@ impl Engine {
         let cancel = self
             .running
             .as_ref()
-            .map_or_else(CancellationToken::new, |(_, c)| c.clone());
+            .map_or_else(CancellationToken::new, |r| r.cancel.clone());
         match ask {
             ServerAsk::Elicit {
                 server,
@@ -945,6 +974,7 @@ impl Engine {
         tracing::debug!(op = op_name(&op), "op");
         match op {
             Op::UserTurn { items, .. } => self.user_turn(items, true, done).await,
+            Op::Steer { text } => self.steer(text, done).await,
             Op::Interrupt => self.interrupt(),
             Op::AnswerQuestions {
                 call_id,
@@ -1151,6 +1181,23 @@ impl Engine {
                 url,
             } => self.check_hook_setup(id, request, revision, connection, url),
             Op::CancelHookCheck { request } => self.cancel_hook_check(request),
+            Op::GetNetDiff { scope } => self.get_net_diff(scope).await,
+            Op::RejectHunk {
+                scope,
+                path,
+                hunk_id,
+                expected_disk_hash,
+            } => {
+                self.reject_hunk(scope, path, hunk_id, expected_disk_hash)
+                    .await
+            }
+            Op::RevertDiffFile {
+                scope,
+                path,
+                expected_disk_hash,
+            } => self.revert_diff_file(scope, path, expected_disk_hash).await,
+            Op::StartTour { scope, regenerate } => self.start_tour(scope, regenerate).await,
+            Op::CancelTour => self.cancel_tour(),
             Op::Shutdown => return false,
         }
         true
@@ -1212,6 +1259,7 @@ impl Engine {
 fn op_name(op: &Op) -> &'static str {
     match op {
         Op::UserTurn { .. } => "user_turn",
+        Op::Steer { .. } => "steer",
         Op::Interrupt => "interrupt",
         Op::ApprovalResponse { .. } => "approval_response",
         Op::AnswerQuestions { .. } => "answer_questions",
@@ -1276,6 +1324,11 @@ fn op_name(op: &Op) -> &'static str {
         Op::PruneContext { .. } => "prune_context",
         Op::ProbeToolCalling => "probe_tool_calling",
         Op::ListLspDiagnostics { .. } => "list_lsp_diagnostics",
+        Op::GetNetDiff { .. } => "get_net_diff",
+        Op::RejectHunk { .. } => "reject_hunk",
+        Op::RevertDiffFile { .. } => "revert_diff_file",
+        Op::StartTour { .. } => "start_tour",
+        Op::CancelTour => "cancel_tour",
         Op::Shutdown => "shutdown",
     }
 }

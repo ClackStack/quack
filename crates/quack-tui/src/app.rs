@@ -15,12 +15,14 @@ use quack_protocol::{
 use ratatui::layout::Rect;
 
 use crate::commands::{self, COMMANDS, Command};
+use crate::diff_review::{DiffAction, DiffReview, ReviewComment};
 use crate::fuzzy;
 use crate::hook_form::{Action as HookAction, HookForm};
 use crate::input::Input;
 use crate::modal::{self, Modal, ModalOutcome};
 use crate::select::{self, Pane, Selection};
 use crate::theme::{Glyphs, Theme};
+use crate::tour_view::{TourAction, TourView};
 
 const DOUBLE_CTRL_C: Duration = Duration::from_millis(1500);
 const DOUBLE_ESC: Duration = Duration::from_millis(600);
@@ -111,6 +113,10 @@ pub struct App {
     popup_dismissed: bool,
     pub(crate) turn_running: bool,
     pub(crate) queued: bool,
+    /// User toggled input into mid-turn steer mode (`Tab` while running).
+    pub(crate) steer_mode: bool,
+    /// Mid-turn steers accepted by the engine and waiting for the next tool boundary.
+    pub(crate) steer_queued: usize,
     pub(crate) approval: Option<Approval>,
     /// Questions from the model waiting for answers.
     pub(crate) asking: Option<Asking>,
@@ -177,6 +183,14 @@ pub struct App {
     /// Hook runs recorded this session (`/hooks`).
     pub(crate) hook_runs: Vec<HookRun>,
     pub(crate) hook_form: Option<HookForm>,
+    pub(crate) diff_review: Option<DiffReview>,
+    pub(crate) tour_view: Option<TourView>,
+    /// Unsent inline review comments kept across `/diff` close/reopen.
+    pub(crate) review_comments: Vec<ReviewComment>,
+    /// Files checked off as reviewed in `/diff` during this session.
+    pub(crate) reviewed_files: std::collections::HashSet<String>,
+    /// Optional `(path, line)` target when jumping into `/diff` from `/tour`.
+    pub(crate) pending_diff_jump: Option<(String, Option<usize>)>,
     hook_request: u64,
     hook_inspect: Option<u64>,
     hook_reapply: Option<Vec<quack_protocol::HookConnectionDraft>>,
@@ -232,6 +246,10 @@ pub struct App {
 enum Focus {
     /// The hook-setup form, which reads every key and turns Ctrl-C into Esc.
     HookForm,
+    /// Full-screen local PR review overlay (`/diff`).
+    DiffReview,
+    /// Full-screen Guided Walkthrough overlay (`/tour`).
+    TourView,
     /// A tool-approval request.
     Approval,
     /// The engine's questions, with the input live for an answer in the user's own words.
@@ -249,6 +267,18 @@ enum Focus {
 }
 
 impl App {
+    pub(crate) fn can_steer_input(&self) -> bool {
+        self.turn_running
+            && self.step_limit.is_none()
+            && self.asking.is_none()
+            && self.approval.is_none()
+    }
+
+    pub(crate) fn is_steer_input(&self) -> bool {
+        self.can_steer_input()
+            && (self.steer_mode || self.input.text().trim_start().starts_with('!'))
+    }
+
     /// Build all UI state from startup facts, ready for the initial dirty draw.
     pub fn new(info: AppInfo) -> Self {
         let input = Input::with_history(info.history.clone());
@@ -288,6 +318,8 @@ impl App {
             popup_dismissed: false,
             turn_running: false,
             queued: false,
+            steer_mode: false,
+            steer_queued: 0,
             approval: None,
             asking: None,
             step_limit: None,
@@ -324,6 +356,11 @@ impl App {
             files: Vec::new(),
             hook_runs: Vec::new(),
             hook_form: None,
+            diff_review: None,
+            tour_view: None,
+            review_comments: Vec::new(),
+            reviewed_files: std::collections::HashSet::new(),
+            pending_diff_jump: None,
             hook_request: 0,
             hook_inspect: None,
             hook_reapply: None,

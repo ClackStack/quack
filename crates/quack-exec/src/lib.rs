@@ -277,6 +277,7 @@ mod tests {
         Event::TurnComplete {
             turn: TurnId(1),
             usage: Usage::default(),
+            diff_summary: None,
         }
     }
 

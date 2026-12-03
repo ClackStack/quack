@@ -12,8 +12,17 @@ use serde::{Deserialize, Serialize};
 use crate::tabs::{LaunchTarget, parse_argv};
 use crate::theme::ThemePreference;
 
+pub(crate) mod dialog;
+mod display;
+mod logging;
 mod notification;
+pub use display::{PlatformEnv, apply_platform_env};
 pub(crate) use notification::notify;
+
+pub fn init_logging() -> Option<tracing_appender::non_blocking::WorkerGuard> {
+    let dir = quack_config::user_cache_dir(&|key| std::env::var_os(key)).join("logs");
+    logging::init(&dir)
+}
 
 fn data_dir() -> PathBuf {
     quack_config::user_data_dir(&|key| std::env::var_os(key)).join("gui")

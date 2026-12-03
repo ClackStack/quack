@@ -287,13 +287,17 @@ pub fn view<'a>(
         has_banners = true;
     }
 
+    let is_steer = busy && (session.steer_mode || draft_text.trim_start().starts_with('!'));
+
     // Raised paper composer card containing Bitter text_editor + circular Send/Stop button.
     let placeholder = if session.closed {
         "Workspace closed — reopen from the rail…"
     } else if session.current_model.is_none() {
         "Choose a model or connect a provider to begin…"
+    } else if busy && session.steer_mode {
+        "Steer this turn at the next step (Enter sends, Tab switches back to queue)…"
     } else if busy {
-        "Type a follow-up to queue (Enter sends), or press Esc / click Stop to interrupt…"
+        "Start input with '!' to steer this turn, or type to queue next turn (Esc stops)…"
     } else {
         "Write field notes, ask a question, or type / for commands, @file#symbol for references… (Enter sends, Shift+Enter newline)"
     };
@@ -330,9 +334,30 @@ pub fn view<'a>(
                     _ => {}
                 }
             }
+            if busy
+                && !has_suggestions
+                && !modifiers.command()
+                && !modifiers.alt()
+                && !modifiers.control()
+                && !modifiers.shift()
+                && matches!(
+                    &key_press.key,
+                    keyboard::Key::Named(keyboard::key::Named::Tab)
+                )
+            {
+                return Some(text_editor::Binding::Custom(Message::ToggleSteerMode));
+            }
             match text_editor::Binding::from_key_press(key_press) {
                 Some(text_editor::Binding::Paste) => {
                     Some(text_editor::Binding::Custom(Message::PasteComposer))
+                }
+                Some(text_editor::Binding::Enter)
+                    if busy
+                        && (modifiers.command() || modifiers.control())
+                        && !modifiers.shift()
+                        && !modifiers.alt() =>
+                {
+                    Some(text_editor::Binding::Custom(Message::SubmitSteer))
                 }
                 Some(text_editor::Binding::Enter) if !modifiers.shift() && !modifiers.alt() => {
                     if has_suggestions {
@@ -378,6 +403,23 @@ pub fn view<'a>(
             TipPosition::Top,
         );
         let mut r = row![].spacing(6).align_y(Alignment::Center);
+        let steer_pill = tip(
+            button(
+                text(if is_steer { "! Steer" } else { "! steers" })
+                    .font(fonts::UI_SEMIBOLD)
+                    .size(12.5),
+            )
+            .padding([5, 9])
+            .style(theme::btn_pill(is_steer))
+            .on_press(Message::ToggleSteerMode),
+            if is_steer {
+                "Steering active turn — Enter sends at next step (Tab switches to Queue)"
+            } else {
+                "Start input with '!' (or press Tab / Ctrl+Enter) to steer the active turn"
+            },
+            TipPosition::Top,
+        );
+        r = r.push(steer_pill);
         if elapsed_ms >= 1_000 {
             r = r.push(
                 text(format_duration_ms(elapsed_ms))
@@ -392,8 +434,16 @@ pub fn view<'a>(
                     .width(Length::Fixed(34.0))
                     .height(Length::Fixed(34.0))
                     .style(theme::btn_send_circle)
-                    .on_press(Message::SubmitPrompt),
-                "Queue follow-up (Enter)",
+                    .on_press(if is_steer {
+                        Message::SubmitSteer
+                    } else {
+                        Message::SubmitPrompt
+                    }),
+                if is_steer {
+                    "Steer active turn (Enter)"
+                } else {
+                    "Queue follow-up (Enter)"
+                },
                 TipPosition::Top,
             ));
         }

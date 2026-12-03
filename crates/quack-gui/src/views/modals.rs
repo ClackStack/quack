@@ -13,7 +13,9 @@ use iced::widget::{
 };
 use iced::{Alignment, Background, Element, Fill, Length, Theme};
 use quack_protocol::{
-    CheckStatus, CompatKind, ContextZone, EgressKind, McpServerState, WriteScope,
+    CheckStatus, CompatKind, ContextZone, DiffHunk as ProtoDiffHunk, DiffLine as ProtoDiffLine,
+    DiffLineKind as ProtoDiffLineKind, DiffScope, EgressKind, FileChangeStatus, McpServerState,
+    NetFileDiff, NetFileKind, TourRole, TourStatus, TourStep, WriteScope,
 };
 
 use crate::AppInfo;
@@ -99,6 +101,12 @@ pub fn view<'a>(
             860.0,
             diff_body(session, path, forms, t),
         ),
+        ModalKind::DiffReview => (
+            "Review Changes",
+            1060.0,
+            diff_review_body(session, forms, t),
+        ),
+        ModalKind::Tour => ("Guided Walkthrough", 1040.0, tour_body(session, forms, t)),
         ModalKind::Palette => (
             "Command Palette",
             620.0,
@@ -173,7 +181,13 @@ pub fn view<'a>(
     )
     .padding([16, 20])
     .width(Length::Fixed(width))
-    .max_height(660)
+    .max_height(
+        if matches!(modal, ModalKind::DiffReview | ModalKind::Tour) {
+            760
+        } else {
+            660
+        },
+    )
     .style(theme::modal_card);
 
     opaque(
@@ -1724,6 +1738,1037 @@ fn diff_half_cell<'a>(
         ..Default::default()
     })
     .into()
+}
+
+// ---------------------------------------------------------------------------
+// Net-Diff Local PR Review Modal (Hunk Reject + Inline Comments)
+// ---------------------------------------------------------------------------
+
+pub const REVIEW_COMMENT_INPUT_ID: &str = "quack-review-comment-input";
+
+fn proto_line_label(line: &ProtoDiffLine) -> String {
+    match (line.new_line, line.old_line) {
+        (Some(n), _) => format!("L{n}"),
+        (None, Some(o)) => format!("old L{o}"),
+        (None, None) => "line".to_owned(),
+    }
+}
+
+fn proto_hunk_label(hunk: &ProtoDiffHunk) -> String {
+    if hunk.new_count == 0 {
+        format!("old L{}", hunk.old_start)
+    } else if hunk.new_count == 1 {
+        format!("L{}", hunk.new_start)
+    } else {
+        format!(
+            "L{}-L{}",
+            hunk.new_start,
+            hunk.new_start + hunk.new_count - 1
+        )
+    }
+}
+
+fn diff_review_body<'a>(
+    session: &'a SessionState,
+    forms: &'a UiForms,
+    t: Tokens,
+) -> Element<'a, Message> {
+    let scope = session.net_diff_scope;
+    let total_summary = match &session.net_diff {
+        Some(r) => format!(
+            "{} file{} · +{} −{}",
+            r.files.len(),
+            if r.files.len() == 1 { "" } else { "s" },
+            r.total_adds,
+            r.total_dels
+        ),
+        None => "Loading…".to_owned(),
+    };
+
+    let top = row![
+        button(text("Last turn").font(fonts::UI_MEDIUM).size(13))
+            .padding([4, 10])
+            .style(theme::btn_pill(scope == DiffScope::LastTurn))
+            .on_press(Message::SetDiffReviewScope(DiffScope::LastTurn)),
+        button(text("Whole session").font(fonts::UI_MEDIUM).size(13))
+            .padding([4, 10])
+            .style(theme::btn_pill(scope == DiffScope::Session))
+            .on_press(Message::SetDiffReviewScope(DiffScope::Session)),
+        text(total_summary)
+            .font(fonts::MONO)
+            .size(13)
+            .color(t.ink_3),
+        space::horizontal(),
+        button(text("Walkthrough").font(fonts::UI_MEDIUM).size(13))
+            .padding([4, 10])
+            .style(theme::btn_default)
+            .on_press_maybe(session.can_interact().then_some(Message::OpenTour {
+                scope,
+                regenerate: false,
+            })),
+        button(text("Inline").font(fonts::UI_MEDIUM).size(13))
+            .padding([4, 10])
+            .style(theme::btn_pill(forms.diff_mode == DiffViewMode::Inline))
+            .on_press(Message::SetDiffMode(DiffViewMode::Inline)),
+        button(text("Side by side").font(fonts::UI_MEDIUM).size(13))
+            .padding([4, 10])
+            .style(theme::btn_pill(forms.diff_mode == DiffViewMode::SideBySide))
+            .on_press(Message::SetDiffMode(DiffViewMode::SideBySide)),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center);
+
+    let main_body: Element<'a, Message> = if session.net_diff_loading && session.net_diff.is_none()
+    {
+        container(
+            text("Computing net diff…")
+                .font(fonts::PROSE_ITALIC)
+                .size(15)
+                .color(t.ink_3),
+        )
+        .padding([24, 8])
+        .into()
+    } else if let Some(report) = &session.net_diff
+        && !report.files.is_empty()
+    {
+        let selected_file: &NetFileDiff = forms
+            .review_selected_path
+            .as_deref()
+            .and_then(|p| report.files.iter().find(|f| f.path == p))
+            .unwrap_or(&report.files[0]);
+
+        let mut file_rail = column![].spacing(4).width(Fill);
+        for f in &report.files {
+            let active = f.path == selected_file.path;
+            let reviewed = session.reviewed_files.contains(&f.path);
+            let comment_count = session
+                .review_comments
+                .iter()
+                .filter(|c| c.path == f.path)
+                .count();
+            let status_color = match f.status {
+                FileChangeStatus::Created => t.ok,
+                FileChangeStatus::Deleted => t.fail,
+                FileChangeStatus::Modified => t.sky_ink,
+            };
+            let mut meta = row![
+                text(format!("+{}", f.adds))
+                    .font(fonts::MONO)
+                    .size(11.5)
+                    .color(t.ok),
+                text(format!("−{}", f.dels))
+                    .font(fonts::MONO)
+                    .size(11.5)
+                    .color(t.fail),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center);
+            if comment_count > 0 {
+                meta = meta.push(badge(
+                    format!(
+                        "{comment_count} note{}",
+                        if comment_count == 1 { "" } else { "s" }
+                    ),
+                    t.beak_soft,
+                    t.beak,
+                    t.beak_ink,
+                    true,
+                ));
+            }
+            if f.externally_modified {
+                meta = meta.push(badge("disk!", t.fail_soft, t.fail, t.fail, true));
+            }
+            let row_btn = row![
+                button(
+                    text(if reviewed { "✓" } else { "○" })
+                        .font(fonts::MONO_BOLD)
+                        .size(12.5)
+                        .color(if reviewed { t.ok } else { t.ink_3 }),
+                )
+                .padding([4, 5])
+                .style(theme::btn_ghost)
+                .on_press(Message::ToggleFileReviewed(f.path.clone())),
+                button(
+                    column![
+                        row![
+                            text(f.status.badge())
+                                .font(fonts::MONO_BOLD)
+                                .size(12)
+                                .color(status_color),
+                            text(&f.path)
+                                .font(fonts::MONO)
+                                .size(12.5)
+                                .color(t.ink)
+                                .width(Fill)
+                                .wrapping(text::Wrapping::WordOrGlyph),
+                        ]
+                        .spacing(5)
+                        .align_y(Alignment::Start),
+                        meta,
+                    ]
+                    .spacing(3)
+                    .width(Fill),
+                )
+                .width(Fill)
+                .padding([6, 8])
+                .style(theme::btn_pill(active))
+                .on_press(Message::SelectDiffReviewFile(f.path.clone())),
+            ]
+            .spacing(2)
+            .align_y(Alignment::Center)
+            .width(Fill);
+            file_rail = file_rail.push(row_btn);
+        }
+
+        let can_mutate = !session.is_busy();
+        let confirming_revert =
+            forms.review_confirm_revert_file.as_deref() == Some(selected_file.path.as_str());
+        let mut file_header = row![
+            text(&selected_file.path)
+                .font(fonts::MONO_BOLD)
+                .size(14)
+                .color(t.sky_ink)
+                .width(Fill),
+            button(text("Reveal").font(fonts::UI).size(12.5))
+                .padding([3, 8])
+                .style(theme::btn_default)
+                .on_press(Message::RevealFile(selected_file.path.clone(), false)),
+            button(text("Open").font(fonts::UI).size(12.5))
+                .padding([3, 8])
+                .style(theme::btn_default)
+                .on_press(Message::RevealFile(selected_file.path.clone(), true)),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center);
+
+        if confirming_revert {
+            file_header = file_header
+                .push(
+                    button(text("Confirm revert").font(fonts::UI_SEMIBOLD).size(12.5))
+                        .padding([3, 9])
+                        .style(theme::btn_danger)
+                        .on_press_maybe(can_mutate.then_some(Message::ConfirmRevertDiffFile {
+                            path: selected_file.path.clone(),
+                            expected_disk_hash: selected_file.disk_hash,
+                        })),
+                )
+                .push(
+                    button(text("Cancel").font(fonts::UI).size(12.5))
+                        .padding([3, 8])
+                        .style(theme::btn_ghost)
+                        .on_press(Message::CancelRevertDiffFile),
+                );
+        } else {
+            file_header = file_header.push(
+                button(text("Revert file").font(fonts::UI_MEDIUM).size(12.5))
+                    .padding([3, 8])
+                    .style(theme::btn_default)
+                    .on_press_maybe(
+                        can_mutate
+                            .then_some(Message::RequestRevertDiffFile(selected_file.path.clone())),
+                    ),
+            );
+        }
+
+        let mut diff_col = column![].spacing(4).width(Fill);
+        if selected_file.externally_modified {
+            diff_col = diff_col.push(
+                container(
+                    text("This file was modified on disk after the agent's last edit. Showing the net diff against the saved pre-image.")
+                        .font(fonts::UI)
+                        .size(12.5)
+                        .color(t.beak_ink),
+                )
+                .padding([6, 10])
+                .width(Fill)
+                .style(theme::notice_box(NoticeTone::Warn)),
+            );
+        }
+
+        match selected_file.kind {
+            NetFileKind::Binary => {
+                diff_col = diff_col.push(
+                    text("Binary or non-UTF-8 file · use Revert file above to restore the pre-image.")
+                        .font(fonts::PROSE_ITALIC)
+                        .size(14)
+                        .color(t.ink_3),
+                );
+            }
+            NetFileKind::Oversized => {
+                diff_col = diff_col.push(
+                    text("File exceeds 10 MiB text diff limit · use Revert file above to restore the pre-image.")
+                        .font(fonts::PROSE_ITALIC)
+                        .size(14)
+                        .color(t.ink_3),
+                );
+            }
+            NetFileKind::Empty => {
+                diff_col = diff_col.push(
+                    text(match selected_file.status {
+                        FileChangeStatus::Created => {
+                            "Empty file created · use Revert file to remove it."
+                        }
+                        FileChangeStatus::Deleted => {
+                            "Empty file deleted · use Revert file to restore it."
+                        }
+                        FileChangeStatus::Modified => "Line-ending or BOM-only change.",
+                    })
+                    .font(fonts::PROSE_ITALIC)
+                    .size(14)
+                    .color(t.ink_3),
+                );
+            }
+            NetFileKind::Text if selected_file.hunks.is_empty() => {
+                diff_col = diff_col.push(
+                    text("Line-ending or BOM-only change (no text hunks) · use Revert file to restore.")
+                        .font(fonts::PROSE_ITALIC)
+                        .size(14)
+                        .color(t.ink_3),
+                );
+            }
+            NetFileKind::Text => {
+                for hunk in &selected_file.hunks {
+                    let hunk_label = proto_hunk_label(hunk);
+                    let hunk_bar = container(
+                        row![
+                            text(&hunk.header)
+                                .font(fonts::MONO)
+                                .size(12.5)
+                                .color(t.ink_3)
+                                .width(Fill),
+                            button(text("+ Comment").font(fonts::UI_MEDIUM).size(12))
+                                .padding([2, 8])
+                                .style(theme::btn_ghost)
+                                .on_press(Message::StartReviewComment {
+                                    path: selected_file.path.clone(),
+                                    line_label: hunk_label.clone(),
+                                    snippet: hunk.header.clone(),
+                                    editing_id: None,
+                                    initial: String::new(),
+                                }),
+                            button(text("Reject hunk").font(fonts::UI_MEDIUM).size(12))
+                                .padding([2, 8])
+                                .style(theme::btn_danger)
+                                .on_press_maybe(can_mutate.then_some(Message::RejectDiffHunk {
+                                    path: selected_file.path.clone(),
+                                    hunk_id: hunk.id.clone(),
+                                    expected_disk_hash: selected_file.disk_hash,
+                                })),
+                        ]
+                        .spacing(6)
+                        .align_y(Alignment::Center),
+                    )
+                    .padding([4, 8])
+                    .width(Fill)
+                    .style(theme::soft_card);
+                    diff_col = diff_col.push(hunk_bar);
+                    diff_col = push_anchor_comments(
+                        diff_col,
+                        session,
+                        forms,
+                        &selected_file.path,
+                        &hunk_label,
+                        t,
+                    );
+
+                    match forms.diff_mode {
+                        DiffViewMode::Inline => {
+                            for line in &hunk.lines {
+                                let (sign, bg, fg) = match line.kind {
+                                    ProtoDiffLineKind::Add => ("+", Some(t.add_wash()), t.ok),
+                                    ProtoDiffLineKind::Remove => ("−", Some(t.del_wash()), t.fail),
+                                    ProtoDiffLineKind::Context => (" ", None, t.ink_2),
+                                };
+                                let lno = line
+                                    .old_line
+                                    .map(|n| format!("{n:>4}"))
+                                    .unwrap_or_else(|| "    ".to_owned());
+                                let rno = line
+                                    .new_line
+                                    .map(|n| format!("{n:>4}"))
+                                    .unwrap_or_else(|| "    ".to_owned());
+                                let label = proto_line_label(line);
+                                let line_text = if line.no_newline {
+                                    format!("{} [no newline]", line.text)
+                                } else {
+                                    line.text.clone()
+                                };
+                                diff_col = diff_col.push(
+                                    container(
+                                        row![
+                                            button(text("+").font(fonts::MONO_BOLD).size(12))
+                                                .padding([0, 4])
+                                                .style(theme::btn_ghost)
+                                                .on_press(Message::StartReviewComment {
+                                                    path: selected_file.path.clone(),
+                                                    line_label: label.clone(),
+                                                    snippet: line.text.trim().to_owned(),
+                                                    editing_id: None,
+                                                    initial: String::new(),
+                                                }),
+                                            text(format!("{lno} {rno}"))
+                                                .font(fonts::MONO)
+                                                .size(12)
+                                                .color(t.ink_3),
+                                            text(sign).font(fonts::MONO_BOLD).size(13).color(fg),
+                                            text(line_text)
+                                                .font(fonts::MONO)
+                                                .size(13)
+                                                .color(fg)
+                                                .width(Fill),
+                                        ]
+                                        .spacing(6)
+                                        .align_y(Alignment::Start),
+                                    )
+                                    .padding([1, 6])
+                                    .width(Fill)
+                                    .style(
+                                        move |_theme: &Theme| container::Style {
+                                            background: bg.map(Background::Color),
+                                            ..Default::default()
+                                        },
+                                    ),
+                                );
+                                diff_col = push_anchor_comments(
+                                    diff_col,
+                                    session,
+                                    forms,
+                                    &selected_file.path,
+                                    &label,
+                                    t,
+                                );
+                            }
+                        }
+                        DiffViewMode::SideBySide => {
+                            let converted: Vec<crate::domain::DiffLine> = hunk
+                                .lines
+                                .iter()
+                                .map(|l| crate::domain::DiffLine {
+                                    kind: match l.kind {
+                                        ProtoDiffLineKind::Add => DiffLineKind::Add,
+                                        ProtoDiffLineKind::Remove => DiffLineKind::Remove,
+                                        ProtoDiffLineKind::Context => DiffLineKind::Context,
+                                    },
+                                    before: l.old_line,
+                                    after: l.new_line,
+                                    text: l.text.clone(),
+                                    no_newline: l.no_newline,
+                                })
+                                .collect();
+                            for pair in split_diff_lines(&converted) {
+                                let left_cell = diff_half_cell(pair.left.as_ref(), true, t);
+                                let right_cell = diff_half_cell(pair.right.as_ref(), false, t);
+                                diff_col = diff_col
+                                    .push(row![left_cell, right_cell].spacing(4).width(Fill));
+                                let anchor_line = pair.right.as_ref().or(pair.left.as_ref());
+                                if let Some(al) = anchor_line {
+                                    let label = match (al.after, al.before) {
+                                        (Some(n), _) => format!("L{n}"),
+                                        (None, Some(o)) => format!("old L{o}"),
+                                        (None, None) => "line".to_owned(),
+                                    };
+                                    diff_col = push_anchor_comments(
+                                        diff_col,
+                                        session,
+                                        forms,
+                                        &selected_file.path,
+                                        &label,
+                                        t,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let left_pane = container(
+            scrollable(file_rail)
+                .height(Length::Fixed(520.0))
+                .style(theme::scrollable_paper),
+        )
+        .width(Length::Fixed(245.0))
+        .padding([6, 6])
+        .style(theme::soft_card);
+
+        let right_pane = column![
+            file_header,
+            scrollable(diff_col)
+                .height(Length::Fixed(480.0))
+                .style(theme::scrollable_paper),
+        ]
+        .spacing(8)
+        .width(Fill);
+
+        row![left_pane, right_pane].spacing(12).width(Fill).into()
+    } else {
+        container(
+            text(format!(
+                "No active file changes in {}. Switch scope above to inspect {}.",
+                scope.label(),
+                scope.toggle().label()
+            ))
+            .font(fonts::PROSE_ITALIC)
+            .size(15)
+            .color(t.ink_3),
+        )
+        .padding([24, 8])
+        .into()
+    };
+
+    let comment_count = session.review_comments.len();
+    let footer_label = if comment_count == 0 {
+        "Click + on any line or hunk to pin PR-style review comments.".to_owned()
+    } else {
+        format!(
+            "{comment_count} review comment{} ready to send",
+            if comment_count == 1 { "" } else { "s" }
+        )
+    };
+    let mut footer = row![
+        text(footer_label)
+            .font(fonts::UI)
+            .size(13)
+            .color(t.ink_2)
+            .width(Fill),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center);
+
+    if comment_count > 0 {
+        footer = footer
+            .push(
+                button(text("Clear").font(fonts::UI).size(13))
+                    .padding([5, 10])
+                    .style(theme::btn_ghost)
+                    .on_press(Message::ClearReviewComments),
+            )
+            .push(
+                button(
+                    text(format!(
+                        "Send {comment_count} comment{}",
+                        if comment_count == 1 { "" } else { "s" }
+                    ))
+                    .font(fonts::UI_SEMIBOLD)
+                    .size(13),
+                )
+                .padding([5, 14])
+                .style(theme::btn_primary)
+                .on_press_maybe(
+                    session
+                        .can_interact()
+                        .then_some(Message::SubmitReviewComments),
+                ),
+            );
+    }
+
+    column![top, main_body, hairline(t.rule_soft), footer]
+        .spacing(10)
+        .width(Fill)
+        .into()
+}
+
+fn push_anchor_comments<'a>(
+    mut col: iced::widget::Column<'a, Message>,
+    session: &'a SessionState,
+    forms: &'a UiForms,
+    path: &str,
+    line_label: &str,
+    t: Tokens,
+) -> iced::widget::Column<'a, Message> {
+    for c in session
+        .review_comments
+        .iter()
+        .filter(|c| c.path == path && c.line_label == line_label)
+    {
+        let card = container(
+            row![
+                column![
+                    text(format!("Comment · {}", c.line_label))
+                        .font(fonts::UI_SEMIBOLD)
+                        .size(11.5)
+                        .color(t.beak_ink),
+                    text(&c.body)
+                        .font(fonts::PROSE)
+                        .size(14)
+                        .color(t.ink)
+                        .width(Fill)
+                        .wrapping(text::Wrapping::WordOrGlyph),
+                ]
+                .spacing(3)
+                .width(Fill),
+                button(text("Edit").font(fonts::UI_MEDIUM).size(12))
+                    .padding([2, 7])
+                    .style(theme::btn_ghost)
+                    .on_press(Message::StartReviewComment {
+                        path: c.path.clone(),
+                        line_label: c.line_label.clone(),
+                        snippet: c.snippet.clone(),
+                        editing_id: Some(c.id),
+                        initial: c.body.clone(),
+                    }),
+                button(text("Delete").font(fonts::UI_MEDIUM).size(12))
+                    .padding([2, 7])
+                    .style(theme::btn_ghost)
+                    .on_press(Message::DeleteReviewComment(c.id)),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Start),
+        )
+        .padding([7, 10])
+        .width(Fill)
+        .style(theme::notice_box(NoticeTone::Warn));
+        col = col.push(card);
+    }
+
+    if let Some(anchor) = &forms.review_comment_anchor
+        && anchor.path == path
+        && anchor.line_label == line_label
+    {
+        let editor = container(
+            column![
+                text(format!(
+                    "{} on {}:{}",
+                    if anchor.editing_id.is_some() {
+                        "Edit comment"
+                    } else {
+                        "Add comment"
+                    },
+                    anchor.path,
+                    anchor.line_label
+                ))
+                .font(fonts::UI_SEMIBOLD)
+                .size(12)
+                .color(t.beak_ink),
+                row![
+                    text_input(
+                        "Write your review comment (Enter saves)…",
+                        &forms.review_comment_draft
+                    )
+                    .id(REVIEW_COMMENT_INPUT_ID)
+                    .on_input(Message::ReviewCommentDraftChanged)
+                    .on_submit(Message::SaveReviewComment)
+                    .font(fonts::PROSE)
+                    .size(14)
+                    .padding([6, 9])
+                    .width(Fill),
+                    button(text("Save").font(fonts::UI_SEMIBOLD).size(12.5))
+                        .padding([6, 12])
+                        .style(theme::btn_primary)
+                        .on_press(Message::SaveReviewComment),
+                    button(text("Cancel").font(fonts::UI).size(12.5))
+                        .padding([6, 10])
+                        .style(theme::btn_ghost)
+                        .on_press(Message::CancelReviewComment),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
+            ]
+            .spacing(6)
+            .width(Fill),
+        )
+        .padding([8, 10])
+        .width(Fill)
+        .style(theme::raised_card);
+        col = col.push(editor);
+    }
+    col
+}
+
+// ---------------------------------------------------------------------------
+// Guided Walkthrough Modal (`/tour`)
+// ---------------------------------------------------------------------------
+
+pub const TOUR_ASK_INPUT_ID: &str = "quack-tour-ask-input";
+
+fn tour_role_colors(role: TourRole, t: Tokens) -> (iced::Color, iced::Color, iced::Color) {
+    match role {
+        TourRole::Cause => (t.fail_soft, t.fail, t.fail),
+        TourRole::Fix => (t.ok_soft, t.ok, t.ok),
+        TourRole::EdgeCase => (t.beak_soft, t.beak, t.beak_ink),
+        TourRole::Test => (t.sky_soft, t.sky, t.sky_ink),
+        TourRole::Cleanup | TourRole::Overview => (t.bg_soft, t.rule, t.ink_2),
+    }
+}
+
+fn tour_step_location(step: &TourStep) -> String {
+    let lines = match (step.start_line, step.end_line) {
+        (Some(s), Some(e)) if e > s => format!("L{s}-L{e}"),
+        (Some(s), _) => format!("L{s}"),
+        _ => String::new(),
+    };
+    if step.file.is_empty() {
+        String::new()
+    } else if lines.is_empty() {
+        step.file.clone()
+    } else {
+        format!("{}:{lines}", step.file)
+    }
+}
+
+fn tour_body<'a>(session: &'a SessionState, forms: &'a UiForms, t: Tokens) -> Element<'a, Message> {
+    let scope = session
+        .tour
+        .as_ref()
+        .map_or(session.net_diff_scope, |r| r.scope);
+    let generating = session
+        .tour
+        .as_ref()
+        .is_none_or(|r| matches!(r.status, TourStatus::Generating));
+
+    let mut top = row![
+        button(text("Last turn").font(fonts::UI_MEDIUM).size(13))
+            .padding([4, 10])
+            .style(theme::btn_pill(scope == DiffScope::LastTurn))
+            .on_press(Message::OpenTour {
+                scope: DiffScope::LastTurn,
+                regenerate: false,
+            }),
+        button(text("Whole session").font(fonts::UI_MEDIUM).size(13))
+            .padding([4, 10])
+            .style(theme::btn_pill(scope == DiffScope::Session))
+            .on_press(Message::OpenTour {
+                scope: DiffScope::Session,
+                regenerate: false,
+            }),
+        space::horizontal(),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center);
+
+    if generating {
+        top = top.push(
+            button(text("Cancel").font(fonts::UI_MEDIUM).size(13))
+                .padding([4, 10])
+                .style(theme::btn_default)
+                .on_press(Message::CancelTour),
+        );
+    } else {
+        top = top.push(
+            button(text("Regenerate").font(fonts::UI_MEDIUM).size(13))
+                .padding([4, 10])
+                .style(theme::btn_default)
+                .on_press_maybe(session.can_interact().then_some(Message::OpenTour {
+                    scope,
+                    regenerate: true,
+                })),
+        );
+    }
+
+    let Some(report) = &session.tour else {
+        return column![
+            top,
+            container(
+                text(format!(
+                    "Preparing walkthrough of {} changes…",
+                    scope.label()
+                ))
+                .font(fonts::PROSE_ITALIC)
+                .size(15)
+                .color(t.ink_3),
+            )
+            .padding([24, 8]),
+        ]
+        .spacing(12)
+        .width(Fill)
+        .into();
+    };
+
+    if let TourStatus::Error { message } = &report.status {
+        return column![
+            top,
+            container(
+                text(message)
+                    .font(fonts::UI)
+                    .size(14.5)
+                    .color(t.beak_ink)
+                    .width(Fill)
+                    .wrapping(text::Wrapping::WordOrGlyph),
+            )
+            .padding([12, 14])
+            .width(Fill)
+            .style(theme::notice_box(NoticeTone::Warn)),
+        ]
+        .spacing(12)
+        .width(Fill)
+        .into();
+    }
+
+    let mut content = column![top].spacing(10).width(Fill);
+    if !report.summary.is_empty() {
+        content = content.push(
+            container(
+                row![
+                    badge(
+                        if generating {
+                            "Streaming…"
+                        } else {
+                            "Overview"
+                        },
+                        t.duck_soft,
+                        t.duck_line,
+                        t.duck_ink,
+                        false,
+                    ),
+                    text(&report.summary)
+                        .font(fonts::PROSE)
+                        .size(15)
+                        .color(t.ink)
+                        .width(Fill)
+                        .wrapping(text::Wrapping::WordOrGlyph),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Start),
+            )
+            .padding([10, 14])
+            .width(Fill)
+            .style(theme::soft_card),
+        );
+    }
+
+    if report.steps.is_empty() {
+        content = content.push(
+            container(
+                text("Walking through the net diff — steps will appear here as they land…")
+                    .font(fonts::PROSE_ITALIC)
+                    .size(14.5)
+                    .color(t.ink_3),
+            )
+            .padding([20, 8]),
+        );
+        return content.into();
+    }
+
+    let step_idx = forms.tour_step.min(report.steps.len() - 1);
+    let active_step = &report.steps[step_idx];
+
+    let mut rail = column![].spacing(6).width(Fill);
+    for (idx, step) in report.steps.iter().enumerate() {
+        let active = idx == step_idx;
+        let (bg, border, fg) = tour_role_colors(step.role, t);
+        let loc = tour_step_location(step);
+        let mut step_col = column![
+            row![
+                text(format!("{}.", step.index))
+                    .font(fonts::MONO_BOLD)
+                    .size(12.5)
+                    .color(t.ink_3),
+                badge(step.role.label(), bg, border, fg, false),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
+            text(&step.title)
+                .font(fonts::UI_SEMIBOLD)
+                .size(13.5)
+                .color(t.ink)
+                .width(Fill)
+                .wrapping(text::Wrapping::WordOrGlyph),
+        ]
+        .spacing(4)
+        .width(Fill);
+        if !loc.is_empty() {
+            step_col = step_col.push(
+                text(loc)
+                    .font(fonts::MONO)
+                    .size(11.5)
+                    .color(t.ink_3)
+                    .width(Fill)
+                    .wrapping(text::Wrapping::WordOrGlyph),
+            );
+        }
+        rail = rail.push(
+            button(step_col)
+                .width(Fill)
+                .padding([8, 10])
+                .style(theme::btn_pill(active))
+                .on_press(Message::SelectTourStep(idx)),
+        );
+    }
+
+    let (r_bg, r_border, r_fg) = tour_role_colors(active_step.role, t);
+    let active_loc = tour_step_location(active_step);
+    let mut stage_header = row![
+        badge(active_step.role.label(), r_bg, r_border, r_fg, false),
+        text(&active_step.title)
+            .font(fonts::PROSE_SEMIBOLD)
+            .size(17.5)
+            .color(t.ink)
+            .width(Fill)
+            .wrapping(text::Wrapping::WordOrGlyph),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center);
+    if !active_step.file.is_empty() {
+        stage_header = stage_header.push(
+            button(text("Open in Diff").font(fonts::UI_MEDIUM).size(12.5))
+                .padding([4, 10])
+                .style(theme::btn_default)
+                .on_press(Message::OpenTourStepInDiff {
+                    file: active_step.file.clone(),
+                }),
+        );
+    }
+
+    let mut stage = column![stage_header].spacing(10).width(Fill);
+    if !active_loc.is_empty() {
+        stage = stage.push(
+            text(active_loc)
+                .font(fonts::MONO)
+                .size(12.5)
+                .color(t.sky_ink),
+        );
+    }
+    stage = stage.push(
+        text(&active_step.explanation)
+            .font(fonts::PROSE)
+            .size(15.5)
+            .line_height(1.55)
+            .color(t.ink)
+            .width(Fill)
+            .wrapping(text::Wrapping::WordOrGlyph),
+    );
+
+    if !active_step.excerpt.is_empty() {
+        let mut diff_box = column![].spacing(1).width(Fill);
+        for line in &active_step.excerpt {
+            let (sign, bg, fg) = match line.kind {
+                ProtoDiffLineKind::Add => ("+", Some(t.add_wash()), t.ok),
+                ProtoDiffLineKind::Remove => ("−", Some(t.del_wash()), t.fail),
+                ProtoDiffLineKind::Context => (" ", None, t.ink_2),
+            };
+            let lno = line
+                .old_line
+                .map(|n| format!("{n:>4}"))
+                .unwrap_or_else(|| "    ".to_owned());
+            let rno = line
+                .new_line
+                .map(|n| format!("{n:>4}"))
+                .unwrap_or_else(|| "    ".to_owned());
+            diff_box = diff_box.push(
+                container(
+                    row![
+                        text(format!("{lno} {rno}"))
+                            .font(fonts::MONO)
+                            .size(12)
+                            .color(t.ink_3),
+                        text(sign).font(fonts::MONO_BOLD).size(13).color(fg),
+                        text(&line.text)
+                            .font(fonts::MONO)
+                            .size(13)
+                            .color(fg)
+                            .width(Fill),
+                    ]
+                    .spacing(6),
+                )
+                .padding([1, 8])
+                .width(Fill)
+                .style(move |_theme: &Theme| container::Style {
+                    background: bg.map(Background::Color),
+                    ..Default::default()
+                }),
+            );
+        }
+        stage = stage.push(
+            container(diff_box)
+                .padding([6, 0])
+                .width(Fill)
+                .style(theme::soft_card),
+        );
+    }
+
+    if forms.tour_ask_open {
+        stage = stage.push(
+            container(
+                column![
+                    text("Ask a question about this step")
+                        .font(fonts::UI_SEMIBOLD)
+                        .size(12.5)
+                        .color(t.beak_ink),
+                    row![
+                        text_input(
+                            "Why not handle this differently? (Enter asks)…",
+                            &forms.tour_ask_draft
+                        )
+                        .id(TOUR_ASK_INPUT_ID)
+                        .on_input(Message::TourAskDraftChanged)
+                        .on_submit(Message::SubmitTourAsk)
+                        .font(fonts::PROSE)
+                        .size(14)
+                        .padding([6, 9])
+                        .width(Fill),
+                        button(text("Ask").font(fonts::UI_SEMIBOLD).size(13))
+                            .padding([6, 12])
+                            .style(theme::btn_primary)
+                            .on_press_maybe(
+                                session.can_interact().then_some(Message::SubmitTourAsk)
+                            ),
+                        button(text("Cancel").font(fonts::UI).size(13))
+                            .padding([6, 10])
+                            .style(theme::btn_ghost)
+                            .on_press(Message::ToggleTourAsk),
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center),
+                ]
+                .spacing(6)
+                .width(Fill),
+            )
+            .padding([10, 12])
+            .width(Fill)
+            .style(theme::raised_card),
+        );
+    }
+
+    let left_pane = container(
+        scrollable(rail)
+            .height(Length::Fixed(460.0))
+            .style(theme::scrollable_paper),
+    )
+    .width(Length::Fixed(265.0))
+    .padding([6, 6])
+    .style(theme::soft_card);
+
+    let right_pane = scrollable(stage)
+        .height(Length::Fixed(460.0))
+        .width(Fill)
+        .style(theme::scrollable_paper);
+
+    let footer = row![
+        button(text("← Previous").font(fonts::UI_MEDIUM).size(13))
+            .padding([5, 12])
+            .style(theme::btn_default)
+            .on_press_maybe((step_idx > 0).then_some(Message::StepTour(-1))),
+        text(format!("Step {} of {}", step_idx + 1, report.steps.len()))
+            .font(fonts::MONO)
+            .size(13)
+            .color(t.ink_3),
+        button(text("Next →").font(fonts::UI_MEDIUM).size(13))
+            .padding([5, 12])
+            .style(theme::btn_default)
+            .on_press_maybe((step_idx + 1 < report.steps.len()).then_some(Message::StepTour(1))),
+        space::horizontal(),
+        button(
+            text(if forms.tour_ask_open {
+                "Hide question"
+            } else {
+                "Ask about this step"
+            })
+            .font(fonts::UI_SEMIBOLD)
+            .size(13),
+        )
+        .padding([5, 12])
+        .style(theme::btn_primary)
+        .on_press(Message::ToggleTourAsk),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center);
+
+    content
+        .push(row![left_pane, right_pane].spacing(12).width(Fill))
+        .push(hairline(t.rule_soft))
+        .push(footer)
+        .into()
 }
 
 // ---------------------------------------------------------------------------

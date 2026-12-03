@@ -4,7 +4,7 @@
       "additionalProperties": false,
       "properties": {
         "max_steps": {
-          "default": 100,
+          "default": 250,
           "description": "Model calls before a turn pauses and asks whether to keep going; continuing\ngrants as many again. Headless clients stop instead, and sub-agents have their\nown limits in `agents.d`.",
           "format": "uint32",
           "minimum": 1,
@@ -740,7 +740,7 @@
     "agent": {
       "$ref": "#/$defs/AgentSettings",
       "default": {
-        "max_steps": 100
+        "max_steps": 250
       }
     },
     "audit": {

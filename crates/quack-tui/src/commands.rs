@@ -83,6 +83,13 @@ pub(crate) const COMMANDS: &[Command] = &[
         None,
     ),
     c(
+        "steer",
+        &["whisper"],
+        "<text>",
+        "Steer the active turn at the next tool boundary (or prefix input with ! while running)",
+        None,
+    ),
+    c(
         "new",
         &["clear"],
         "",
@@ -94,6 +101,20 @@ pub(crate) const COMMANDS: &[Command] = &[
         &[],
         "[n]",
         "Go back to an earlier message: conversation, files or both (Esc Esc)",
+        None,
+    ),
+    c(
+        "diff",
+        &["changes"],
+        "[session]",
+        "Review net file changes like a local PR: reject hunks and add inline comments (Ctrl-D)",
+        None,
+    ),
+    c(
+        "tour",
+        &["walkthrough"],
+        "[session]",
+        "Guided step-by-step walkthrough of the net changes (cause -> fix -> tests)",
         None,
     ),
     c(
@@ -332,7 +353,18 @@ pub(crate) fn find(name: &str) -> Option<&'static Command> {
 
 /// Default key bindings, for the help modal.
 pub(crate) const KEYS: &[(&str, &str)] = &[
-    ("Enter", "Send the message"),
+    (
+        "Enter",
+        "Send the message (while running: start with '!' to steer)",
+    ),
+    (
+        "Tab (while running)",
+        "Toggle input between Queue and Steer mode",
+    ),
+    (
+        "Ctrl-G (while running)",
+        "Send current input as a mid-turn steer",
+    ),
     ("Shift-Enter / Alt-Enter / Ctrl-J", "New line"),
     ("Esc", "Close modal or popup; otherwise interrupt the turn"),
     (
@@ -356,6 +388,10 @@ pub(crate) const KEYS: &[(&str, &str)] = &[
         "Jump to the top or bottom of the transcript",
     ),
     ("Ctrl-T", "Show or hide the model's thinking"),
+    (
+        "Ctrl-D",
+        "Review net file changes (/diff): reject hunks & add inline comments",
+    ),
     ("/", "Slash commands; Tab completes"),
     ("@", "Mention a file in the workspace; Tab completes"),
     ("Ctrl-P", "Command palette (/help)"),

@@ -157,6 +157,8 @@ pub(crate) struct TurnCtx {
     pub audit: Option<Arc<crate::audit::AuditLog>>,
     /// Optional host-client bridge (e.g. ACP editor `fs/*` and `terminal/*`).
     pub client_bridge: Option<Arc<dyn quack_tools::ClientBridge>>,
+    /// Mid-turn user steering messages, drained at safe tool-result boundaries.
+    pub steer_rx: Option<Mutex<mpsc::UnboundedReceiver<String>>>,
 }
 
 /// What the user sent, ready for the model, and what they typed (which hooks see).
@@ -297,6 +299,59 @@ impl TurnCtx {
         }
     }
 
+    fn push_steer(&self, history: &mut Vec<Message>, raw_text: &str, m: Message) {
+        session::record_steer_message(self.log.as_ref(), &m, raw_text);
+        history.push(m);
+        if !crate::secrets::should_skip_guard(&self.network, self.setup.provider.base_url())
+            && let Ok(mut guard) = self.egress_guard.lock()
+        {
+            guard.scanned_upto = history.len();
+        }
+    }
+
+    fn drain_steers(&self) -> Vec<String> {
+        let Some(rx) = &self.steer_rx else {
+            return Vec::new();
+        };
+        let Ok(mut rx) = rx.lock() else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        while let Ok(text) = rx.try_recv() {
+            let trimmed = text.trim();
+            if !trimmed.is_empty() {
+                out.push(trimmed.to_owned());
+            }
+        }
+        out
+    }
+
+    /// Inject any pending mid-turn user steering messages as one `Message::Nudge`
+    /// (preserving KV prefix stability, sealed replies, and `current_turn` reasoning).
+    async fn apply_pending_steers(&self, history: &mut Vec<Message>, step: usize) -> bool {
+        let pending = self.drain_steers();
+        if pending.is_empty() {
+            return false;
+        }
+        let combined = pending.join("\n\n");
+        let ask_id = self.key(&format!("egress-steer-{}-{step}", self.turn.0));
+        let Ok(clean) = self.guard_egress("steer", combined, &ask_id).await else {
+            return false;
+        };
+        if clean.trim().is_empty() {
+            return false;
+        }
+        let msg = Message::Nudge {
+            content: format!("[User steer mid-turn]: {clean}"),
+        };
+        self.push_steer(history, &clean, msg);
+        self.emit(Event::SteerApplied {
+            turn: self.turn,
+            text: clean,
+        });
+        true
+    }
+
     /// Scan `system`, `session_context` (`AGENTS.md` + memory index), and any previously
     /// unscanned `history` (such as turns run on a local loopback model before switching to
     /// a remote host, or a resumed session) before sending a request to a remote provider.
@@ -397,6 +452,11 @@ impl TurnCtx {
                 Message::System { content } if !content.is_empty() => {
                     *content = self
                         .guard_egress("history:system", std::mem::take(content), &ask_id)
+                        .await?;
+                }
+                Message::Nudge { content } if !content.is_empty() => {
+                    *content = self
+                        .guard_egress("history:nudge", std::mem::take(content), &ask_id)
                         .await?;
                 }
                 _ => {}
@@ -934,17 +994,19 @@ pub(crate) async fn run(ctx: TurnCtx, mut history: Vec<Message>, prompt: Prompt)
                 continue;
             }
             let proposed_plan = match &msg {
-                Message::Assistant { content, .. }
-                    if no_calls
-                        && finish == FinishReason::Stop
-                        && prompt.planning
-                        && !ctx.cancel.is_cancelled()
-                        && ctx
-                            .perms
-                            .lock()
-                            .is_ok_and(|p| p.work_mode == WorkMode::Plan) =>
+                Message::Assistant {
+                    content, sealed, ..
+                } if no_calls
+                    && finish == FinishReason::Stop
+                    && prompt.planning
+                    && !ctx.cancel.is_cancelled()
+                    && ctx
+                        .perms
+                        .lock()
+                        .is_ok_and(|p| p.work_mode == WorkMode::Plan) =>
                 {
-                    crate::plan_reply::submitted(content).map(|plan| plan.display())
+                    crate::plan_reply::submitted(content, sealed.as_ref())
+                        .map(|plan| plan.display())
                 }
                 _ => None,
             };
@@ -971,11 +1033,25 @@ pub(crate) async fn run(ctx: TurnCtx, mut history: Vec<Message>, prompt: Prompt)
                 if let Some(text) = proposed_plan {
                     ctx.emit(Event::AssistantRewrite { text });
                     ctx.emit(Event::PlanSubmitted { turn: ctx.turn });
+                    break 'steps StepEnd::Done;
+                }
+                if !empty && !ctx.cancel.is_cancelled() {
+                    if ctx.apply_pending_steers(&mut history, steps).await {
+                        ctx.context_estimate(&history);
+                        continue;
+                    }
+                    if ctx.cancel.is_cancelled() {
+                        break 'steps StepEnd::Aborted("interrupted".into());
+                    }
                 }
                 break 'steps StepEnd::Done;
             }
             let interrupted = run_tool_calls(&ctx, &mut history, &mut recent, calls, at).await;
             if interrupted {
+                break 'steps StepEnd::Aborted("interrupted".into());
+            }
+            ctx.apply_pending_steers(&mut history, steps).await;
+            if ctx.cancel.is_cancelled() {
                 break 'steps StepEnd::Aborted("interrupted".into());
             }
             // Tool output can be large; show its weight before the next request.
@@ -985,9 +1061,24 @@ pub(crate) async fn run(ctx: TurnCtx, mut history: Vec<Message>, prompt: Prompt)
 
     match end {
         StepEnd::Done => {
+            let diff_summary = if ctx.agent.is_none()
+                && let Some(cp) = ctx.checkpoints.clone()
+            {
+                let root = ctx.setup.tool_ctx.root.clone();
+                let turn_no = ctx.turn.0;
+                tokio::task::spawn_blocking(move || {
+                    crate::net_diff::turn_summary(&cp, &root, turn_no)
+                })
+                .await
+                .ok()
+                .flatten()
+            } else {
+                None
+            };
             ctx.emit(Event::TurnComplete {
                 turn: ctx.turn,
                 usage: total,
+                diff_summary,
             });
             ctx.turn_end(json!({ "turn": ctx.turn.0, "outcome": "complete", "usage": total }));
         }

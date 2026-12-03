@@ -7,7 +7,8 @@ use std::time::Instant;
 use iced::widget::{scrollable, text_editor};
 use iced::{Point, Size, keyboard, theme, window};
 use quack_protocol::{
-    ApprovalPolicy, CompatKind, ExportFormat, ProviderHttpVersion, SessionId, WorkMode, WriteScope,
+    ApprovalPolicy, CompatKind, DiffScope, ExportFormat, ProviderHttpVersion, SessionId, WorkMode,
+    WriteScope,
 };
 
 use crate::TabId;
@@ -76,7 +77,13 @@ pub enum ModalKind {
     Context,
     Egress,
     Stats,
-    Diff { path: String },
+    Diff {
+        path: String,
+    },
+    /// Full local PR review over the net diff (reject hunks + inline comments).
+    DiffReview,
+    /// Guided Walkthrough (`/tour`) over the net diff.
+    Tour,
     Palette,
     Memory,
     Settings,
@@ -89,7 +96,9 @@ pub enum ModalKind {
     Compat,
     Keys,
     HookSetup,
-    ProviderKey { id: String },
+    ProviderKey {
+        id: String,
+    },
     Trust,
 }
 
@@ -114,6 +123,8 @@ pub enum PaletteAction {
     ProbeToolCalling,
     CheckUpdates,
     InitInstructions,
+    OpenDiffReview,
+    OpenTour,
     UndoLast,
     ToggleWorkMode,
     ToggleApprovalPolicy,
@@ -251,6 +262,34 @@ pub struct UiForms {
     // Composer quick popover toggles
     pub approvals_picker_open: bool,
     pub thinking_picker_open: bool,
+
+    // Net-diff PR review modal state
+    pub review_selected_path: Option<String>,
+    pub review_comment_anchor: Option<ReviewCommentAnchor>,
+    pub review_comment_draft: String,
+    pub review_confirm_revert_file: Option<String>,
+
+    // Guided Walkthrough (`/tour`) modal state
+    pub tour_step: usize,
+    pub tour_ask_open: bool,
+    pub tour_ask_draft: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReviewCommentAnchor {
+    pub path: String,
+    pub line_label: String,
+    pub snippet: String,
+    pub editing_id: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReviewCommentItem {
+    pub id: u64,
+    pub path: String,
+    pub line_label: String,
+    pub snippet: String,
+    pub body: String,
 }
 
 impl UiForms {
@@ -322,7 +361,7 @@ pub enum Message {
 
     // Welcome & workspace management
     PickFolder,
-    FolderPicked(Option<PathBuf>),
+    FolderPicked(Result<Option<PathBuf>, String>),
     ManualPathChanged(String),
     OpenManualPath,
     OpenFolder {
@@ -358,7 +397,7 @@ pub enum Message {
         tab: TabId,
         session: Option<String>,
         format: ExportFormat,
-        path: Option<PathBuf>,
+        result: Result<Option<PathBuf>, String>,
     },
     DismissActionError,
     DismissIssue(TabId),
@@ -368,11 +407,13 @@ pub enum Message {
     // Composer & turns
     DraftAction(text_editor::Action),
     SubmitPrompt,
+    SubmitSteer,
+    ToggleSteerMode,
     InterruptTurn,
     InterruptTab(TabId),
     HistoryStep(bool),
     PickAttachment,
-    AttachmentPicked(Option<PathBuf>),
+    AttachmentPicked(Result<Option<PathBuf>, String>),
     AttachPath(TabId, PathBuf),
     FileDropped(PathBuf),
     PasteComposer,
@@ -533,7 +574,7 @@ pub enum Message {
         key: String,
         path: String,
     },
-    SettingsFolderPicked(TabId, String, Option<PathBuf>),
+    SettingsFolderPicked(TabId, String, Result<Option<PathBuf>, String>),
     SettingsListAdd(String),
     SettingsListRemove {
         key: String,
@@ -612,5 +653,51 @@ pub enum Message {
     InitInstructions,
     RunDoctor,
     RefreshDiagnostics,
+    // Net-diff PR review
+    OpenDiffReview {
+        scope: DiffScope,
+        path: Option<String>,
+    },
+    SetDiffReviewScope(DiffScope),
+    SelectDiffReviewFile(String),
+    ToggleFileReviewed(String),
+    RejectDiffHunk {
+        path: String,
+        hunk_id: String,
+        expected_disk_hash: Option<u64>,
+    },
+    RequestRevertDiffFile(String),
+    ConfirmRevertDiffFile {
+        path: String,
+        expected_disk_hash: Option<u64>,
+    },
+    CancelRevertDiffFile,
+    StartReviewComment {
+        path: String,
+        line_label: String,
+        snippet: String,
+        editing_id: Option<u64>,
+        initial: String,
+    },
+    ReviewCommentDraftChanged(String),
+    SaveReviewComment,
+    CancelReviewComment,
+    DeleteReviewComment(u64),
+    ClearReviewComments,
+    SubmitReviewComments,
+    // Guided Walkthrough (`/tour`)
+    OpenTour {
+        scope: DiffScope,
+        regenerate: bool,
+    },
+    CancelTour,
+    SelectTourStep(usize),
+    StepTour(isize),
+    OpenTourStepInDiff {
+        file: String,
+    },
+    ToggleTourAsk,
+    TourAskDraftChanged(String),
+    SubmitTourAsk,
     Noop,
 }

@@ -193,6 +193,56 @@ async fn a_streamed_plan_with_surrounding_prose_is_submitted_and_replayed_withou
 }
 
 #[tokio::test]
+async fn a_saved_standalone_plan_without_submission_metadata_renders_on_resume() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(sse_text("No other changes are needed."))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let loaded = common::workspace_in(tmp.path(), &server.uri(), r#"["tiny"]"#, "", None);
+    let (root, _) = quack_core::sessions_dirs(&loaded);
+    let sessions = quack_store::session::ProjectSessions::new(&root, &loaded.dirs.workspace_root);
+    let plan = "Raise the per-file timeout from **2 minutes to 5 minutes**.\n\n\
+        1. Update the default and examples.\n2. Document existing installs.\n\n\
+        **Verification after approval**\n- `go test ./internal/config ./internal/extract`";
+    let raw = format!("<proposed_plan>\n{plan}\n</proposed_plan>");
+    let id = quack_store::session::new_session_id();
+    let mut log = sessions.create(&id, "mock/tiny").expect("legacy session");
+    log.append(
+        "message",
+        json!({"message": {"role": "user", "content": "Plan the timeout change."}}),
+    )
+    .expect("user turn");
+    log.append(
+        "message",
+        json!({"message": {"role": "assistant", "content": &raw}}),
+    )
+    .expect("old plan reply without a submission flag");
+    drop(log);
+
+    let mut resumed = Engine::spawn_with(Arc::new(loaded), Resume::Id(id));
+    let events = turn(&mut resumed, "Anything else?").await;
+    assert!(events.iter().any(|event| matches!(event, Event::SessionResumed { items, .. }
+        if items.iter().any(|item| matches!(item, ReplayItem::Assistant { text } if text == plan))
+    )));
+    assert!(!events.iter().any(is_submission), "replay is not approval");
+
+    let requests = bodies(&server).await;
+    let request: serde_json::Value = serde_json::from_str(&requests[0]).expect("chat request");
+    assert!(
+        request["messages"]
+            .as_array()
+            .expect("messages")
+            .iter()
+            .any(|m| m["role"] == "assistant" && m["content"] == raw),
+        "the original provider history must keep its tags"
+    );
+    resumed.shutdown().await;
+}
+
+#[tokio::test]
 async fn malformed_or_truncated_plans_do_not_submit() {
     let server = MockServer::start().await;
     let truncated = json!({"choices":[{"delta":{"content":"<proposed_plan>\nEdit and test.\n</proposed_plan>"},"finish_reason":"length"}]}).to_string();

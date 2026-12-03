@@ -12,8 +12,9 @@ A fast, terminal-native coding agent designed for open-weight models. Run it wit
 Groq, Cerebras, DeepSeek, Fireworks, Together, Alibaba Cloud, Google Gemini, xAI, and more**). It
 also works with Claude and OpenAI APIs or ChatGPT accounts.
 
-Written in Rust with a full-screen Ratatui UI, quack delivers sub-10ms startup, OS-level
-sandboxing, AST-aware command security, Tree-sitter syntax validation, and background LSP code
+Written in Rust with a full-screen Ratatui TUI and native Iced desktop app, quack delivers sub-10ms
+startup, mid-flight `!` steering, local PR-style diff review (`/diff`) and guided walkthroughs (`/tour`),
+OS-level sandboxing, AST-aware command security, Tree-sitter syntax validation, and background LSP code
 intelligence.
 
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
@@ -123,13 +124,14 @@ Keys can also be kept out of the keyring entirely: `api_key = { env = "VAR" }` i
 - **AST-aware command security**: Tree-sitter parses Bash and PowerShell commands down to AST nodes, ensuring compound commands, subshells, and aliases cannot bypass deny rules.
 - **Compiler and syntax aware**: Immediate Tree-sitter syntax validation on edits and background LSP diagnostics that guide the model to fix type or compile errors immediately.
 - **Smart context distillation**: Automatically folds passing test sequences (Cargo, Pytest, Go, Jest) and verbose build logs, keeping context compact and prompt caches warm.
-- **Transactional multi-file refactoring**: Atomic multi-file changes automatically roll back if any write fails. Revert edits instantly with `/undo` or `/rewind`.
+- **Transactional multi-file refactoring & local PR review**: Atomic multi-file changes roll back if any write fails. Revert edits with `/undo` or `/rewind`, review net changes across the last turn or whole session with `/diff` (`Ctrl-D` / `Ctrl/Cmd-D`) to reject individual hunks or pin PR-style inline line comments, and step through a Guided Walkthrough of the fix with `/tour`.
+- **Mid-flight steering (`!` prefix)**: While a turn is running, start input with `!` (or toggle with `Tab`, press `Ctrl-G` / `Ctrl+Enter`, or use `/steer`) to inject a course-correction at the next tool boundary without aborting the turn or busting KV prefix caches. Plain `Enter` continues to queue a follow-up turn.
 - **Plan with fewer prompts**: Plan + Allow reads and searches automatically, then presents proposed changes and test commands for review. Accepting the plan starts implementation with the same approval policy. A separate planner model is optional.
 - **Extensible with MCP & LSP**: Native Model Context Protocol (stdio & HTTP) support, background language servers for 10+ languages, sub-agents, generic standard Agent Skills (`SKILL.md`), and custom slash commands.
 - **Editor integration (ACP)**: Connect quack directly into your editor panel via the Agent Client Protocol.
 - **Desktop app**: `quack-gui` opens the same engine in a native window (`quack gui [PATH...]` or `/gui` from the TUI) with persistent multi-tab session restore (`[ui] gui_restore_tabs`) — first-run provider setup (API keys or browser subscription sign-in), project trust, a clickable **Network & Sandbox Boundary** header passport with strict-offline toggle, **Pre-Egress Secret Shield** controls (`redact-secret`), and live **Session Egress Ledger**, a `Cmd/Ctrl-K` **Command Palette**, full TUI keyboard shortcuts (`Shift-Tab`, `Ctrl-Y`, `Ctrl-T`, `Esc`, `Esc Esc`), and built-in slash command dispatch (`/stats`, `/tasks`, `/compat`, `/worktree`, `/plan`, `/edit`, `/permissions`, `/sandbox`, `/yolo`, `/reload`, `/copy [code]`, `/thinking`), inline click-to-rename session titles, streamed transcript with tree-sitter fenced code highlighting, hover Copy actions with toast feedback, live turn/tool timers, quiet turn summary dividers, structured `todo`/`ask_user`/`task` tool cards, turn rewind (`Files + conversation`, `Conversation only`, `Files only`, external-conflict overwrite), *Try another model* session branching, and git worktree branching into new tabs (`Worktree`), collaborative approvals (`Redact & send` on credential findings, `DenyWithFeedback`, scoped `AlwaysAllow`, plain-English shell risk summaries), step-limit pause recovery, unfocused OS attention notifications, clickable header LSP diagnostics (`DiagnosticsModal`), `StatsModal` (animated SVG token/time/tool charts), `TasksModal` (sub-agent traces & reports), `CompatModal` (other-agent folder import), `DoctorModal`, `InstructionsModal`, `ProfileModal`, `ModelModal` synthetic tool-calling probe (`/probe`), `@file` / `@file#symbol` / `@file:Lstart-Lend` precision context slices, KV-cache prefix vs uncached tail `ContextModal` with manual selective prune (`Op::PruneContext`), `/` slash autocomplete, image paste/drop/picker, sidebar file reveal and Markdown/JSON field-note export, separate plan/edit and planner-model controls, thinking-level picker, session sidebar with live duck-on-a-river plan progress and steps, paddling launch ducks, sliding rail/theme pills, smooth disclosure drawers, and weighted decision-plate transitions honoring `ui.reduced_motion`, a project & global memory viewer/editor (`MemoryModal`), a unified **Settings** page (resolved paths like `memory.path` and `sessions.path`, `quack setup` options, profiles, bundles, rules, Hooks & MCP server setup/toggles + OAuth sign-in/out, and raw `config.toml` key editing), and workspace prompt input history (`history.jsonl`) shared with the TUI. Failed sends preserve drafts and pending answers; session changes wait for engine confirmation. Slow tab startup or shutdown leaves other tabs responsive, and reloading the UI shuts down its previous engines before reconnecting. Both the TUI and desktop GUI read the shared on-disk `defaults/` folder; login-shell PATH recovery has bounded time and output. See [desktop progress and remaining work](docs/plan/15-desktop-client.md#tui-parity-telemetry--animation-polish-2026-11-28).
 
-  In the desktop sidebar, **Projects** and **Jobs** scroll vertically only. The open job appears once, and separate saved conversations with the same title get short IDs. Select a file under **Files** to review its latest recorded edit or pick an earlier one. The diff opens in **Inline** or **Side by side** view with line numbers and hunk navigation; it shows what that edit changed, not the net change for the job.
+  In the desktop sidebar, **Projects** and **Jobs** scroll vertically only. The open job appears once, and separate saved conversations with the same title get short IDs. Select a file under **Files** to inspect a single historical edit, or open **Review** (`Ctrl/Cmd+D`, `/diff`) for the full net-diff PR review with per-hunk rejection and inline line comments, **Walkthrough** (`/tour`) for a diff-grounded step-by-step tour, and `!` (or the **! Steer** toggle / `Ctrl+Enter`) to steer a running turn mid-flight. Diff views support **Inline** or **Side by side** layout with line numbers and hunk navigation. Under WSL2 (WSLg), `quack-gui` launches out of the box by defaulting to `tiny-skia` rendering over X11 (override with `ICED_BACKEND`, `WGPU_BACKEND`, `QUACK_GUI_WAYLAND=1`, or `QUACK_GUI_WSL_DEFAULTS=0`), falls back from XDG Desktop Portals to `zenity`/`kdialog` for file pickers (or guides you to enter a path directly), and writes diagnostics to `quack-gui.log`.
 
 ---
 
@@ -162,6 +164,12 @@ Keys can also be kept out of the keyring entirely: `api_key = { env = "VAR" }` i
 - **Transactional guarantees**: Multi-file refactors check all changes before writing. If any single change fails, all touched files roll back to their original state.
 - `str_replace` and `apply_patch` require a prior read or write before changing an existing file and reject a stale read. Hashline tracks file versions and the numbered ranges shown to the model.
 - **Distilled test output**: Build and test outputs (Cargo, Pytest, unittest, Go test, Jest, TAP, and compiler progress lines) strip ANSI escape codes, fold passing tests (`[... 42 passed tests omitted ...]`), collapse Cargo file-lock waits and repeated manifest warnings, spill truncated output to a temp file when trimmed, and retain assertion failures and stack traces while preserving context space.
+
+### Review, Walkthroughs & Steering
+
+- **Mid-flight steering (`!` prefix)**: While a turn is running, start your input with `!` (for example, `!keep the old signature for callers`) to steer the active turn at the next safe tool boundary without aborting or busting KV prefix caches. Both the TUI and desktop app highlight steer mode live; `Tab` toggles `Queue ↔ Steer`, `Ctrl-G` (TUI) / `Ctrl+Enter` (GUI) and `/steer` (`/whisper`) also trigger steer, and plain `Enter` continues to queue a follow-up turn.
+- **Local PR review (`/diff`, `Ctrl-D` / `Ctrl/Cmd-D`)**: Collapses intermediate edits, sub-agent changes, and shadow-git shell mutations into one clean net diff (`Last turn` or `Whole session`). Mark files reviewed, safely reject individual hunks (automatically rebasing undo checkpoints, invalidating stale reads, and notifying LSP and the model), revert whole files, or pin PR-style inline line comments and send them together as one structured follow-up turn.
+- **Guided walkthrough (`/tour` / `/walkthrough`)**: Explains the verified net diff as an ordered architectural tour with grounded diff excerpts, `Open in Diff` jumps, and `Ask about this step` follow-ups. Runs off-history as a standalone utility request and caches by diff fingerprint across `/resume` so your conversation history and prompt cache stay untouched.
 
 ### Code Intelligence (LSP)
 
@@ -210,6 +218,7 @@ without starting implementation. See [work modes and approvals](docs/modes.md) f
 configuration and migration from older modes.
 
 - **Interactive plan review**: `/plan` reads and searches, asks clarifying questions, and presents proposed changes and tests. An explicitly submitted plan opens the review bar in the TUI and desktop app, even if the model adds an introduction or closing note. Ordinary answers don't open it. You can implement the plan, start implementation with fresh context, or keep planning. Work mode and approvals survive reload and resume, subject to system policy.
+  Reopening a conversation shows saved plans as Markdown without opening another review prompt.
 - **Dual-model planning**: Use a large model to architect the plan (`[model] planner = "..."`) while your daily model carries out the implementation steps.
 - **Sub-agents**: Delegate work to isolated sub-agents using the `task` tool:
   - `explore`: Read-only scout that searches the codebase and returns file paths and line ranges, keeping exploratory reads out of the primary context.
@@ -222,7 +231,7 @@ configuration and migration from older modes.
 - **Lossless compaction**: Compaction preserves the original user prompt and files changed to date.
 - **Context analytics**: `/context` visualizes token distribution across prompts, tools, and history; `/stats` graphs cumulative token usage, latency, and session cost.
 - **Session persistence & retention**: Every session is written incrementally and survives crashes. Continue seamlessly with `quack --continue` or `/resume`, prune older transcripts with `quack sessions prune --older-than 30d [--all] [--dry-run]`, or enable automatic startup retention cleanup with `[sessions] retention_days`.
-- **Time travel and branches**: `/undo` rolls back file changes (including mutating shell commands via private shadow git snapshots); `/rewind` reverts files and conversation turns to any previous point; `/fork` branches a session into a new thread, and `/fork --worktree [name]` (or `quack --worktree <name>`) isolates the branch in a git worktree under `.quack/worktrees/<name>`.
+- **Time travel and branches**: `/undo` rolls back file changes (including mutating shell commands via private shadow git snapshots); `/rewind` reverts files and conversation turns to any previous point; `/diff` (`Ctrl-D` / `Ctrl/Cmd-D`) reviews the net diff of the last turn or whole session with safe per-hunk rejection and inline line comments; `/tour` (`/walkthrough`) generates a cached, off-history step-by-step walkthrough grounded in the verified net diff; `/fork` branches a session into a new thread, and `/fork --worktree [name]` (or `quack --worktree <name>`) isolates the branch in a git worktree under `.quack/worktrees/<name>`.
 - **Persistent memory**: Maintains project and global memory notes (`/memory`), auto-detecting corrections and preferences across sessions.
 - **Instruction hierarchy**: Automatically loads instructions from `AGENTS.md` (and imports existing `CLAUDE.md`, `.cursorrules`, or Copilot files).
 
@@ -510,7 +519,7 @@ WSL, try the full hostname and check [Microsoft's WSL VPN and DNS tunneling guid
 **`[agent]`**
 | Key | Default | Description |
 |---|---|---|
-| `max_steps` | `100` | Model calls per turn before it pauses and asks whether to keep going (headless runs stop instead). Sub-agents have their own limits in `agents.d` |
+| `max_steps` | `250` | Model calls per turn before it pauses and asks whether to keep going (headless runs stop instead). Sub-agents have their own limits in `agents.d` |
 
 **`[ui]`**
 | Key | Default | Description |

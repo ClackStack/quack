@@ -230,9 +230,12 @@ fn finding_context(kind: &str, location: &str) -> SecretFindingContext {
     };
     let source = match location {
         "user_prompt" => "Prompt text".into(),
+        "steer" => "Steering message".into(),
+        "tour" => "Walkthrough diff context".into(),
         "system_prompt" => "System prompt".into(),
         "session_context" => "Session context".into(),
         "history:user" => "Earlier user message".into(),
+        "history:nudge" => "Earlier steering message".into(),
         "history:assistant" => "Earlier model reply".into(),
         "history:tool" => "Earlier tool output".into(),
         "history:compaction" => "Conversation summary".into(),

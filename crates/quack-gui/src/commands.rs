@@ -155,6 +155,27 @@ pub const BUILTIN_COMMANDS: &[SlashCommandDef] = &[
         false,
     ),
     cmd(
+        "diff",
+        &["changes"],
+        "[session]",
+        "Review net file changes like a local PR: reject hunks & add inline comments (Ctrl/Cmd+D)",
+        false,
+    ),
+    cmd(
+        "tour",
+        &["walkthrough"],
+        "[session]",
+        "Guided step-by-step walkthrough of the net changes",
+        false,
+    ),
+    cmd(
+        "steer",
+        &["whisper"],
+        "<text>",
+        "Steer the active turn at the next step (or start input with ! while running)",
+        false,
+    ),
+    cmd(
         "stats",
         &["usage", "cost"],
         "",
@@ -779,6 +800,20 @@ pub fn palette_entries(
             "Session",
             Some("Esc Esc"),
             PaletteAction::OpenModal(ModalKind::Rewind),
+        ),
+        (
+            "Review net diff (/diff)",
+            "Local PR review: reject hunks and pin inline line comments",
+            "Session",
+            Some("Ctrl/Cmd+D"),
+            PaletteAction::OpenDiffReview,
+        ),
+        (
+            "Guided walkthrough (/tour)",
+            "Step-by-step plain-English tour of the net changes",
+            "Session",
+            None,
+            PaletteAction::OpenTour,
         ),
         (
             "Undo last file edit",

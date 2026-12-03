@@ -195,6 +195,12 @@ pub fn fallback_summary(history: &[Message]) -> String {
                 let first = content.lines().next().unwrap_or_default();
                 lines.push(format!("- user: {}", clip_line(first, 200)));
             }
+            Message::Nudge { content } => {
+                if let Some(steer) = content.strip_prefix("[User steer mid-turn]: ") {
+                    let first = steer.lines().next().unwrap_or_default();
+                    lines.push(format!("- user (steer): {}", clip_line(first, 200)));
+                }
+            }
             Message::Assistant { tool_calls, .. } => lines.extend(
                 tool_calls
                     .iter()

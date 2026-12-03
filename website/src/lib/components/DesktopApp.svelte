@@ -35,7 +35,7 @@
 			points: [
 				['Decision, rule & secret actions', 'Approve writes, save scoped rules, explain why not, or choose Redact & send / Allowlist on Pre-Egress Secret Shield alerts.'],
 				['Precision @ slices & planner strip', 'Attach @file#symbol or @file:Lstart-Lend slices via tree-sitter and images, and switch mode, permissions, main model, and planner model below.'],
-				['Exports, undo & memory', 'Branch jobs, try another model from a turn, export Markdown or JSON, Undo last writes, and open shared Memory notes.']
+				['Local PR review, tour & undo', 'Review the net diff with Ctrl/Cmd+D (/diff) to reject individual hunks or pin inline line comments, run a /tour walkthrough, branch jobs, or undo writes.']
 			],
 			alt: 'quack desktop app paused for approval on a diff preview of src/pond/ducks.ts, with numbered additions, Approve change, Allow for this session, Save rule, Not this — tell quack why, header boundary pills, and model/planner controls below the composer'
 		},
@@ -63,7 +63,7 @@
 			points: [
 				['KV prefix vs prunable tail', 'Inspect immutable KV prefix, session context, and prunable tail zones in /context and manually Trim stale items without busting the cache.'],
 				['Per-call cache chart', 'Compare sent tokens, % reused from cache, throughput (tok/s), time to first token, and automatic pruning thresholds.'],
-				['Modal parity & Cmd/Ctrl-K', 'Open /doctor, /diagnostics, /instructions, /profiles, or transcript exports directly from the palette or / slash menu.']
+				['Mid-flight steering & modals', 'Start input with ! (or toggle ! Steer / Ctrl+Enter) to nudge a running turn without busting KV caches, or jump to /diff, /tour, /doctor, and exports via Cmd/Ctrl-K.']
 			],
 			alt: 'quack desktop app settled conversation showing collapsed thinking toggle, written lines in src/pond/ducks.ts, 16% context meter with pruning tick, 80% cache hit usage sparkline at 43 tok/s, and attachment buttons below the composer'
 		},
@@ -239,7 +239,7 @@
 
 <Plate id="desktop" color="var(--color-duck)">
 	<PlateHeading title="The same engine, in a window">
-		Prefer a native window for reviewing diffs, secret alerts, and parallel repositories? <code class="text-[0.95em]">quack-gui</code>
+		Prefer a native window for local PR diff reviews, guided walkthroughs, mid-flight <code class="text-[0.95em]">!</code> steering, secret alerts, and parallel repositories? <code class="text-[0.95em]">quack-gui</code>
 		runs the same <code class="text-[0.95em]">quack-core</code> engine in a native Iced window —
 		complete with a <code class="text-[0.95em]">Cmd/Ctrl-K</code> command palette and live egress ledger, and
 		no background server port or telemetry on Linux, macOS, and Windows.

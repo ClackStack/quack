@@ -48,6 +48,11 @@ fn markdown(header: &Header<'_>, items: &[ReplayItem]) -> String {
                 out.push_str(text.trim_end());
                 out.push('\n');
             }
+            ReplayItem::Steer { text } => {
+                out.push_str("### You (steer)\n\n");
+                out.push_str(text.trim_end());
+                out.push('\n');
+            }
             ReplayItem::Assistant { text } => {
                 out.push_str("## quack\n\n");
                 out.push_str(text.trim_end());

@@ -160,6 +160,13 @@ impl App {
                 self.queued = true;
                 self.note(format!("queued, waiting for {waiting_for}"));
             }
+            Event::SteerQueued { .. } => {
+                self.steer_queued = self.steer_queued.saturating_add(1);
+            }
+            Event::SteerApplied { text, .. } => {
+                self.steer_queued = 0;
+                self.transcript.push(Entry::Steer(text));
+            }
             Event::SessionConfigured { session } => {
                 if self
                     .session_id
@@ -168,6 +175,10 @@ impl App {
                 {
                     self.review = None;
                     self.plan_turn = None;
+                    self.diff_review = None;
+                    self.tour_view = None;
+                    self.review_comments.clear();
+                    self.reviewed_files.clear();
                 }
                 self.session_id = Some(session.id.0);
                 if std::mem::take(&mut self.starting_new) {
@@ -283,6 +294,22 @@ impl App {
             Event::McpPrompts { prompts } => {
                 self.mcp_prompts = prompts;
                 self.popup_epoch = self.popup_epoch.wrapping_add(1);
+            }
+            Event::TourUpdated { report } => {
+                if let Some(tour) = &mut self.tour_view {
+                    tour.set_report(*report);
+                }
+            }
+            Event::NetDiff { report } => {
+                if let Some(diff) = &mut self.diff_review {
+                    let jump = self.pending_diff_jump.take();
+                    let (jpath, jline) = match &jump {
+                        Some((p, l)) => (Some(p.as_str()), *l),
+                        None => (None, None),
+                    };
+                    diff.status = None;
+                    diff.set_report(*report, jpath, jline);
+                }
             }
             Event::FilesRestored {
                 restored,
@@ -558,6 +585,7 @@ impl App {
                 for item in items {
                     self.transcript.push(match item {
                         ReplayItem::User { text } => Entry::User(text),
+                        ReplayItem::Steer { text } => Entry::Steer(text),
                         ReplayItem::Assistant { text } => Entry::Assistant(text),
                         ReplayItem::Tool {
                             summary,
@@ -765,7 +793,11 @@ impl App {
             } => self.note(format!(
                 "── earlier conversation summarized: {replaced} messages → ~{summary_tokens} tokens ──"
             )),
-            Event::TurnComplete { turn, usage } => {
+            Event::TurnComplete {
+                turn,
+                usage,
+                diff_summary,
+            } => {
                 if self
                     .plan_turn
                     .as_ref()
@@ -774,6 +806,8 @@ impl App {
                     return;
                 }
                 self.turn_running = false;
+                self.steer_mode = false;
+                self.steer_queued = 0;
                 if let Some((used, _)) = self.context {
                     self.growth.push(used);
                 }
@@ -793,6 +827,15 @@ impl App {
                     }
                     if let Some(tps) = self.speed {
                         parts.push(format!("{tps:.0} t/s"));
+                    }
+                    if let Some(ds) = diff_summary {
+                        parts.push(format!(
+                            "{} file{} (+{} -{}) · /diff · /tour",
+                            ds.files,
+                            if ds.files == 1 { "" } else { "s" },
+                            ds.adds,
+                            ds.dels
+                        ));
                     }
                     self.transcript.push(Entry::TurnSummary(parts.join(" · ")));
                 }
@@ -855,6 +898,8 @@ impl App {
                     return;
                 }
                 self.turn_running = false;
+                self.steer_mode = false;
+                self.steer_queued = 0;
                 self.turn_started = None;
                 self.approval = None;
                 self.asking = None;

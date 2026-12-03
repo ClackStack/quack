@@ -1,7 +1,7 @@
 //! Session persistence: what the engine records, and rebuilding history on resume.
 //!
 //! Record types: `session_start`, `resume`, `message` (one chat message, exactly as sent;
-//! `plan_submitted` hides the submission tags in the replayed transcript),
+//! `plan_submitted` identifies live submissions in the replayed transcript),
 //! `tool` (UI summary of a tool call, with `detail` when the tool returned one), `usage` (with
 //! `cost` when priced), `agent_usage` (the
 //! same for a sub-agent's request, for `/stats`), `prune` (tool results replaced),
@@ -308,6 +308,9 @@ pub(crate) struct Replayed {
     pub planner_start: Option<usize>,
     /// Pinned opening `<context>` text recorded at session start, when present.
     pub session_context: Option<String>,
+    /// Most recently saved Guided Walkthroughs by scope, restored on `/resume`.
+    pub saved_tours:
+        std::collections::HashMap<quack_protocol::DiffScope, quack_protocol::TourReport>,
 }
 
 /// Rebuild model history, the display transcript and the plan from a session's records.
@@ -322,6 +325,7 @@ pub(crate) fn replay(records: &[Record]) -> Replayed {
     let mut saw_skill_record = false;
     let mut planner_start: Option<usize> = None;
     let mut session_context: Option<String> = None;
+    let mut saved_tours = std::collections::HashMap::new();
     // `(history index, items length)` at each user message, to cut the transcript on rewind.
     let mut marks: Vec<(usize, usize)> = Vec::new();
     for r in records {
@@ -343,7 +347,10 @@ pub(crate) fn replay(records: &[Record]) -> Replayed {
                         });
                     }
                     Message::Assistant {
-                        content, reasoning, ..
+                        content,
+                        reasoning,
+                        tool_calls,
+                        sealed,
                     } => {
                         // Thinking streamed before the reply; the desktop client shows it
                         // collapsed. Sealed reasoning stays in `sealed` and is not shown.
@@ -360,12 +367,24 @@ pub(crate) fn replay(records: &[Record]) -> Replayed {
                             let plan = if r.data.get("plan_submitted").and_then(|v| v.as_bool())
                                 == Some(true)
                             {
-                                crate::plan_reply::submitted(content)
+                                crate::plan_reply::submitted(content, sealed.as_ref())
+                                    .or_else(|| crate::plan_reply::submitted(content, None))
+                            } else if tool_calls.is_empty() {
+                                crate::plan_reply::historical(content, sealed.as_ref())
                             } else {
                                 None
                             };
                             items.push(ReplayItem::Assistant {
                                 text: plan.map_or_else(|| content.clone(), |plan| plan.display()),
+                            });
+                        }
+                    }
+                    Message::Nudge { .. } => {
+                        if let Some(text) =
+                            r.data.get("steer_text").and_then(serde_json::Value::as_str)
+                        {
+                            items.push(ReplayItem::Steer {
+                                text: text.to_owned(),
                             });
                         }
                     }
@@ -503,6 +522,13 @@ pub(crate) fn replay(records: &[Record]) -> Replayed {
                     session_context = Some(text.to_owned());
                 }
             }
+            "tour" => {
+                if let Some(report) = r.data.get("report").and_then(|v| {
+                    <quack_protocol::TourReport as serde::Deserialize>::deserialize(v).ok()
+                }) {
+                    saved_tours.insert(report.scope, report);
+                }
+            }
             "mode" if r.data.get("work_mode").and_then(|v| v.as_str()) == Some("edit") => {
                 planner_start = None;
             }
@@ -522,6 +548,7 @@ pub(crate) fn replay(records: &[Record]) -> Replayed {
         mcp_usage,
         planner_start,
         session_context,
+        saved_tours,
     }
 }
 
@@ -598,6 +625,10 @@ pub(crate) fn record_message(log: Option<&SharedLog>, m: &Message, plan_submitte
         json!({ "message": m })
     };
     record(log, "message", data);
+}
+
+pub(crate) fn record_steer_message(log: Option<&SharedLog>, m: &Message, text: &str) {
+    record(log, "message", json!({ "message": m, "steer_text": text }));
 }
 
 /// One attempted model call's usage (null when unreported), and its price when known.

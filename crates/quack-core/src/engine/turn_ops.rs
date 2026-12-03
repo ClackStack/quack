@@ -35,9 +35,35 @@ impl Engine {
         self.start_turn(items, done).await;
     }
 
+    pub(super) async fn steer(
+        &mut self,
+        text: String,
+        done: &mpsc::Sender<(TurnId, Vec<Message>)>,
+    ) {
+        let trimmed = text.trim().to_owned();
+        if trimmed.is_empty() {
+            return;
+        }
+        if let Some(running) = &self.running
+            && let Some(tx) = &running.steer_tx
+            && tx.send(trimmed.clone()).is_ok()
+        {
+            self.emit(Event::SteerQueued {
+                turn: running.turn,
+                text: trimmed,
+            });
+            return;
+        }
+        // If no steerable turn is active (for example the turn just ended, or `/compact`
+        // is running), fall back seamlessly to a normal user turn so input is never lost.
+        self.user_turn(vec![InputItem::Text { text: trimmed }], true, done)
+            .await;
+    }
+
     pub(super) fn interrupt(&mut self) {
-        if let Some((_, cancel)) = &self.running {
-            cancel.cancel();
+        if let Some(running) = &mut self.running {
+            running.steer_tx = None;
+            running.cancel.cancel();
         }
         self.queued.clear();
     }
@@ -157,6 +183,7 @@ impl Engine {
             egress_guard,
             audit: self.audit.clone(),
             client_bridge: self.effective_client_bridge(),
+            steer_rx: None,
         }
     }
 
@@ -176,7 +203,11 @@ impl Engine {
         self.next_turn += 1;
         let turn = TurnId(self.next_turn);
         let cancel = CancellationToken::new();
-        self.running = Some((turn, cancel.clone()));
+        self.running = Some(RunningTurn {
+            turn,
+            cancel: cancel.clone(),
+            steer_tx: None,
+        });
         let setup = convo.setup.clone();
         let perms = convo.perms.clone();
         let nested = convo.nested.clone();
@@ -208,6 +239,7 @@ impl Engine {
                 Ok(()) => Event::TurnComplete {
                     turn,
                     usage: Default::default(),
+                    diff_summary: None,
                 },
                 Err(reason) => Event::TurnAborted { turn, reason },
             });
@@ -437,10 +469,16 @@ impl Engine {
             }
         }
         let cancel = CancellationToken::new();
-        self.running = Some((turn, cancel.clone()));
+        let (steer_tx, steer_rx) = mpsc::unbounded_channel();
+        self.running = Some(RunningTurn {
+            turn,
+            cancel: cancel.clone(),
+            steer_tx: Some(steer_tx),
+        });
         let pool = self.pool();
         let ctx = TurnCtx {
             checkpoints: self.checkpoints(),
+            steer_rx: Some(Mutex::new(steer_rx)),
             ..self.turn_ctx(
                 turn,
                 setup,

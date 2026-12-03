@@ -331,7 +331,9 @@ pub(crate) fn replay(items: Vec<ReplayItem>) -> Vec<Value> {
         .into_iter()
         .enumerate()
         .map(|(i, item)| match item {
-            ReplayItem::User { text } => chunk("user_message_chunk", &text),
+            ReplayItem::User { text } | ReplayItem::Steer { text } => {
+                chunk("user_message_chunk", &text)
+            }
             ReplayItem::Assistant { text } => chunk("agent_message_chunk", &text),
             ReplayItem::Tool {
                 summary,

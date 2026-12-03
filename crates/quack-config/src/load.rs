@@ -663,6 +663,15 @@ mod tests {
     }
 
     #[test]
+    fn model_step_limit_defaults_to_250_unless_configured() {
+        let f = Fixture::new();
+        assert_eq!(f.load().settings.agent.max_steps.get(), 250);
+
+        f.write("user/config.toml", "[agent]\nmax_steps = 100");
+        assert_eq!(f.load().settings.agent.max_steps.get(), 100);
+    }
+
+    #[test]
     fn session_defaults_can_be_overridden_independently() {
         let f = Fixture::new();
         let fresh = f.load();

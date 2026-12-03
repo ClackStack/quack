@@ -58,7 +58,7 @@ pub struct AgentSettings {
 impl Default for AgentSettings {
     fn default() -> Self {
         Self {
-            max_steps: std::num::NonZeroU32::new(100).expect("100 is positive"),
+            max_steps: std::num::NonZeroU32::new(250).expect("250 is positive"),
         }
     }
 }

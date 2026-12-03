@@ -87,6 +87,7 @@ impl Dirs {
         let platform = platform_dirs(env, &home);
 
         let user_data = user_data_dir(env);
+        let user_cache = user_cache_dir(env);
         let defaults = match var("DEFAULTS_DIR") {
             Some(v) if v == "none" => None,
             Some(v) => Some(PathBuf::from(v)),
@@ -105,7 +106,7 @@ impl Dirs {
             ignored_system_dir,
             registry_policy,
             user_config: var("CONFIG_DIR").map_or(platform.config, PathBuf::from),
-            user_cache: var("CACHE_DIR").map_or(platform.cache, PathBuf::from),
+            user_cache,
             user_data,
             project: workspace_root.join(PROJECT_DIR_NAME),
             cwd: cwd.to_path_buf(),
@@ -170,6 +171,16 @@ pub fn user_data_dir(env: Env<'_>) -> PathBuf {
     env(&format!("{ENV_PREFIX}DATA_DIR"))
         .filter(|v| !v.is_empty())
         .map_or_else(|| platform_dirs(env, &home).data, PathBuf::from)
+}
+
+/// The user cache directory alone, without looking at the workspace.
+pub fn user_cache_dir(env: Env<'_>) -> PathBuf {
+    let home = env(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+        .map(PathBuf::from)
+        .unwrap_or_default();
+    env(&format!("{ENV_PREFIX}CACHE_DIR"))
+        .filter(|v| !v.is_empty())
+        .map_or_else(|| platform_dirs(env, &home).cache, PathBuf::from)
 }
 
 struct PlatformDirs {

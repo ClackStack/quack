@@ -89,6 +89,27 @@ pub fn view<'a>(
     }
 
     // Live activity strip at the bottom while queued or actively running.
+    if !session.pending_steers.is_empty() {
+        let preview = compact_snippet(&session.pending_steers.join(" · "), 120);
+        list = list.push(
+            container(
+                row![
+                    status_dot(t.warn, 7.0),
+                    text(format!("Steer queued for next step — {preview}"))
+                        .font(fonts::PROSE_ITALIC)
+                        .size(14.5)
+                        .color(t.beak_ink)
+                        .width(Fill)
+                        .wrapping(text::Wrapping::WordOrGlyph),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            )
+            .padding([8, 12])
+            .width(Fill)
+            .style(theme::notice_box(NoticeTone::Warn)),
+        );
+    }
     if let Some(reason) = &session.queued_reason {
         list = list.push(
             container(
@@ -532,6 +553,27 @@ fn render_item<'a>(
             )
         }
 
+        TranscriptItem::Steer { text: body, .. } => container(
+            row![
+                text("! STEER")
+                    .font(fonts::UI_SEMIBOLD)
+                    .size(11.5)
+                    .color(t.beak_ink),
+                text(body)
+                    .font(fonts::PROSE)
+                    .size(15.5)
+                    .line_height(1.5)
+                    .color(t.ink)
+                    .width(Fill)
+                    .wrapping(text::Wrapping::WordOrGlyph),
+            ]
+            .spacing(10)
+            .align_y(Alignment::Start),
+        )
+        .padding([10, 14])
+        .width(Fill)
+        .style(theme::notice_box(NoticeTone::Warn))
+        .into(),
         TranscriptItem::Assistant {
             text: raw,
             markdown,
@@ -706,14 +748,53 @@ fn render_item<'a>(
             .into()
         }
 
-        TranscriptItem::TurnSummary { text: meta, .. } => row![
-            hairline(t.rule_soft),
-            container(text(meta).font(fonts::MONO).size(12.5).color(t.ink_3)).padding([0, 8]),
-            hairline(t.rule_soft),
-        ]
-        .align_y(Alignment::Center)
-        .width(Fill)
-        .into(),
+        TranscriptItem::TurnSummary {
+            text: meta,
+            diff_summary,
+            ..
+        } => {
+            let line = row![
+                hairline(t.rule_soft),
+                container(text(meta).font(fonts::MONO).size(12.5).color(t.ink_3)).padding([0, 8]),
+                hairline(t.rule_soft),
+            ]
+            .align_y(Alignment::Center)
+            .width(Fill);
+            if let Some(ds) = diff_summary {
+                let label = format!(
+                    "Review {} file{} (+{} −{})",
+                    ds.files,
+                    if ds.files == 1 { "" } else { "s" },
+                    ds.adds,
+                    ds.dels
+                );
+                let actions = row![
+                    space::horizontal(),
+                    button(text(label).font(fonts::UI_MEDIUM).size(12.5))
+                        .padding([3, 10])
+                        .style(theme::btn_pill(false))
+                        .on_press_maybe(session.can_interact().then_some(
+                            Message::OpenDiffReview {
+                                scope: quack_protocol::DiffScope::LastTurn,
+                                path: None,
+                            }
+                        )),
+                    button(text("Walkthrough").font(fonts::UI_MEDIUM).size(12.5))
+                        .padding([3, 10])
+                        .style(theme::btn_pill(false))
+                        .on_press_maybe(session.can_interact().then_some(Message::OpenTour {
+                            scope: quack_protocol::DiffScope::LastTurn,
+                            regenerate: false,
+                        })),
+                    space::horizontal(),
+                ]
+                .spacing(8)
+                .width(Fill);
+                column![line, actions].spacing(6).width(Fill).into()
+            } else {
+                line.into()
+            }
+        }
     }
 }
 

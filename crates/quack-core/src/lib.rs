@@ -21,6 +21,7 @@ mod mcp;
 mod mcp_ask;
 mod mentions;
 mod models;
+mod net_diff;
 mod nudge;
 mod plan_reply;
 mod sandbox;
@@ -29,6 +30,7 @@ mod session;
 pub mod setup;
 mod startup;
 mod stats;
+mod tour;
 mod turn;
 mod watch;
 

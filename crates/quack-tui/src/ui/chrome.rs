@@ -107,9 +107,33 @@ pub(super) fn draw_attachments(f: &mut Frame<'_>, app: &App, area: Rect) {
 }
 
 pub(super) fn draw_input(f: &mut Frame<'_>, app: &App, area: Rect) {
-    let block = Block::bordered()
+    let steer_active = app.is_steer_input();
+    let mut block = Block::bordered()
         .border_set(app.glyphs.border)
-        .border_style(app.theme.border);
+        .border_style(if steer_active {
+            app.theme.warn
+        } else {
+            app.theme.border
+        });
+    if app.can_steer_input() {
+        let title = if steer_active {
+            if app.steer_mode && !app.input.text().trim_start().starts_with('!') {
+                " ! steer active turn · Tab to queue "
+            } else {
+                " ! steer active turn "
+            }
+        } else if area.width >= 58 {
+            " start with '!' to steer · Enter queues next turn "
+        } else {
+            " '!' to steer · Enter queues "
+        };
+        let title_style = if steer_active {
+            app.theme.warn
+        } else {
+            app.theme.dim
+        };
+        block = block.title(Line::from(Span::styled(title, title_style)));
+    }
     let inner = block.inner(area);
     let layout = app.input.layout(input_width(area.width));
     let (cur_row, cur_col) = layout.cursor;
@@ -117,6 +141,7 @@ pub(super) fn draw_input(f: &mut Frame<'_>, app: &App, area: Rect) {
     let first = cur_row.saturating_sub(visible - 1);
     app.input_view.set((inner, first));
     let widths: Vec<usize> = layout.rows.iter().map(|r| r.width()).collect();
+    let show_steer_hint = app.can_steer_input() && app.input.is_empty();
     let lines: Vec<Line<'_>> = layout
         .rows
         .into_iter()
@@ -124,12 +149,29 @@ pub(super) fn draw_input(f: &mut Frame<'_>, app: &App, area: Rect) {
         .skip(first)
         .take(visible)
         .map(|(i, l)| {
-            let lead = if i == 0 {
-                format!("{} ", app.glyphs.prompt)
+            let (lead, lead_style) = if i == 0 {
+                if steer_active {
+                    ("! ".into(), app.theme.warn)
+                } else {
+                    (format!("{} ", app.glyphs.prompt), app.theme.accent)
+                }
             } else {
-                "  ".into()
+                ("  ".into(), app.theme.accent)
             };
-            Line::from(vec![Span::styled(lead, app.theme.accent), Span::raw(l)])
+            if i == 0 && show_steer_hint {
+                let hint = if steer_active {
+                    "Steer this turn at next step (Enter sends, Tab switches to queue)…"
+                } else {
+                    "Start input with '!' to steer this turn, or type to queue…"
+                };
+                let max_hint = input_width(area.width);
+                Line::from(vec![
+                    Span::styled(lead, lead_style),
+                    Span::styled(truncate(hint, max_hint), app.theme.dim),
+                ])
+            } else {
+                Line::from(vec![Span::styled(lead, lead_style), Span::raw(l)])
+            }
         })
         .collect();
     f.render_widget(Paragraph::new(lines).block(block), area);
@@ -143,7 +185,11 @@ pub(super) fn draw_input(f: &mut Frame<'_>, app: &App, area: Rect) {
             widths.get(r).copied().unwrap_or(0)
         });
     }
-    if app.modal.is_none() && app.hook_form.is_none() {
+    if app.modal.is_none()
+        && app.hook_form.is_none()
+        && app.diff_review.is_none()
+        && app.tour_view.is_none()
+    {
         let x = inner.x + 2 + u16::try_from(cur_col).unwrap_or(0);
         let y = inner.y + u16::try_from(cur_row - first).unwrap_or(0);
         f.set_cursor_position((x.min(inner.right().saturating_sub(1)), y));
@@ -248,6 +294,11 @@ pub(super) fn draw_status(
             format!("{} {}{clock}", app.spinner(), activity(app)),
             t.accent,
         ));
+        if app.steer_queued > 0 {
+            right.push(Span::styled(" · steer pending", t.warn));
+        } else if app.queued {
+            right.push(Span::styled(" · queued", t.warn));
+        }
         if copied.is_none() {
             right.push(Span::styled(" · esc to interrupt", t.dim));
         }

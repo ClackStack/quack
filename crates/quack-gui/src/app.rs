@@ -333,19 +333,24 @@ impl QuackApp {
                     return Task::none();
                 }
                 Task::perform(
-                    async {
-                        rfd::AsyncFileDialog::new()
-                            .set_title("Open project folder")
-                            .pick_folder()
-                            .await
-                            .map(|h| h.path().to_path_buf())
-                    },
+                    desktop::dialog::pick_folder("Open project folder", None),
                     Message::FolderPicked,
                 )
             }
 
-            Message::FolderPicked(Some(path)) => self.open_workspace(path, Resume::Latest, true),
-            Message::FolderPicked(None) => Task::none(),
+            Message::FolderPicked(Ok(Some(path))) => {
+                self.open_workspace(path, Resume::Latest, true)
+            }
+            Message::FolderPicked(Ok(None)) => Task::none(),
+            Message::FolderPicked(Err(err)) => {
+                if self.active_session().is_none() {
+                    self.open_error = Some(format!("{err}, or enter a folder path above"));
+                    operation::focus(views::welcome::MANUAL_PATH_ID)
+                } else {
+                    self.show_error_toast(err);
+                    Task::none()
+                }
+            }
 
             Message::ManualPathChanged(val) => {
                 self.forms.manual_path = val;
@@ -550,21 +555,18 @@ impl QuackApp {
                     ExportFormat::Json => ("JSON", "json"),
                 };
                 Task::perform(
-                    async move {
-                        rfd::AsyncFileDialog::new()
-                            .set_title("Export session")
-                            .set_directory(directory)
-                            .set_file_name(format!("quack-session.{extension}"))
-                            .add_filter(label, &[extension])
-                            .save_file()
-                            .await
-                            .map(|file| file.path().to_path_buf())
-                    },
-                    move |path| Message::ExportPathPicked {
+                    desktop::dialog::save_file(
+                        "Export session",
+                        Some(directory),
+                        format!("quack-session.{extension}"),
+                        label,
+                        extension,
+                    ),
+                    move |result| Message::ExportPathPicked {
                         tab,
                         session: session.clone(),
                         format,
-                        path,
+                        result,
                     },
                 )
             }
@@ -572,26 +574,30 @@ impl QuackApp {
                 tab,
                 session,
                 format,
-                path,
+                result,
             } => {
-                if let Some(path) = path {
-                    if self
-                        .sessions
-                        .iter()
-                        .any(|s| s.tab == tab && s.session_id == session)
-                    {
-                        self.send_tab_op(
-                            tab,
-                            Op::Export {
-                                format,
-                                path: Some(path.to_string_lossy().into_owned()),
-                            },
-                        );
-                    } else {
-                        self.show_toast(
-                            "The session changed while the export dialog was open".to_owned(),
-                        );
+                match result {
+                    Ok(Some(path)) => {
+                        if self
+                            .sessions
+                            .iter()
+                            .any(|s| s.tab == tab && s.session_id == session)
+                        {
+                            self.send_tab_op(
+                                tab,
+                                Op::Export {
+                                    format,
+                                    path: Some(path.to_string_lossy().into_owned()),
+                                },
+                            );
+                        } else {
+                            self.show_toast(
+                                "The session changed while the export dialog was open".to_owned(),
+                            );
+                        }
                     }
+                    Ok(None) => {}
+                    Err(err) => self.show_error_toast(err),
                 }
                 self.focus_composer_if_ready()
             }
@@ -653,6 +659,15 @@ impl QuackApp {
             }
 
             Message::SubmitPrompt => self.submit_active_prompt(),
+            Message::SubmitSteer => self.submit_active_steer(),
+            Message::ToggleSteerMode => {
+                if let Some(s) = self.active_session_mut()
+                    && s.is_busy()
+                {
+                    s.steer_mode = !s.steer_mode;
+                }
+                self.focus_composer_if_ready()
+            }
 
             Message::InterruptTurn => {
                 let interrupt = self
@@ -676,25 +691,29 @@ impl QuackApp {
                 self.focus_composer_if_ready()
             }
 
-            Message::PickAttachment => Task::perform(
-                async {
-                    rfd::AsyncFileDialog::new()
-                        .set_title("Attach file or image")
-                        .pick_file()
-                        .await
-                        .map(|h| h.path().to_path_buf())
-                },
-                Message::AttachmentPicked,
-            ),
+            Message::PickAttachment => {
+                let directory = self
+                    .active_session()
+                    .map(|s| PathBuf::from(&s.cwd))
+                    .filter(|p| p.is_dir());
+                Task::perform(
+                    desktop::dialog::pick_file("Attach file or image", directory),
+                    Message::AttachmentPicked,
+                )
+            }
 
-            Message::AttachmentPicked(Some(path)) => {
+            Message::AttachmentPicked(Ok(Some(path))) => {
                 if let Some(tab) = self.active_tab {
                     self.update(Message::AttachPath(tab, path))
                 } else {
                     Task::none()
                 }
             }
-            Message::AttachmentPicked(None) => self.focus_composer_if_ready(),
+            Message::AttachmentPicked(Ok(None)) => self.focus_composer_if_ready(),
+            Message::AttachmentPicked(Err(err)) => {
+                self.show_error_toast(err);
+                self.focus_composer_if_ready()
+            }
             Message::FileDropped(path) => {
                 if let Some(tab) = self.active_tab
                     && self.composer_accepts_focus()
@@ -1370,11 +1389,23 @@ impl QuackApp {
                 if let Some(ModalKind::ProviderKey { id }) = &self.active_modal {
                     self.forms.service_keys.remove(id);
                 }
+                if self.active_modal == Some(ModalKind::Tour)
+                    && self.active_session().is_some_and(|s| {
+                        s.tour.as_ref().is_none_or(|r| {
+                            matches!(r.status, quack_protocol::TourStatus::Generating)
+                        })
+                    })
+                {
+                    self.send_active_op(Op::CancelTour);
+                }
                 self.close_hook_setup();
                 self.forms.reset_mcp();
                 self.active_modal = None;
                 self.forms.stats_spark_hover = None;
                 self.forms.memory_confirm_delete = false;
+                self.forms.review_comment_anchor = None;
+                self.forms.review_confirm_revert_file = None;
+                self.forms.tour_ask_open = false;
                 self.focus_composer_if_ready()
             }
             Message::ModelSearchChanged(val) => {
@@ -1703,28 +1734,22 @@ impl QuackApp {
                 let Some(tab) = self.active_tab else {
                     return Task::none();
                 };
+                let expanded = quack_config::expand_home(&path, &|k| std::env::var_os(k));
+                let directory = expanded.is_dir().then_some(expanded);
                 Task::perform(
-                    async move {
-                        let mut dialog = rfd::AsyncFileDialog::new().set_title("Choose a folder");
-                        let path = quack_config::expand_home(&path, &|k| std::env::var_os(k));
-                        if path.is_dir() {
-                            dialog = dialog.set_directory(path);
-                        }
-                        dialog
-                            .pick_folder()
-                            .await
-                            .map(|folder| folder.path().to_path_buf())
-                    },
-                    move |path| Message::SettingsFolderPicked(tab, key.clone(), path),
+                    desktop::dialog::pick_folder("Choose a folder", directory),
+                    move |result| Message::SettingsFolderPicked(tab, key.clone(), result),
                 )
             }
-            Message::SettingsFolderPicked(tab, key, path) => {
-                if self.active_tab == Some(tab)
-                    && let Some(path) = path
-                {
-                    self.forms
-                        .settings_drafts
-                        .insert(key, path.to_string_lossy().into_owned());
+            Message::SettingsFolderPicked(tab, key, result) => {
+                match result {
+                    Ok(Some(path)) if self.active_tab == Some(tab) => {
+                        self.forms
+                            .settings_drafts
+                            .insert(key, path.to_string_lossy().into_owned());
+                    }
+                    Ok(_) => {}
+                    Err(err) => self.show_error_toast(err),
                 }
                 Task::none()
             }
@@ -2266,6 +2291,294 @@ impl QuackApp {
                 self.send_active_op(Op::ListLspDiagnostics { server_id: None });
                 Task::none()
             }
+
+            Message::OpenDiffReview { scope, path } => {
+                self.forms.review_selected_path = path;
+                self.forms.review_comment_anchor = None;
+                self.forms.review_comment_draft.clear();
+                self.forms.review_confirm_revert_file = None;
+                if let Some(s) = self.active_session_mut() {
+                    s.net_diff_scope = scope;
+                    s.net_diff_loading = true;
+                }
+                self.active_modal = Some(ModalKind::DiffReview);
+                self.send_active_op(Op::GetNetDiff { scope });
+                Task::none()
+            }
+
+            Message::SetDiffReviewScope(scope) => {
+                self.forms.review_selected_path = None;
+                self.forms.review_confirm_revert_file = None;
+                self.forms.review_comment_anchor = None;
+                if let Some(s) = self.active_session_mut() {
+                    s.net_diff_scope = scope;
+                    s.net_diff_loading = true;
+                }
+                self.send_active_op(Op::GetNetDiff { scope });
+                Task::none()
+            }
+
+            Message::SelectDiffReviewFile(path) => {
+                self.forms.review_selected_path = Some(path);
+                self.forms.review_confirm_revert_file = None;
+                Task::none()
+            }
+
+            Message::ToggleFileReviewed(path) => {
+                if let Some(s) = self.active_session_mut()
+                    && !s.reviewed_files.remove(&path)
+                {
+                    s.reviewed_files.insert(path);
+                }
+                Task::none()
+            }
+
+            Message::RejectDiffHunk {
+                path,
+                hunk_id,
+                expected_disk_hash,
+            } => {
+                let scope = self
+                    .active_session()
+                    .map_or(quack_protocol::DiffScope::LastTurn, |s| s.net_diff_scope);
+                self.send_active_op(Op::RejectHunk {
+                    scope,
+                    path,
+                    hunk_id,
+                    expected_disk_hash,
+                });
+                Task::none()
+            }
+
+            Message::RequestRevertDiffFile(path) => {
+                self.forms.review_confirm_revert_file = Some(path);
+                Task::none()
+            }
+
+            Message::ConfirmRevertDiffFile {
+                path,
+                expected_disk_hash,
+            } => {
+                self.forms.review_confirm_revert_file = None;
+                let scope = self
+                    .active_session()
+                    .map_or(quack_protocol::DiffScope::LastTurn, |s| s.net_diff_scope);
+                self.send_active_op(Op::RevertDiffFile {
+                    scope,
+                    path,
+                    expected_disk_hash,
+                });
+                Task::none()
+            }
+
+            Message::CancelRevertDiffFile => {
+                self.forms.review_confirm_revert_file = None;
+                Task::none()
+            }
+
+            Message::StartReviewComment {
+                path,
+                line_label,
+                snippet,
+                editing_id,
+                initial,
+            } => {
+                self.forms.review_comment_anchor = Some(crate::messages::ReviewCommentAnchor {
+                    path,
+                    line_label,
+                    snippet,
+                    editing_id,
+                });
+                self.forms.review_comment_draft = initial;
+                operation::focus(views::modals::REVIEW_COMMENT_INPUT_ID)
+            }
+
+            Message::ReviewCommentDraftChanged(v) => {
+                self.forms.review_comment_draft = v;
+                Task::none()
+            }
+
+            Message::SaveReviewComment => {
+                let body = self.forms.review_comment_draft.trim().to_owned();
+                let anchor = self.forms.review_comment_anchor.take();
+                self.forms.review_comment_draft.clear();
+                if let (Some(anchor), Some(s)) = (anchor, self.active_session_mut())
+                    && !body.is_empty()
+                {
+                    if let Some(edit_id) = anchor.editing_id {
+                        if let Some(c) = s.review_comments.iter_mut().find(|c| c.id == edit_id) {
+                            c.body = body;
+                        }
+                    } else {
+                        let id = s.next_review_comment_id;
+                        s.next_review_comment_id += 1;
+                        s.review_comments.push(crate::messages::ReviewCommentItem {
+                            id,
+                            path: anchor.path,
+                            line_label: anchor.line_label,
+                            snippet: anchor.snippet,
+                            body,
+                        });
+                    }
+                }
+                Task::none()
+            }
+
+            Message::CancelReviewComment => {
+                self.forms.review_comment_anchor = None;
+                self.forms.review_comment_draft.clear();
+                Task::none()
+            }
+
+            Message::DeleteReviewComment(id) => {
+                if let Some(s) = self.active_session_mut() {
+                    s.review_comments.retain(|c| c.id != id);
+                }
+                Task::none()
+            }
+
+            Message::ClearReviewComments => {
+                if let Some(s) = self.active_session_mut() {
+                    s.review_comments.clear();
+                }
+                Task::none()
+            }
+
+            Message::SubmitReviewComments => {
+                let comments = self
+                    .active_session_mut()
+                    .map(|s| std::mem::take(&mut s.review_comments))
+                    .unwrap_or_default();
+                if comments.is_empty() {
+                    return Task::none();
+                }
+                self.active_modal = None;
+                self.forms.review_comment_anchor = None;
+                self.forms.review_comment_draft.clear();
+                let mut prompt =
+                    String::from("Please address these review comments on the current changes:\n");
+                for c in &comments {
+                    if c.snippet.is_empty() {
+                        prompt.push_str(&format!("\n- `{}:{}`:\n", c.path, c.line_label));
+                    } else {
+                        prompt.push_str(&format!(
+                            "\n- `{}:{}` (`{}`):\n",
+                            c.path,
+                            c.line_label,
+                            c.snippet.replace('`', "'")
+                        ));
+                    }
+                    for line in c.body.lines() {
+                        prompt.push_str("  ");
+                        prompt.push_str(line);
+                        prompt.push('\n');
+                    }
+                }
+                self.send_user_text_turn(prompt)
+            }
+
+            Message::OpenTour { scope, regenerate } => {
+                self.forms.tour_step = 0;
+                self.forms.tour_ask_open = false;
+                self.forms.tour_ask_draft.clear();
+                self.active_modal = Some(ModalKind::Tour);
+                self.send_active_op(Op::StartTour { scope, regenerate });
+                Task::none()
+            }
+
+            Message::CancelTour => {
+                self.send_active_op(Op::CancelTour);
+                if self.active_modal == Some(ModalKind::Tour) {
+                    self.active_modal = None;
+                }
+                self.focus_composer_if_ready()
+            }
+
+            Message::SelectTourStep(idx) => {
+                self.forms.tour_step = idx;
+                self.forms.tour_ask_open = false;
+                Task::none()
+            }
+
+            Message::StepTour(delta) => {
+                let len = self
+                    .active_session()
+                    .and_then(|s| s.tour.as_ref())
+                    .map_or(0, |r| r.steps.len());
+                if len > 0 {
+                    self.forms.tour_step = self
+                        .forms
+                        .tour_step
+                        .saturating_add_signed(delta)
+                        .min(len - 1);
+                    self.forms.tour_ask_open = false;
+                }
+                Task::none()
+            }
+
+            Message::OpenTourStepInDiff { file } => {
+                let scope = self
+                    .active_session()
+                    .and_then(|s| s.tour.as_ref())
+                    .map_or(quack_protocol::DiffScope::LastTurn, |r| r.scope);
+                self.update(Message::OpenDiffReview {
+                    scope,
+                    path: Some(file),
+                })
+            }
+
+            Message::ToggleTourAsk => {
+                self.forms.tour_ask_open = !self.forms.tour_ask_open;
+                if self.forms.tour_ask_open {
+                    operation::focus(views::modals::TOUR_ASK_INPUT_ID)
+                } else {
+                    Task::none()
+                }
+            }
+
+            Message::TourAskDraftChanged(v) => {
+                self.forms.tour_ask_draft = v;
+                Task::none()
+            }
+
+            Message::SubmitTourAsk => {
+                let question = self.forms.tour_ask_draft.trim().to_owned();
+                if question.is_empty() {
+                    return Task::none();
+                }
+                let step_info = self
+                    .active_session()
+                    .and_then(|s| s.tour.as_ref())
+                    .and_then(|r| {
+                        r.steps
+                            .get(self.forms.tour_step.min(r.steps.len().saturating_sub(1)))
+                    })
+                    .map(|step| {
+                        let lines = match (step.start_line, step.end_line) {
+                            (Some(s), Some(e)) if e > s => format!("L{s}-L{e}"),
+                            (Some(s), _) => format!("L{s}"),
+                            _ => String::new(),
+                        };
+                        (step.file.clone(), lines, step.title.clone())
+                    });
+                self.forms.tour_ask_open = false;
+                self.forms.tour_ask_draft.clear();
+                self.active_modal = None;
+                let prompt = if let Some((file, lines, title)) = step_info {
+                    let anchor = if file.is_empty() {
+                        format!("walkthrough step \"{title}\"")
+                    } else if lines.is_empty() {
+                        format!("`{file}` (walkthrough step \"{title}\")")
+                    } else {
+                        format!("`{file}:{lines}` (walkthrough step \"{title}\")")
+                    };
+                    format!("Question about {anchor}:\n\n{question}")
+                } else {
+                    question
+                };
+                self.send_user_text_turn(prompt)
+            }
+
             Message::Noop => Task::none(),
         }
     }
@@ -2577,6 +2890,10 @@ impl QuackApp {
 
     fn show_toast(&mut self, message: String) {
         self.toast = Some((message, Instant::now() + Duration::from_secs(2)));
+    }
+
+    fn show_error_toast(&mut self, message: String) {
+        self.toast = Some((message, Instant::now() + Duration::from_secs(5)));
     }
 
     fn spawn_highlight_jobs(&self, jobs: Vec<HighlightJob>) -> Task<Message> {
@@ -3144,6 +3461,8 @@ impl QuackApp {
                 unfocus_widgets()
             }
             ModalKind::Diff { .. }
+            | ModalKind::DiffReview
+            | ModalKind::Tour
             | ModalKind::Compat
             | ModalKind::Keys
             | ModalKind::HookSetup
@@ -3201,6 +3520,13 @@ impl QuackApp {
         let Some(session) = self.active_session_mut() else {
             return Task::none();
         };
+        if session.is_busy()
+            && session.attached_files.is_empty()
+            && session.attached_images.is_empty()
+            && (session.steer_mode || trimmed.starts_with('!'))
+        {
+            return self.submit_active_steer();
+        }
         if session.current_model.is_none() {
             session.setup_open = true;
             return unfocus_widgets();
@@ -3231,6 +3557,48 @@ impl QuackApp {
             items,
             overrides: TurnOverrides::default(),
         });
+        let scroll = if pinned {
+            snap_transcript_end()
+        } else {
+            Task::none()
+        };
+        Task::batch([scroll, self.focus_composer_if_ready()])
+    }
+
+    fn submit_active_steer(&mut self) -> Task<Message> {
+        let Some(session) = self.active_session_mut() else {
+            return Task::none();
+        };
+        if session.closed
+            || session.starting
+            || session.trust.is_some()
+            || session.awaiting_decision()
+        {
+            return Task::none();
+        }
+        let raw = session.draft.text();
+        let trimmed = raw.trim();
+        let body = trimmed
+            .strip_prefix('!')
+            .map_or(trimmed, str::trim_start)
+            .trim()
+            .to_owned();
+        if body.is_empty() {
+            if trimmed == "!" {
+                self.show_toast("Type a note after '!' to steer the active turn".to_owned());
+            }
+            return self.focus_composer_if_ready();
+        }
+        if !session.is_busy() {
+            session.steer_mode = false;
+            return self.submit_active_prompt();
+        }
+        session.draft = text_editor::Content::new();
+        session.history_cursor = None;
+        session.stashed_draft = None;
+        session.steer_mode = false;
+        let pinned = session.transcript_pinned;
+        self.send_active_op(Op::Steer { text: body });
         let scroll = if pinned {
             snap_transcript_end()
         } else {
@@ -3337,6 +3705,47 @@ impl QuackApp {
             "/compact" | "/summarize" | "/summary" => {
                 let focus = (!arg.is_empty()).then(|| arg.to_owned());
                 self.send_active_op(Op::Compact { focus });
+                Some(Task::none())
+            }
+            "/diff" | "/changes" => {
+                let scope = match arg.to_ascii_lowercase().as_str() {
+                    "session" | "all" => quack_protocol::DiffScope::Session,
+                    _ => quack_protocol::DiffScope::LastTurn,
+                };
+                Some(self.update(Message::OpenDiffReview { scope, path: None }))
+            }
+            "/tour" | "/walkthrough" => {
+                let mut scope = quack_protocol::DiffScope::LastTurn;
+                let mut regenerate = false;
+                for word in arg.split_whitespace() {
+                    match word.to_ascii_lowercase().as_str() {
+                        "session" | "all" => scope = quack_protocol::DiffScope::Session,
+                        "--fresh" | "fresh" | "--regenerate" => regenerate = true,
+                        _ => {}
+                    }
+                }
+                Some(self.update(Message::OpenTour { scope, regenerate }))
+            }
+            "/steer" | "/whisper" => {
+                if arg.is_empty() {
+                    self.show_toast(
+                        "Usage: /steer <message> (or start with '!' while running)".to_owned(),
+                    );
+                } else {
+                    let is_busy = self.active_session().is_some_and(|s| s.is_busy());
+                    if is_busy {
+                        self.send_active_op(Op::Steer {
+                            text: arg.to_owned(),
+                        });
+                    } else if let Some(s) = self.active_session_mut() {
+                        let text = arg.to_owned();
+                        s.submit_user_message(text.clone(), Vec::new(), Vec::new());
+                        self.send_active_op(Op::UserTurn {
+                            items: vec![InputItem::Text { text }],
+                            overrides: TurnOverrides::default(),
+                        });
+                    }
+                }
                 Some(Task::none())
             }
             "/prune" => Some(self.update(Message::PruneContext(None))),
@@ -3806,6 +4215,14 @@ impl QuackApp {
             }
             PaletteAction::CheckUpdates => self.update(Message::CheckUpdates),
             PaletteAction::InitInstructions => self.update(Message::InitInstructions),
+            PaletteAction::OpenDiffReview => self.update(Message::OpenDiffReview {
+                scope: quack_protocol::DiffScope::LastTurn,
+                path: None,
+            }),
+            PaletteAction::OpenTour => self.update(Message::OpenTour {
+                scope: quack_protocol::DiffScope::LastTurn,
+                regenerate: false,
+            }),
             PaletteAction::UndoLast => self.update(Message::UndoLastEdit),
             PaletteAction::ToggleWorkMode => {
                 let next = match self.active_session().map(|s| s.work_mode) {
@@ -3947,6 +4364,26 @@ impl QuackApp {
                 } else {
                     return self.open_modal(ModalKind::Palette);
                 }
+            }
+            return Task::none();
+        }
+
+        // Ctrl/Cmd+D opens/toggles the Net-Diff PR Review modal.
+        if modifiers.command()
+            && !modifiers.shift()
+            && matches!(&key, keyboard::Key::Character(c) if c.eq_ignore_ascii_case("d"))
+        {
+            if self
+                .active_session()
+                .is_some_and(|s| s.trust.is_none() && !s.awaiting_decision())
+            {
+                if self.active_modal == Some(ModalKind::DiffReview) {
+                    return self.update(Message::CloseModal);
+                }
+                return self.update(Message::OpenDiffReview {
+                    scope: quack_protocol::DiffScope::LastTurn,
+                    path: None,
+                });
             }
             return Task::none();
         }
@@ -4493,6 +4930,7 @@ mod tests {
                         cached_prompt_tokens: Some(50),
                         ..Usage::default()
                     },
+                    diff_summary: None,
                 },
             ),
             (
@@ -4531,6 +4969,7 @@ mod tests {
             Event::TurnComplete {
                 turn: TurnId(2),
                 usage: Usage::default(),
+                diff_summary: None,
             },
         );
         assert_focus_survives("plan TurnComplete banner appears", &mut app, &mut tree);
@@ -4605,9 +5044,9 @@ mod tests {
         let _ = app.update(Message::ToggleThinkingPicker);
         assert_focus_survives("thinking picker closes", &mut app, &mut tree);
 
-        let _ = app.update(Message::AttachmentPicked(Some(PathBuf::from(
+        let _ = app.update(Message::AttachmentPicked(Ok(Some(PathBuf::from(
             "/tmp/demo/a.rs",
-        ))));
+        )))));
         assert_focus_survives("attachment chip appears", &mut app, &mut tree);
         let _ = app.update(Message::RemoveAttachedFile(0));
         assert_focus_survives("attachment chip removed", &mut app, &mut tree);
@@ -4917,5 +5356,46 @@ mod tests {
         ));
         assert!(!app.forms.approvals_picker_open);
         assert_focus_survives("Escape dismissed approvals picker", &mut app, &mut tree);
+    }
+
+    #[test]
+    fn unavailable_file_dialog_surfaces_guidance_on_welcome_and_active_tabs() {
+        let (mut welcome_app, _) = QuackApp::boot();
+        let _ = welcome_app.update(Message::FolderPicked(Err(
+            "No system file dialog is available · install zenity or xdg-desktop-portal-gtk"
+                .to_owned(),
+        )));
+        let err = welcome_app
+            .open_error
+            .as_deref()
+            .expect("welcome error banner");
+        assert!(err.contains("zenity"), "{err}");
+        assert!(err.contains("enter a folder path above"), "{err}");
+
+        let mut active_app = app_with_ready_session();
+        let _ = active_app.update(Message::FolderPicked(Err(
+            "No system file dialog is available · install zenity".to_owned(),
+        )));
+        assert!(
+            active_app
+                .toast
+                .as_ref()
+                .is_some_and(|(msg, _)| msg.contains("zenity")),
+            "{:?}",
+            active_app.toast
+        );
+
+        active_app.toast = None;
+        let _ = active_app.update(Message::AttachmentPicked(Err(
+            "No system file dialog is available · install zenity".to_owned(),
+        )));
+        assert!(
+            active_app
+                .toast
+                .as_ref()
+                .is_some_and(|(msg, _)| msg.contains("zenity")),
+            "{:?}",
+            active_app.toast
+        );
     }
 }
