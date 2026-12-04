@@ -1,7 +1,5 @@
 //! Read-only session details; the conversation keeps at least 104 columns.
 
-use std::collections::HashSet;
-
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
@@ -237,10 +235,17 @@ pub(crate) fn build(app: &App, area: Rect) -> Sidebar {
         details.push(Line::styled("LSP", heading));
         draw_lsp(app, &active_lsp, &mut details, width, ascii);
     }
-    if !app.skills.is_empty() || !app.loaded_skills.is_empty() {
+    if !app.loaded_skills.is_empty() {
         details.push(Line::raw(""));
         details.push(Line::styled("Skills", heading));
-        draw_skills(app, &mut details, width, ascii);
+        let icon = app.glyphs.ok;
+        let room = width.saturating_sub(icon.width() + 1);
+        for name in &app.loaded_skills {
+            details.push(Line::from(vec![
+                Span::styled(format!("{icon} "), t.ok),
+                Span::raw(clip(name, room, ascii)),
+            ]));
+        }
     }
     let used = &app.used_mcp_servers;
     let unused = app
@@ -279,33 +284,6 @@ pub(crate) fn build(app: &App, area: Rect) -> Sidebar {
     };
     rows.extend(details);
     Sidebar { rows, shows_plan }
-}
-
-/// List every available skill, marking the ones already loaded. Keep loaded skills
-/// that are no longer in the catalog (for example after a reload).
-fn draw_skills(app: &App, rows: &mut Vec<Line<'static>>, width: usize, ascii: bool) {
-    let mut loaded: HashSet<&str> = app.loaded_skills.iter().map(String::as_str).collect();
-    let mut push = |name, is_loaded| {
-        let (icon, style) = if is_loaded {
-            (app.glyphs.ok, app.theme.ok)
-        } else {
-            (app.glyphs.pending, app.theme.dim)
-        };
-        let room = width.saturating_sub(icon.width() + 1);
-        rows.push(Line::from(vec![
-            Span::styled(format!("{icon} "), style),
-            Span::raw(clip(name, room, ascii)),
-        ]));
-    };
-    for skill in &app.skills {
-        let name = skill.name.as_str();
-        push(name, loaded.remove(name));
-    }
-    for name in &app.loaded_skills {
-        if loaded.remove(name.as_str()) {
-            push(name, true);
-        }
-    }
 }
 
 /// Active/loaded language servers (excluding idle and uninstalled ones).

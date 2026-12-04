@@ -108,32 +108,13 @@ pub(super) fn draw_attachments(f: &mut Frame<'_>, app: &App, area: Rect) {
 
 pub(super) fn draw_input(f: &mut Frame<'_>, app: &App, area: Rect) {
     let steer_active = app.is_steer_input();
-    let mut block = Block::bordered()
+    let block = Block::bordered()
         .border_set(app.glyphs.border)
         .border_style(if steer_active {
             app.theme.warn
         } else {
             app.theme.border
         });
-    if app.can_steer_input() {
-        let title = if steer_active {
-            if app.steer_mode && !app.input.text().trim_start().starts_with('!') {
-                " ! steer active turn · Tab to queue "
-            } else {
-                " ! steer active turn "
-            }
-        } else if area.width >= 58 {
-            " start with '!' to steer · Enter queues next turn "
-        } else {
-            " '!' to steer · Enter queues "
-        };
-        let title_style = if steer_active {
-            app.theme.warn
-        } else {
-            app.theme.dim
-        };
-        block = block.title(Line::from(Span::styled(title, title_style)));
-    }
     let inner = block.inner(area);
     let layout = app.input.layout(input_width(area.width));
     let (cur_row, cur_col) = layout.cursor;

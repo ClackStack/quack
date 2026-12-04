@@ -107,11 +107,19 @@ pub fn view<'a>(
             diff_review_body(session, forms, t),
         ),
         ModalKind::Tour => ("Guided Walkthrough", 1040.0, tour_body(session, forms, t)),
-        ModalKind::Palette => (
-            "Command Palette",
-            620.0,
-            palette_body(session, sessions, forms, t),
-        ),
+        ModalKind::Palette | ModalKind::Skills => {
+            let skills_only = *modal == ModalKind::Skills;
+            let title = if skills_only {
+                "Skills"
+            } else {
+                "Command Palette"
+            };
+            (
+                title,
+                620.0,
+                palette_body(session, sessions, forms, t, skills_only),
+            )
+        }
         ModalKind::Memory => (
             "Shared Memory Notes",
             820.0,
@@ -2780,8 +2788,9 @@ fn palette_body<'a>(
     sessions: &'a [SessionState],
     forms: &'a UiForms,
     t: Tokens,
+    skills_only: bool,
 ) -> Element<'a, Message> {
-    let entries = palette_entries(session, sessions, &forms.palette_query);
+    let entries = palette_entries(session, sessions, &forms.palette_query, skills_only);
     let selected_idx = if entries.is_empty() {
         0
     } else {
@@ -2790,8 +2799,17 @@ fn palette_body<'a>(
 
     let mut list = column![].spacing(4).width(Fill);
     if entries.is_empty() {
+        let empty = if skills_only {
+            if session.skills.is_empty() {
+                "No skills available."
+            } else {
+                "No matching skills."
+            }
+        } else {
+            "No matching commands, tabs, skills, or prompts."
+        };
         list = list.push(
-            text("No matching commands, tabs, skills, or prompts.")
+            text(empty)
                 .font(fonts::PROSE_ITALIC)
                 .size(14.5)
                 .color(t.ink_3),
@@ -2857,22 +2875,24 @@ fn palette_body<'a>(
         }
     }
 
-    column![
-        text_input(
+    let (placeholder, hint) = if skills_only {
+        ("Search skills…", "↑↓ navigate · Enter insert · Esc close")
+    } else {
+        (
             "Type a command, /slash args, skill, or workspace name…",
-            &forms.palette_query,
+            "↑↓ navigate · Enter run · Esc close",
         )
-        .id(PALETTE_SEARCH_ID)
-        .font(fonts::UI)
-        .size(15)
-        .padding([8, 12])
-        .style(theme::field_input)
-        .on_input(Message::PaletteQueryChanged)
-        .on_submit(Message::PaletteSubmit),
-        text("↑↓ navigate · Enter run · Esc close")
-            .font(fonts::MONO)
-            .size(11.5)
-            .color(t.ink_3),
+    };
+    column![
+        text_input(placeholder, &forms.palette_query)
+            .id(PALETTE_SEARCH_ID)
+            .font(fonts::UI)
+            .size(15)
+            .padding([8, 12])
+            .style(theme::field_input)
+            .on_input(Message::PaletteQueryChanged)
+            .on_submit(Message::PaletteSubmit),
+        text(hint).font(fonts::MONO).size(11.5).color(t.ink_3),
         scrollable(list)
             .id(PALETTE_RESULTS_ID)
             .height(Length::Fixed(400.0))

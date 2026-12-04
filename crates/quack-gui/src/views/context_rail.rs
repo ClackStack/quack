@@ -1,7 +1,7 @@
 //! Collapsible 344px Pond Right Context Rail:
 //! Context gauge + segments, Plan river + circled field-mark checklist,
 //! Modified files + diff + undo, Usage metrics + sparkline, Sub-agents, LSP,
-//! Loaded/Available Skills, MCP usage, and Memory.
+//! Loaded Skills, MCP usage, and Memory.
 
 use iced::widget::{button, column, container, row, scrollable, space, stack, text};
 use iced::{Alignment, Color, Element, Fill, Length, Padding, Theme};
@@ -629,52 +629,10 @@ pub fn view<'a>(
     // -----------------------------------------------------------------------
     // 7. SKILLS
     // -----------------------------------------------------------------------
-    if !session.skills.is_empty()
-        || !session.loaded_skills.is_empty()
-        || !session.compat_folders.is_empty()
-    {
-        let loaded_set = session.loaded_skill_set();
-        let mut sk_head = row![
-            kicker("SKILLS", t.cloth_mut),
-            text(format!(
-                "{}/{}",
-                session.loaded_skills.len(),
-                session.skills.len()
-            ))
-            .font(fonts::MONO)
-            .size(12.5)
-            .color(t.cloth_dim),
-            space::horizontal(),
-        ]
-        .spacing(6)
-        .align_y(Alignment::Center);
-
-        if !session.compat_folders.is_empty() {
-            sk_head = sk_head.push(
-                button(text("Import").font(fonts::UI_MEDIUM).size(12.5))
-                    .padding([2, 7])
-                    .style(theme::btn_pond_mini)
-                    .on_press(Message::OpenModal(ModalKind::Compat)),
-            );
-        }
-        if !session.skills.is_empty() {
-            sk_head = sk_head.push(
-                button(
-                    text(if session.skills_drawer_open {
-                        "Hide"
-                    } else {
-                        "All"
-                    })
-                    .font(fonts::UI_MEDIUM)
-                    .size(12.5),
-                )
-                .padding([2, 7])
-                .style(theme::btn_pond_mini)
-                .on_press(Message::ToggleSkillsDrawer),
-            );
-        }
-
-        let mut sk_sec = column![sk_head].spacing(5).width(Fill);
+    if !session.loaded_skills.is_empty() {
+        let mut sk_sec = column![kicker("SKILLS", t.cloth_mut)]
+            .spacing(5)
+            .width(Fill);
 
         for loaded in &session.loaded_skills {
             sk_sec = sk_sec.push(
@@ -693,30 +651,6 @@ pub fn view<'a>(
             );
         }
 
-        if session.skills_drawer_open {
-            for sk in session
-                .skills
-                .iter()
-                .filter(|s| !loaded_set.contains(s.name.as_str()))
-                .take(12)
-            {
-                let cmd = format!("/{}", sk.name);
-                sk_sec = sk_sec.push(
-                    button(
-                        text(&sk.name)
-                            .font(fonts::MONO)
-                            .size(12.5)
-                            .color(t.cloth_dim)
-                            .width(Fill)
-                            .wrapping(text::Wrapping::WordOrGlyph),
-                    )
-                    .width(Fill)
-                    .padding([3, 6])
-                    .style(theme::btn_pond_row(false))
-                    .on_press(Message::InsertSlash(cmd)),
-                );
-            }
-        }
         sections = sections.push(hairline(t.pond_border()));
         sections = sections.push(sk_sec);
     }

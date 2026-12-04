@@ -67,8 +67,8 @@ usage is labeled. Themes, `NO_COLOR` and ASCII mode apply to the sidebar too.
 
 Sub-agents lists every `task` run started in the session, showing a spinner and
 step count while it runs and a summary when it finishes (`/tasks` has the full
-detail). LSP shows active servers. Skills lists all available skills and marks
-the ones loaded into the session (`/skills` has descriptions). MCP shows used
+detail). LSP shows active servers. Skills lists only skills loaded into the
+current session (`/skills` lists all available skills). MCP shows used
 servers first, including servers removed from configuration, followed by unused
 servers. Open `/mcp` for connection status and controls. When the sidebar
 overflows, use the mouse wheel over it or Alt-PageUp / Alt-PageDown to scroll

@@ -22,7 +22,7 @@ use quack_protocol::{
 use crate::appinfo::SettingControl;
 use crate::assets::fonts;
 use crate::bridge::{self, BridgeEvent, BridgeHandle};
-use crate::commands::{ComposerSuggestion, composer_suggestions, palette_entries};
+use crate::commands::{ComposerSuggestion, PaletteEntry, composer_suggestions, palette_entries};
 use crate::desktop::{self, Preferences};
 use crate::domain::{
     JobCategory, SettingsSection, extract_last_code_block, format_toml_string_array,
@@ -1355,12 +1355,6 @@ impl QuackApp {
                 }
                 Task::none()
             }
-            Message::ToggleSkillsDrawer => {
-                if let Some(s) = self.active_session_mut() {
-                    s.skills_drawer_open = !s.skills_drawer_open;
-                }
-                Task::none()
-            }
             Message::ToggleMcpDrawer => {
                 if let Some(s) = self.active_session_mut() {
                     s.mcp_drawer_open = !s.mcp_drawer_open;
@@ -1463,17 +1457,13 @@ impl QuackApp {
                 )
             }
             Message::PaletteSubmit => {
-                let action = self.active_session().and_then(|active| {
-                    let items = palette_entries(active, &self.sessions, &self.forms.palette_query);
-                    if items.is_empty() {
-                        None
-                    } else {
-                        let idx = self.forms.palette_selected.min(items.len() - 1);
-                        Some(items[idx].action.clone())
-                    }
-                });
-                if let Some(action) = action {
-                    self.update(Message::RunPaletteAction(action))
+                let entries = self.palette_entries();
+                let idx = self
+                    .forms
+                    .palette_selected
+                    .min(entries.len().saturating_sub(1));
+                if let Some(entry) = entries.into_iter().nth(idx) {
+                    self.update(Message::RunPaletteAction(entry.action))
                 } else {
                     Task::none()
                 }
@@ -3417,7 +3407,7 @@ impl QuackApp {
                 self.send_active_op(Op::GetStats);
                 unfocus_widgets()
             }
-            ModalKind::Palette => {
+            ModalKind::Palette | ModalKind::Skills => {
                 self.forms.palette_query.clear();
                 self.forms.palette_selected = 0;
                 operation::focus(views::modals::PALETTE_SEARCH_ID)
@@ -3867,17 +3857,7 @@ impl QuackApp {
                 }))
             }
             "/compat" => Some(self.open_modal(ModalKind::Compat)),
-            "/skills" => {
-                self.context_rail_collapsed = false;
-                if self.window_width <= 1180.0 {
-                    self.context_drawer_open = true;
-                }
-                if let Some(s) = self.active_session_mut() {
-                    s.skills_drawer_open = true;
-                }
-                self.show_toast("Opened Skills in Context rail".to_owned());
-                Some(Task::none())
-            }
+            "/skills" => Some(self.open_modal(ModalKind::Skills)),
             "/commands" => {
                 let task = self.open_modal(ModalKind::Palette);
                 self.forms.palette_query = "/".to_owned();
@@ -4294,46 +4274,50 @@ impl QuackApp {
         }
     }
 
+    fn palette_entries(&self) -> Vec<PaletteEntry> {
+        let skills_only = match self.active_modal {
+            Some(ModalKind::Palette) => false,
+            Some(ModalKind::Skills) => true,
+            _ => return Vec::new(),
+        };
+        self.active_session().map_or_else(Vec::new, |active| {
+            palette_entries(
+                active,
+                &self.sessions,
+                &self.forms.palette_query,
+                skills_only,
+            )
+        })
+    }
+
     fn handle_key(&mut self, key: keyboard::Key, modifiers: keyboard::Modifiers) -> Task<Message> {
-        // Command Palette keyboard navigation (Up / Down).
-        if self.active_modal == Some(ModalKind::Palette)
-            && !modifiers.command()
+        // Palette keyboard navigation (Up / Down).
+        if matches!(
+            self.active_modal,
+            Some(ModalKind::Palette | ModalKind::Skills)
+        ) && !modifiers.command()
             && !modifiers.alt()
             && !modifiers.control()
         {
             match &key {
-                keyboard::Key::Named(keyboard::key::Named::ArrowDown) => {
-                    if let Some(active) = self.active_session() {
-                        let len =
-                            palette_entries(active, &self.sessions, &self.forms.palette_query)
-                                .len();
-                        if len > 0 {
-                            self.forms.palette_selected = (self.forms.palette_selected + 1) % len;
-                            return scroll_to_child(
-                                views::modals::PALETTE_RESULTS_ID,
-                                views::modals::palette_row_id(self.forms.palette_selected),
-                                true,
-                            );
-                        }
+                keyboard::Key::Named(
+                    direction @ (keyboard::key::Named::ArrowDown | keyboard::key::Named::ArrowUp),
+                ) => {
+                    let len = self.palette_entries().len();
+                    if len == 0 {
+                        return Task::none();
                     }
-                    return Task::none();
-                }
-                keyboard::Key::Named(keyboard::key::Named::ArrowUp) => {
-                    if let Some(active) = self.active_session() {
-                        let len =
-                            palette_entries(active, &self.sessions, &self.forms.palette_query)
-                                .len();
-                        if len > 0 {
-                            let cur = self.forms.palette_selected.min(len - 1);
-                            self.forms.palette_selected = (cur + len - 1) % len;
-                            return scroll_to_child(
-                                views::modals::PALETTE_RESULTS_ID,
-                                views::modals::palette_row_id(self.forms.palette_selected),
-                                true,
-                            );
-                        }
-                    }
-                    return Task::none();
+                    let cur = self.forms.palette_selected.min(len - 1);
+                    self.forms.palette_selected = if *direction == keyboard::key::Named::ArrowDown {
+                        (cur + 1) % len
+                    } else {
+                        (cur + len - 1) % len
+                    };
+                    return scroll_to_child(
+                        views::modals::PALETTE_RESULTS_ID,
+                        views::modals::palette_row_id(self.forms.palette_selected),
+                        true,
+                    );
                 }
                 _ => {}
             }
@@ -4684,6 +4668,58 @@ mod tests {
             is_editor_focused(tree),
             "composer TextEditor lost focus after: {label}"
         );
+    }
+
+    #[test]
+    fn skills_command_browses_the_catalog_outside_the_context_rail() {
+        use quack_protocol::SkillInfo;
+
+        let mut app = app_with_ready_session();
+        app.context_rail_collapsed = true;
+        send_event(
+            &mut app,
+            Event::Skills {
+                skills: ["format-code", "write-notes"]
+                    .into_iter()
+                    .map(|name| SkillInfo {
+                        name: name.into(),
+                        description: "Project helper".into(),
+                        source: String::new(),
+                        dir: String::new(),
+                    })
+                    .collect(),
+            },
+        );
+        send_event(
+            &mut app,
+            Event::LoadedSkills {
+                skills: vec!["format-code".into(), "removed-skill".into()],
+            },
+        );
+
+        assert!(app.try_handle_slash_command("/skills").is_some());
+        assert_eq!(app.active_modal, Some(ModalKind::Skills));
+        assert!(app.context_rail_collapsed && !app.context_drawer_open);
+        let _ = app.update(Message::PaletteQueryChanged("/compact".into()));
+        assert!(app.palette_entries().is_empty());
+        let _ = app.update(Message::PaletteQueryChanged("project helper".into()));
+        assert_eq!(
+            app.palette_entries()
+                .into_iter()
+                .map(|entry| entry.title)
+                .collect::<Vec<_>>(),
+            ["/format-code", "/write-notes"]
+        );
+
+        let _ = app.handle_key(
+            keyboard::Key::Named(keyboard::key::Named::ArrowDown),
+            keyboard::Modifiers::empty(),
+        );
+        let _ = app.update(Message::PaletteSubmit);
+        assert_eq!(app.active_modal, None);
+        let session = app.active_session().expect("session");
+        assert_eq!(session.draft.text(), "/write-notes ");
+        assert_eq!(session.loaded_skills, ["format-code", "removed-skill"]);
     }
 
     #[test]

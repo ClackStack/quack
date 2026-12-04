@@ -1510,15 +1510,17 @@ fn insert_header(
     Ok(())
 }
 
-/// Make ring the process-wide rustls [`CryptoProvider`](rustls::crypto::CryptoProvider).
-/// reqwest is built with `rustls-no-provider`, so something must choose one; ring needs
-/// no cmake C build when cross-compiling, unlike aws-lc-sys. Other clients built before
-/// the first quack client (rmcp builds its own) get the same provider from the `ring`
-/// feature on our `rustls` dependency.
+/// Install ring as the process-wide rustls [`CryptoProvider`](rustls::crypto::CryptoProvider)
+/// unless one is already installed. reqwest's `rustls-no-provider` backend requires a
+/// provider before building a client.
 fn install_ring() {
     static INSTALL: std::sync::Once = std::sync::Once::new();
     INSTALL.call_once(|| {
         // An error means another provider was already installed; leave it in place.
+        #[allow(
+            deprecated,
+            reason = "ring avoids AWS-LC's CMake build per target but lacks post-quantum algorithms"
+        )]
         let _ = rustls::crypto::ring::default_provider().install_default();
     });
 }

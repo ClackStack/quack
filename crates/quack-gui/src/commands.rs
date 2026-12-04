@@ -273,13 +273,7 @@ pub const BUILTIN_COMMANDS: &[SlashCommandDef] = &[
         "Review and import skills/commands from other coding agents",
         false,
     ),
-    cmd(
-        "skills",
-        &[],
-        "",
-        "Show available skills in the Context rail",
-        false,
-    ),
+    cmd("skills", &[], "", "Browse available skills", false),
     cmd(
         "commands",
         &[],
@@ -594,9 +588,13 @@ pub fn palette_entries(
     active: &SessionState,
     sessions: &[SessionState],
     raw_query: &str,
+    skills_only: bool,
 ) -> Vec<PaletteEntry> {
     let trimmed = raw_query.trim();
     let q = trimmed.to_ascii_lowercase();
+    if skills_only {
+        return skill_entries(active, &q).collect();
+    }
     let mut entries: Vec<PaletteEntry> = Vec::new();
 
     let slash_name = trimmed
@@ -993,18 +991,7 @@ pub fn palette_entries(
     }
 
     // Skills, custom commands, and MCP prompts.
-    for skill in &active.skills {
-        let title = format!("/{}", skill.name);
-        if matches_palette_query(&q, &title, &skill.description, "Skill") {
-            entries.push(PaletteEntry {
-                title: title.clone(),
-                description: skill.description.clone(),
-                category: "Skill",
-                shortcut: None,
-                action: PaletteAction::InsertComposerText(format!("{title} ")),
-            });
-        }
-    }
+    entries.extend(skill_entries(active, &q));
     for c in &active.commands {
         let title = format!("/{}", c.name);
         if matches_palette_query(&q, &title, &c.description, "Command") {
@@ -1031,6 +1018,19 @@ pub fn palette_entries(
     }
 
     entries
+}
+
+fn skill_entries(active: &SessionState, q: &str) -> impl Iterator<Item = PaletteEntry> {
+    active.skills.iter().filter_map(move |skill| {
+        let title = format!("/{}", skill.name);
+        matches_palette_query(q, &title, &skill.description, "Skill").then(|| PaletteEntry {
+            action: PaletteAction::InsertComposerText(format!("{title} ")),
+            title,
+            description: skill.description.clone(),
+            category: "Skill",
+            shortcut: None,
+        })
+    })
 }
 
 fn matches_palette_query(q: &str, title: &str, desc: &str, category: &str) -> bool {

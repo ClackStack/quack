@@ -85,6 +85,7 @@ pub enum ModalKind {
     /// Guided Walkthrough (`/tour`) over the net diff.
     Tour,
     Palette,
+    Skills,
     Memory,
     Settings,
     Diagnostics,
@@ -501,7 +502,6 @@ pub enum Message {
 
     // Context rail & modals
     ToggleContextDrawer,
-    ToggleSkillsDrawer,
     ToggleMcpDrawer,
     HoverRailSpark(Option<usize>),
     HoverStatsSpark(Option<usize>),

@@ -388,7 +388,6 @@ pub struct SessionState {
     pub setup_open: bool,
     pub setup_working: bool,
     pub context_drawer_open: bool,
-    pub skills_drawer_open: bool,
     pub mcp_drawer_open: bool,
 }
 
@@ -548,7 +547,6 @@ impl SessionState {
             setup_open: false,
             setup_working: false,
             context_drawer_open: false,
-            skills_drawer_open: false,
             mcp_drawer_open: false,
         }
     }
@@ -2056,11 +2054,6 @@ impl SessionState {
             .threshold
             .is_some_and(|t| (c.used as f32) >= (t as f32) * 0.9);
         Some((fill, threshold_frac, near, c.used, base))
-    }
-
-    /// Active loaded skills set for fast lookup in the right rail.
-    pub fn loaded_skill_set(&self) -> HashSet<&str> {
-        self.loaded_skills.iter().map(String::as_str).collect()
     }
 }
 

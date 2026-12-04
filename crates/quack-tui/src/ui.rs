@@ -830,7 +830,7 @@ mod tests {
     }
 
     #[test]
-    fn sidebar_shows_cache_hit_all_skills_and_active_lsp() {
+    fn sidebar_shows_cache_hit_loaded_skills_and_active_lsp() {
         use quack_protocol::{CallId, LspServerInfo, LspServerState, SkillInfo};
 
         let mut app = App::new(test_info());
@@ -864,6 +864,7 @@ mod tests {
                 })
                 .collect(),
         });
+        assert!(!render(&app, 140, 30).contains("Skills"));
         app.on_engine(Event::LoadedSkills {
             skills: vec!["rust-best-practices".into(), "release".into()],
         });
@@ -933,7 +934,6 @@ mod tests {
             "48 tokens/s · 73% cache hit",
             "Skills",
             "✓ rust-best-practices",
-            "· writing",
             "✓ release",
             "LSP",
             "✓ rust-analyzer  ready",
@@ -943,6 +943,7 @@ mod tests {
             assert!(s.contains(text), "missing {text}: {s}");
         }
         assert_eq!(s.matches("rust-best-practices").count(), 1);
+        assert!(!s.contains("writing"), "unloaded skill in sidebar: {s}");
         assert!(
             !s.contains("gopls") && !s.contains("clangd"),
             "idle and uninstalled servers must stay hidden: {s}"
@@ -992,17 +993,18 @@ mod tests {
         .map(|heading| full.find(&format!("|  {heading}")).expect(heading));
         assert!(headings.is_sorted(), "{full}");
 
-        // Starting a new session clears loaded markers but keeps available skills and LSPs.
+        // Starting a new session hides Skills without clearing the catalog or LSPs.
         app.execute("/new");
         let after_new = render(&app, 140, 30);
         assert!(
             !after_new.contains("cache hit")
                 && !after_new.contains("tokens/s")
-                && !after_new.contains("release")
-                && after_new.contains(". rust-best-practices")
+                && !after_new.contains("Skills")
                 && after_new.contains("rust-analyzer"),
             "{after_new}"
         );
+        app.execute("/skills");
+        assert!(render(&app, 140, 30).contains("writing"));
     }
 
     #[test]
@@ -1131,23 +1133,16 @@ mod tests {
     }
 
     #[test]
-    fn sidebar_scrolls_to_every_skill_and_sub_agent_run() {
+    fn sidebar_scrolls_to_every_loaded_skill_and_sub_agent_run() {
         use crossterm::event::{
             Event as TermEvent, KeyCode, KeyModifiers, MouseEvent, MouseEventKind,
         };
-        use quack_protocol::{CallId, SkillInfo};
+        use quack_protocol::CallId;
 
         let mut app = started_app();
         started(&mut app);
-        app.on_engine(Event::Skills {
-            skills: (0..12)
-                .map(|i| SkillInfo {
-                    name: format!("sidebar skill {i:02}"),
-                    description: String::new(),
-                    source: String::new(),
-                    dir: String::new(),
-                })
-                .collect(),
+        app.on_engine(Event::LoadedSkills {
+            skills: (0..12).map(|i| format!("sidebar skill {i:02}")).collect(),
         });
         for i in 0..8 {
             let id = format!("explore-{i}");
@@ -2200,6 +2195,37 @@ mod tests {
         ));
         app.input.set("/re");
         insta::assert_snapshot!(render(&app, 80, 24));
+    }
+
+    #[test]
+    fn running_input_shows_steering_hints_inside_an_unbroken_border() {
+        let mut app = App::new(test_info());
+        app.on_engine(Event::TurnStarted {
+            turn: quack_protocol::TurnId(1),
+        });
+        let mut terminal = Terminal::new(TestBackend::new(80, 3)).expect("terminal");
+        let top = format!("╭{}╮", "─".repeat(78));
+        for (steer, hint) in [
+            (
+                false,
+                "› Start input with '!' to steer this turn, or type to queue…",
+            ),
+            (
+                true,
+                "! Steer this turn at next step (Enter sends, Tab switches to queue)…",
+            ),
+        ] {
+            app.steer_mode = steer;
+            terminal
+                .draw(|f| draw_input(f, &app, f.area()))
+                .expect("draw");
+            let frame = terminal.backend().to_string();
+            assert!(
+                frame.lines().next().is_some_and(|line| line.contains(&top)),
+                "{frame}"
+            );
+            assert!(frame.contains(hint), "{frame}");
+        }
     }
 
     #[test]
