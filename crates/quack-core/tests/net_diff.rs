@@ -1,7 +1,5 @@
-//! Net-diff and safe per-hunk / per-file rejection integration tests:
-//! multi-edit net collapse, `TurnComplete.diff_summary`, `LastTurn` vs `Session` scope,
-//! `TurnId` continuity across `/resume`, safe hunk rejection + subsequent `/undo`,
-//! and `ReadTracker` invalidation + model note after user rejection.
+//! Net-diff integration tests: edit aggregation, scope across resume, model notes,
+//! and safe per-hunk rejection and whole-file revert.
 
 mod common;
 
@@ -278,4 +276,95 @@ async fn net_diff_collapses_edits_rejects_hunk_notifies_model_and_survives_resum
         vec!["sample.txt"]
     );
     resumed.shutdown().await;
+}
+
+#[tokio::test]
+async fn stale_review_actions_leave_external_edits_intact_and_refresh_the_diff() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = MockServer::start().await;
+    mount_models(&server).await;
+
+    let loaded = common::workspace(dir.path(), &server.uri(), "[\"tiny\"]", "");
+    let sample = loaded.dirs.workspace_root.join("sample.txt");
+    let written = "agent edit\n";
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .and(body_string_contains("call_create_sample"))
+        .respond_with(common::sse_text("Created sample.txt."))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(common::sse_call(
+            "call_create_sample",
+            "write",
+            serde_json::json!({ "path": "sample.txt", "content": written }),
+        ))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+
+    let mut engine = Engine::spawn(Arc::new(loaded));
+    wait_startup(&mut engine).await;
+    auto_approve_turn(&mut engine, "create a sample file").await;
+
+    let scope = DiffScope::LastTurn;
+    let original = fetch_net_diff(&mut engine, scope).await;
+    let file = &original.files[0];
+    assert!(file.disk_hash.is_some());
+    assert!(!file.externally_modified);
+
+    let external = "agent edit\nuser edit\n";
+    std::fs::write(&sample, external).expect("edit file outside the engine");
+    for op in [
+        Op::RejectHunk {
+            scope,
+            path: file.path.clone(),
+            hunk_id: file.hunks[0].id.clone(),
+            expected_disk_hash: file.disk_hash,
+        },
+        Op::RevertDiffFile {
+            scope,
+            path: file.path.clone(),
+            expected_disk_hash: file.disk_hash,
+        },
+    ] {
+        engine.submit(op).await;
+        let mut warned = false;
+        let refreshed = loop {
+            match next_event(&mut engine.events).await {
+                Event::Warning { message } => {
+                    warned |= message.contains(&file.path) && message.contains("changed on disk");
+                }
+                Event::NetDiff { report } => break *report,
+                Event::Error { error } => panic!("unexpected review error: {}", error.message),
+                _ => {}
+            }
+        };
+        assert!(warned, "stale action should warn before refreshing");
+        assert_eq!(
+            std::fs::read_to_string(&sample).expect("read file"),
+            external
+        );
+        assert_eq!(refreshed.scope, scope);
+        assert_ne!(refreshed.fingerprint, original.fingerprint);
+        assert_eq!(refreshed.files.len(), 1);
+        let updated = &refreshed.files[0];
+        assert_eq!(updated.path, file.path);
+        assert!(updated.externally_modified);
+        assert_ne!(updated.disk_hash, file.disk_hash);
+        assert!(
+            updated
+                .hunks
+                .iter()
+                .flat_map(|h| &h.lines)
+                .any(|l| l.text == "user edit")
+        );
+    }
+
+    // Reinstating the agent's bytes should recover the original checkpointed diff.
+    std::fs::write(&sample, written).expect("restore agent bytes");
+    assert_eq!(fetch_net_diff(&mut engine, scope).await, original);
+    engine.shutdown().await;
 }

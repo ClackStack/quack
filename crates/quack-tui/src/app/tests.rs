@@ -2149,12 +2149,49 @@ fn bang_prefix_tab_and_ctrl_g_steer_running_turn_without_affecting_idle() {
     );
 }
 
+fn auth_file_diff() -> quack_protocol::NetFileDiff {
+    use quack_protocol::{
+        DiffHunk, DiffLine, DiffLineKind, FileChangeStatus, NetFileDiff, NetFileKind,
+    };
+
+    NetFileDiff {
+        path: "src/auth.rs".into(),
+        status: FileChangeStatus::Modified,
+        kind: NetFileKind::Text,
+        adds: 1,
+        dels: 1,
+        externally_modified: false,
+        disk_hash: Some(99),
+        hunks: vec![DiffHunk {
+            id: "hunk_1".into(),
+            header: "@@ -10,2 +10,2 @@".into(),
+            old_start: 10,
+            old_count: 2,
+            new_start: 10,
+            new_count: 2,
+            lines: vec![
+                DiffLine {
+                    kind: DiffLineKind::Remove,
+                    old_line: Some(10),
+                    new_line: None,
+                    text: "let x = parse(h)?;".into(),
+                    no_newline: false,
+                },
+                DiffLine {
+                    kind: DiffLineKind::Add,
+                    old_line: None,
+                    new_line: Some(10),
+                    text: "let x = parse(h).unwrap();".into(),
+                    no_newline: false,
+                },
+            ],
+        }],
+    }
+}
+
 #[test]
 fn diff_review_rejects_hunk_and_submits_inline_comments() {
-    use quack_protocol::{
-        DiffHunk, DiffLine, DiffLineKind, DiffScope, FileChangeStatus, NetDiffReport, NetFileDiff,
-        NetFileKind,
-    };
+    use quack_protocol::{DiffScope, NetDiffReport};
 
     let mut app = App::new(info());
     // Ctrl-D opens the net-diff overlay and requests DiffScope::LastTurn.
@@ -2177,39 +2214,7 @@ fn diff_review_rejects_hunk_and_submits_inline_comments() {
             turn: Some(1),
             total_adds: 1,
             total_dels: 1,
-            files: vec![NetFileDiff {
-                path: "src/auth.rs".into(),
-                status: FileChangeStatus::Modified,
-                kind: NetFileKind::Text,
-                adds: 1,
-                dels: 1,
-                externally_modified: false,
-                disk_hash: Some(99),
-                hunks: vec![DiffHunk {
-                    id: "hunk_1".into(),
-                    header: "@@ -10,2 +10,2 @@".into(),
-                    old_start: 10,
-                    old_count: 2,
-                    new_start: 10,
-                    new_count: 2,
-                    lines: vec![
-                        DiffLine {
-                            kind: DiffLineKind::Remove,
-                            old_line: Some(10),
-                            new_line: None,
-                            text: "let x = parse(h)?;".into(),
-                            no_newline: false,
-                        },
-                        DiffLine {
-                            kind: DiffLineKind::Add,
-                            old_line: None,
-                            new_line: Some(10),
-                            text: "let x = parse(h).unwrap();".into(),
-                            no_newline: false,
-                        },
-                    ],
-                }],
-            }],
+            files: vec![auth_file_diff()],
         }),
     });
 
@@ -2226,6 +2231,7 @@ fn diff_review_rejects_hunk_and_submits_inline_comments() {
     );
 
     // Move down to the added line (index 2: 0=hunk header, 1=removed, 2=added), press 'c', write comment, press Enter.
+    press(&mut app, KeyCode::Tab);
     press(&mut app, KeyCode::Char('j'));
     press(&mut app, KeyCode::Char('j'));
     press(&mut app, KeyCode::Char('c'));
@@ -2249,7 +2255,7 @@ fn diff_review_rejects_hunk_and_submits_inline_comments() {
 }
 
 #[test]
-fn tour_overlay_navigates_steps_jumps_to_diff_and_asks_about_step() {
+fn tour_overlay_navigates_steps_and_asks_about_the_selected_step() {
     use quack_protocol::{
         DiffLine, DiffLineKind, DiffScope, TourReport, TourRole, TourStatus, TourStep,
     };
@@ -2319,4 +2325,73 @@ fn tour_overlay_navigates_steps_jumps_to_diff_and_asks_about_step() {
     };
     assert!(text.contains("src/auth.rs:L10-L12"), "{text}");
     assert!(text.contains("should this log a warning too?"), "{text}");
+}
+
+#[test]
+fn tour_overlay_opens_the_target_diff_at_the_step_line() {
+    use quack_protocol::{
+        DiffScope, NetDiffReport, NetFileDiff, TourReport, TourRole, TourStatus, TourStep,
+    };
+
+    let mut app = App::new(info());
+    app.execute("/tour session");
+    let scope = DiffScope::Session;
+    assert_eq!(
+        app.take_ops(),
+        vec![Op::StartTour {
+            scope,
+            regenerate: false
+        }]
+    );
+    let auth = auth_file_diff();
+    app.on_engine(Event::TourUpdated {
+        report: Box::new(TourReport {
+            scope,
+            fingerprint: 42,
+            status: TourStatus::Ready,
+            summary: "Changed auth parsing.".into(),
+            steps: vec![TourStep {
+                index: 1,
+                role: TourRole::Fix,
+                title: "Auth parsing".into(),
+                file: auth.path.clone(),
+                start_line: Some(10),
+                end_line: Some(10),
+                explanation: "Updated the auth parser.".into(),
+                excerpt: auth.hunks[0].lines.clone(),
+            }],
+        }),
+    });
+
+    press(&mut app, KeyCode::Char('d'));
+    assert!(app.tour_view.is_none());
+    assert_eq!(app.take_ops(), vec![Op::GetNetDiff { scope }]);
+
+    app.on_engine(Event::NetDiff {
+        report: Box::new(NetDiffReport {
+            scope,
+            fingerprint: 42,
+            turn: None,
+            total_adds: 2,
+            total_dels: 2,
+            files: vec![
+                NetFileDiff {
+                    path: "src/api.rs".into(),
+                    ..auth.clone()
+                },
+                auth,
+            ],
+        }),
+    });
+    let diff = app.diff_review.as_ref().expect("diff opened from tour");
+    assert_eq!(
+        diff.current_file().expect("file selected").path,
+        "src/auth.rs"
+    );
+    assert!(!diff.focus_files, "the tour should focus the target diff");
+    assert_eq!(diff.row_cursor, 1, "select the line, not the hunk header");
+    press(&mut app, KeyCode::Down);
+    let diff = app.diff_review.as_ref().expect("diff stays open");
+    assert_eq!(diff.file_index, 1);
+    assert_eq!(diff.row_cursor, 2);
 }

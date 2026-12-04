@@ -80,6 +80,7 @@ pub(crate) struct DiffReview {
     pub focus_files: bool,
     pub file_index: usize,
     pub row_cursor: usize,
+    file_scroll: Cell<usize>,
     scroll: Cell<usize>,
     visible_rows: Cell<usize>,
     pub reviewed: HashSet<String>,
@@ -91,14 +92,20 @@ pub(crate) struct DiffReview {
 }
 
 impl DiffReview {
-    pub fn open(scope: DiffScope, comments: Vec<ReviewComment>, reviewed: HashSet<String>) -> Self {
+    pub fn open(
+        scope: DiffScope,
+        focus_files: bool,
+        comments: Vec<ReviewComment>,
+        reviewed: HashSet<String>,
+    ) -> Self {
         let next_comment_id = comments.iter().map(|c| c.id).max().unwrap_or(0) + 1;
         Self {
             scope,
             report: None,
-            focus_files: false,
+            focus_files,
             file_index: 0,
             row_cursor: 0,
+            file_scroll: Cell::new(0),
             scroll: Cell::new(0),
             visible_rows: Cell::new(20),
             reviewed,
@@ -743,13 +750,20 @@ impl DiffReview {
         }
 
         let footer = if self.composing.is_some() {
-            " Enter save comment · Shift-Enter newline · Esc cancel"
+            " Enter save comment · Shift-Enter newline · Esc cancel".to_owned()
         } else {
-            " ↑↓/jk move · n/p hunk · Tab pane · x reject hunk · X revert file · c comment · e/d edit/del · S send review · s scope · t tour · Esc close"
+            let navigation = if self.focus_files {
+                "↑↓/jk select file · Tab focus diff"
+            } else {
+                "↑↓/jk scroll diff · Tab focus files"
+            };
+            format!(
+                " {navigation} · n/p hunk · x reject hunk · X revert file · c comment · e/d edit/del · S send review · s scope · t tour · Esc close"
+            )
         };
         f.render_widget(
             Paragraph::new(Line::styled(
-                crate::ui::truncate(footer, usize::from(footer_area.width)),
+                crate::ui::truncate(&footer, usize::from(footer_area.width)),
                 t.dim,
             )),
             footer_area,
@@ -777,10 +791,18 @@ impl DiffReview {
 
         let check = if ascii { "[x]" } else { "✓" };
         let empty_check = if ascii { "[ ]" } else { " " };
+        let visible = usize::from(inner.height).max(1);
+        let start = self
+            .file_scroll
+            .get()
+            .clamp(self.file_index.saturating_sub(visible - 1), self.file_index)
+            .min(files.len().saturating_sub(visible));
+        self.file_scroll.set(start);
         let lines: Vec<Line<'_>> = files
             .iter()
             .enumerate()
-            .take(usize::from(inner.height))
+            .skip(start)
+            .take(visible)
             .map(|(i, file)| {
                 let selected = i == self.file_index;
                 let reviewed = self.reviewed.contains(&file.path);

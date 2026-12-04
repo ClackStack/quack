@@ -191,6 +191,87 @@ mod tests {
         terminal.backend().to_string()
     }
 
+    #[test]
+    fn diff_review_selects_files_before_tab_switches_to_the_diff() {
+        use crossterm::event::{Event as TermEvent, KeyCode, KeyEvent, KeyModifiers};
+        use quack_protocol::{
+            DiffHunk, DiffLine, DiffLineKind, DiffScope, FileChangeStatus, NetDiffReport,
+            NetFileDiff, NetFileKind,
+        };
+
+        let mut app = App::new(test_info());
+        started(&mut app);
+        app.execute("/diff");
+        app.on_engine(Event::NetDiff {
+            report: Box::new(NetDiffReport {
+                scope: DiffScope::LastTurn,
+                fingerprint: 1,
+                turn: Some(1),
+                total_adds: 9,
+                total_dels: 0,
+                files: (0..9)
+                    .map(|i| NetFileDiff {
+                        path: format!("file-{i}.rs"),
+                        status: FileChangeStatus::Created,
+                        kind: NetFileKind::Text,
+                        adds: 1,
+                        dels: 0,
+                        externally_modified: false,
+                        disk_hash: None,
+                        hunks: vec![DiffHunk {
+                            id: format!("hunk-{i}"),
+                            header: "@@ -0,0 +1 @@".into(),
+                            old_start: 0,
+                            old_count: 0,
+                            new_start: 1,
+                            new_count: 1,
+                            lines: vec![DiffLine {
+                                kind: DiffLineKind::Add,
+                                old_line: None,
+                                new_line: Some(1),
+                                text: format!("added line in file {i}"),
+                                no_newline: false,
+                            }],
+                        }],
+                    })
+                    .collect(),
+            }),
+        });
+
+        let press = |app: &mut App, code| {
+            app.on_terminal(TermEvent::Key(KeyEvent::new(code, KeyModifiers::NONE)));
+        };
+        let frame = render(&app, 80, 12);
+        assert!(frame.contains(" Files "));
+        assert!(frame.contains("Tab focus diff"));
+        assert!(!frame.contains("file-8.rs"));
+        assert!(!frame.contains("added line in file 0"));
+        assert!(render(&app, 100, 24).contains("added line in file 0"));
+
+        for _ in 0..8 {
+            press(&mut app, KeyCode::Down);
+        }
+        let diff = app.diff_review.as_ref().expect("review is open");
+        assert_eq!(diff.file_index, 8);
+        assert_eq!(diff.row_cursor, 0);
+        assert!(render(&app, 80, 12).contains("file-8.rs"));
+
+        press(&mut app, KeyCode::Tab);
+        press(&mut app, KeyCode::Down);
+        let diff = app.diff_review.as_ref().expect("review is open");
+        assert_eq!(diff.file_index, 8);
+        assert_eq!(diff.row_cursor, 1);
+        let frame = render(&app, 80, 12);
+        assert!(frame.contains("added line in file 8"));
+        assert!(frame.contains("Tab focus files"));
+
+        press(&mut app, KeyCode::Tab);
+        press(&mut app, KeyCode::Up);
+        let diff = app.diff_review.as_ref().expect("review is open");
+        assert_eq!(diff.file_index, 7);
+        assert_eq!(diff.row_cursor, 0);
+    }
+
     fn started_app() -> App {
         let mut app = App::new(test_info());
         let rows = [

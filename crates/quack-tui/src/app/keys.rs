@@ -196,10 +196,11 @@ impl App {
         jump: Option<(String, Option<usize>)>,
     ) {
         self.modal = None;
+        let focus_files = jump.is_none();
         self.pending_diff_jump = jump;
         let comments = std::mem::take(&mut self.review_comments);
         let reviewed = std::mem::take(&mut self.reviewed_files);
-        self.diff_review = Some(DiffReview::open(scope, comments, reviewed));
+        self.diff_review = Some(DiffReview::open(scope, focus_files, comments, reviewed));
         self.ops.push(Op::GetNetDiff { scope });
     }
 

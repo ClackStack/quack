@@ -10,8 +10,8 @@ use std::time::Duration;
 
 use quack_config::settings::SecretGuardMode;
 use quack_core::protocol::{
-    ApprovalDecision, DiffScope, EgressKind, Event, InputItem, Op, TourRole, TourStatus,
-    TurnOverrides,
+    ApprovalDecision, DiffScope, EgressKind, Event, InputItem, Op, TourReport, TourRole,
+    TourStatus, TurnOverrides,
 };
 use quack_core::{Engine, Resume};
 use serde_json::Value;
@@ -66,7 +66,13 @@ async fn auto_approve_turn(engine: &mut quack_core::EngineHandle, text: &str) {
     }
 }
 
-async fn wait_tour_done(engine: &mut quack_core::EngineHandle) -> quack_core::protocol::TourReport {
+async fn start_tour(engine: &mut quack_core::EngineHandle, regenerate: bool) -> TourReport {
+    engine
+        .submit(Op::StartTour {
+            scope: DiffScope::LastTurn,
+            regenerate,
+        })
+        .await;
     loop {
         if let Event::TourUpdated { report } = next_event(&mut engine.events).await
             && !matches!(report.status, TourStatus::Generating)
@@ -146,13 +152,7 @@ async fn tour_generates_caches_preserves_prefix_and_survives_resume() {
     assert_eq!(common::bodies(&server).await.len(), 2);
 
     // Start tour (first time -> 1 utility request).
-    engine
-        .submit(Op::StartTour {
-            scope: DiffScope::LastTurn,
-            regenerate: false,
-        })
-        .await;
-    let tour = wait_tour_done(&mut engine).await;
+    let tour = start_tour(&mut engine, false).await;
     assert_eq!(tour.status, TourStatus::Ready);
     assert!(tour.summary.contains("missing auth headers"), "{tour:?}");
     assert_eq!(tour.steps.len(), 1);
@@ -162,13 +162,7 @@ async fn tour_generates_caches_preserves_prefix_and_survives_resume() {
     assert_eq!(common::bodies(&server).await.len(), 3);
 
     // Second StartTour without regenerate must hit cache (still 3 requests total!).
-    engine
-        .submit(Op::StartTour {
-            scope: DiffScope::LastTurn,
-            regenerate: false,
-        })
-        .await;
-    let cached = wait_tour_done(&mut engine).await;
+    let cached = start_tour(&mut engine, false).await;
     assert_eq!(cached, tour);
     assert_eq!(
         common::bodies(&server).await.len(),
@@ -214,19 +208,94 @@ async fn tour_generates_caches_preserves_prefix_and_survives_resume() {
     let mut resumed = Engine::spawn_with(Arc::new(loaded2), Resume::Latest);
     wait_startup(&mut resumed).await;
 
-    resumed
-        .submit(Op::StartTour {
-            scope: DiffScope::LastTurn,
-            regenerate: false,
-        })
-        .await;
-    let resumed_tour = wait_tour_done(&mut resumed).await;
+    let resumed_tour = start_tour(&mut resumed, false).await;
     assert_eq!(resumed_tour, tour);
     assert_eq!(
         common::bodies(&server).await.len(),
         4,
         "resumed cached tour must make zero model requests"
     );
+    resumed.shutdown().await;
+}
+
+#[tokio::test]
+async fn tour_regenerates_on_request_and_when_the_diff_changes() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = MockServer::start().await;
+    mount_models(&server).await;
+
+    let load = || common::workspace(dir.path(), &server.uri(), "[\"tiny\"]", "");
+    let loaded = load();
+    let sample = loaded.dirs.workspace_root.join("sample.txt");
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .and(body_string_contains("call_tour_sample"))
+        .respond_with(common::sse_text("Created sample.txt."))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(common::sse_call(
+            "call_tour_sample",
+            "write",
+            serde_json::json!({ "path": "sample.txt", "content": "original line\n" }),
+        ))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+
+    for (line, summary) in [
+        ("original line", "Original tour"),
+        ("original line", "Regenerated tour"),
+        ("updated line", "Tour of updated diff"),
+    ] {
+        let reply = format!(
+            "<tour_summary>{summary}</tour_summary>\n\
+             <step role=\"fix\" file=\"sample.txt\" lines=\"1\" title=\"Update sample\">\n\
+             The sample has one line.\n</step>"
+        );
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .and(body_string_contains("tour_summary"))
+            .and(body_string_contains(line))
+            .respond_with(common::sse_text(&reply))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+    }
+
+    let mut engine = Engine::spawn(Arc::new(loaded));
+    wait_startup(&mut engine).await;
+    auto_approve_turn(&mut engine, "create sample").await;
+    let original = start_tour(&mut engine, false).await;
+    assert_eq!(original.status, TourStatus::Ready);
+    assert_eq!(original.summary, "Original tour");
+    engine.shutdown().await;
+
+    // Resume so the original tour is already in the cache before forcing a refresh.
+    let mut resumed = Engine::spawn_with(Arc::new(load()), Resume::Latest);
+    wait_startup(&mut resumed).await;
+    assert_eq!(start_tour(&mut resumed, false).await, original);
+    assert_eq!(common::bodies(&server).await.len(), 3);
+
+    let regenerated = start_tour(&mut resumed, true).await;
+    assert_eq!(regenerated.status, TourStatus::Ready);
+    assert_eq!(regenerated.summary, "Regenerated tour");
+    assert_eq!(regenerated.fingerprint, original.fingerprint);
+    assert_eq!(common::bodies(&server).await.len(), 4);
+
+    std::fs::write(&sample, "updated line\n").expect("modify the tracked file");
+    let updated = start_tour(&mut resumed, false).await;
+    assert_eq!(updated.status, TourStatus::Ready);
+    assert_eq!(updated.summary, "Tour of updated diff");
+    assert_ne!(updated.fingerprint, original.fingerprint);
+    let [step] = updated.steps.as_slice() else {
+        panic!("expected one grounded step, got {:?}", updated.steps);
+    };
+    assert_eq!(step.file, "sample.txt");
+    assert!(step.excerpt.iter().any(|line| line.text == "updated line"));
+    assert_eq!(common::bodies(&server).await.len(), 5);
     resumed.shutdown().await;
 }
 

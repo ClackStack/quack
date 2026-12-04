@@ -189,6 +189,7 @@ All configuration UIs share one modal widget, so they look and behave the same:
 | `/new` | `/clear` | Start a fresh session (the current one stays saved) |
 | `/rewind` | (Esc Esc) | Pick an earlier user message. Choose conversation / files / both |
 | `/undo` | | Revert the last mutating tool call's file changes (including mutating shell commands via private shadow git snapshots) |
+| `/diff` | (Ctrl-D) | Review net changes. ↑/↓ select files on open; Tab switches between the file list and scrolling the selected diff. On narrow terminals only the focused pane is visible. |
 | `/fork` | | Branch the session from here. `--worktree` runs the branch in its own git worktree ([07](07-sessions-memory-checkpoints.md#parallel-sessions-in-worktrees)) |
 | `/edit` | | Enter Edit without changing approvals; optionally send a task |
 | `/plan` | | Read/search only; propose changes and exact tests, then review to implement or keep planning ([04](04-agent-loop-and-tools.md#plan-mode)) |

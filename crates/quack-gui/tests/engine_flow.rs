@@ -219,9 +219,11 @@ async fn typed_ops_approval_and_diff_flow_through_session_state() {
 async fn chatgpt_sol_final_plan_opens_gui_review_and_can_be_accepted() {
     use quack_providers::login::Credentials;
     use serde_json::json;
-    use wiremock::matchers::header_exists;
+    use wiremock::matchers::header;
 
     let server = MockServer::start().await;
+    let access_token = "fixture-access";
+    let authorization = format!("Bearer {access_token}");
     let commentary = "I checked the `docs directory.";
     let plan = "<proposed_plan>\n1. Add an example.\n2. Check the docs.</proposed_plan>";
     let message = |phase: &str, text: &str| {
@@ -242,7 +244,7 @@ async fn chatgpt_sol_final_plan_opens_gui_review_and_can_be_accepted() {
     ];
     Mock::given(method("POST"))
         .and(path("/v1/responses"))
-        .and(header_exists("authorization"))
+        .and(header("authorization", authorization.as_str()))
         .and(body_string_contains(r#""model":"gpt-6.2-sol""#))
         .and(body_string_contains("Propose the docs change"))
         .respond_with(sse_raw(&events.map(|event| event.to_string())))
@@ -251,7 +253,7 @@ async fn chatgpt_sol_final_plan_opens_gui_review_and_can_be_accepted() {
         .await;
     Mock::given(method("POST"))
         .and(path("/v1/responses"))
-        .and(header_exists("authorization"))
+        .and(header("authorization", authorization.as_str()))
         .and(body_string_contains("Carry out the plan above."))
         .respond_with(sse_raw(&[
             json!({"type":"response.output_text.delta", "delta":"Done."}).to_string(),
@@ -267,7 +269,7 @@ async fn chatgpt_sol_final_plan_opens_gui_review_and_can_be_accepted() {
     std::fs::create_dir_all(&auth_dir).expect("create auth dir");
     let credentials = Credentials {
         client_id: "fixture-client".into(),
-        access_token: "fixture-access".into(),
+        access_token: access_token.into(),
         refresh_token: "fixture-refresh".into(),
         expires_at: u64::MAX,
         scopes: vec!["chatgpt.tokens.use.direct".into()],

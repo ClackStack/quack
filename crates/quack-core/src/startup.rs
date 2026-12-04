@@ -647,9 +647,16 @@ async fn try_provider(
         detail: format!("connecting to {pid}"),
     });
     let network = config.settings.network.clone();
+    let data_dir = config.dirs.user_data.clone().into_os_string();
     let id = pid.to_owned();
     let provider = tokio::task::spawn_blocking(move || {
-        Provider::new(&id, file, &network, &|k| std::env::var_os(k))
+        Provider::new(&id, file, &network, &|key| {
+            if key == "QUACK_DATA_DIR" {
+                Some(data_dir.clone())
+            } else {
+                std::env::var_os(key)
+            }
+        })
     })
     .await
     .map_err(|e| format!("{pid}: {e}"))?
