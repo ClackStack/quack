@@ -289,7 +289,7 @@ impl App {
                 }
                 self.clear_transcript();
                 self.sidebar_scroll.set(0);
-                self.agents.clear();
+                self.clear_agents();
                 self.plan.clear();
                 self.plan_expanded = false;
                 self.review = None;

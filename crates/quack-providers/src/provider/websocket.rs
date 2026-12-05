@@ -678,10 +678,6 @@ mod tests {
         result
     }
 
-    #[expect(
-        clippy::result_large_err,
-        reason = "tungstenite fixes the handshake callback's error type"
-    )]
     async fn accept(listener: &TcpListener) -> WebSocketStream<TcpStream> {
         let (stream, _) = listener.accept().await.expect("connect");
         accept_hdr_async(stream, |req: &UpgradeRequest, response| {
@@ -1063,10 +1059,6 @@ mod tests {
     }
 
     #[cfg(feature = "auth-chatgpt")]
-    #[expect(
-        clippy::result_large_err,
-        reason = "tungstenite fixes the handshake callback's error type"
-    )]
     #[tokio::test]
     async fn oauth_token_refresh_for_same_account_preserves_live_socket() {
         use std::sync::atomic::AtomicUsize;

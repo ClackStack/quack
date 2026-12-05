@@ -1,7 +1,6 @@
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-use miette::Diagnostic;
 use serde::Deserialize;
 use toml::{Table, Value};
 
@@ -85,19 +84,18 @@ pub enum ProjectStatus {
     DisabledByPolicy,
 }
 
-#[derive(Debug, thiserror::Error, Diagnostic)]
+#[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
     #[error("invalid override `{0}`: expected key=value")]
     OverrideSyntax(String),
     #[error("cannot set `{0}`: a parent key is not a table")]
     OverridePath(String),
     #[error("invalid configuration after applying environment and CLI overrides: {0}")]
-    #[diagnostic(help("check -c overrides and QUACK_* variables"))]
     Invalid(String),
 }
 
 impl ConfigError {
-    /// Guidance printed after the message, matching the `#[diagnostic]` helps.
+    /// Guidance printed after the message.
     pub fn help(&self) -> Option<&'static str> {
         match self {
             Self::OverrideSyntax(_) | Self::OverridePath(_) => None,

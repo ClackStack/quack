@@ -343,18 +343,9 @@ Reasoning tokens count towards the context budget only while they are kept.
 
 ## Tokenizers
 
-Goal: count tokens locally, quickly, and without downloads.
-
-| `source` | How |
-|---|---|
-| `hf-file` | `tokenizers` crate loads a `tokenizer.json` that ships next to the provider TOML or sits in `<data>/tokenizers/`. Never downloaded unless `quack tokenizer fetch <model>` is run explicitly |
-| `tiktoken` | `tiktoken-rs` encodings (gpt-oss uses o200k) |
-| `server` | llama.cpp `/tokenize`, batched and cached by content hash. Used for verification, never on the hot path |
-| `estimate` | bytes/3.5 heuristic, corrected per session using `usage.prompt_tokens` reported by the server (an EWMA ratio) |
-
-When the server reports real `usage`, its numbers always replace our estimate for already-sent history. Local counting is only needed for content we have not sent yet.
-
-The `tokenizers` crate is heavy, so it is behind the `tokenizers-hf` feature. Builds without it fall back to `estimate` with server correction.
+Quack estimates tokens locally from the byte count and adjusts the estimate using reported
+prompt usage. It does not load or download tokenizer files. The old `tokenizers-hf` build
+flag is accepted for compatibility and has no effect.
 
 ## Model switching
 

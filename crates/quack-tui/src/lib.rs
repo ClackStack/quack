@@ -35,7 +35,8 @@ use crossterm::terminal::SetTitle;
 use futures::StreamExt;
 use quack_config::Loaded;
 use quack_core::EngineHandle;
-use tokio::sync::broadcast::error::RecvError;
+use quack_protocol::Event;
+use tokio::sync::{broadcast, broadcast::error::RecvError};
 
 pub use app::{App, AppInfo};
 
@@ -136,9 +137,9 @@ async fn event_loop(
                 Some(Err(e)) => return Err(e),
                 None => break,
             },
-            ev = engine.events.recv() => match ev {
-                Ok(ev) => {
-                    if matches!(ev, quack_protocol::Event::ConfigReloaded) {
+            ev = recv_engine_event(&mut engine.events) => match ev {
+                Ok(Some(ev)) => {
+                    if matches!(ev, Event::ConfigReloaded) {
                         let cfg = engine.config();
                         let root = cfg.dirs.workspace_root.clone();
                         app.reconfigure(AppInfo::from_config(&cfg));
@@ -148,8 +149,11 @@ async fn event_loop(
                     }
                     app.on_engine(ev);
                 }
-                Err(RecvError::Lagged(n)) => tracing::warn!(skipped = n, "ui lagged behind engine events"),
-                Err(RecvError::Closed) => break,
+                Ok(None) => break,
+                Err(e) => {
+                    clipboard.finish().await;
+                    return Err(e);
+                }
             },
             Some(done) = async {
                 match highlighted.as_mut() {
@@ -223,6 +227,16 @@ async fn event_loop(
     Ok(())
 }
 
+async fn recv_engine_event(events: &mut broadcast::Receiver<Event>) -> io::Result<Option<Event>> {
+    match events.recv().await {
+        Ok(event) => Ok(Some(event)),
+        Err(RecvError::Closed) => Ok(None),
+        Err(RecvError::Lagged(n)) => Err(io::Error::other(format!(
+            "the terminal UI missed {n} engine events and cannot continue · reopen quack and resume the session"
+        ))),
+    }
+}
+
 /// Save the terminal's window title on its title stack (xterm `CSI 22 ; 0 t`), so
 /// `PopTitle` can put back the user's own on exit. Terminals without the stack ignore it.
 struct PushTitle;
@@ -249,5 +263,19 @@ impl crossterm::Command for PopTitle {
     #[cfg(windows)]
     fn execute_winapi(&self) -> io::Result<()> {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn lagged_engine_stream_is_an_error_not_a_clean_exit() {
+        let (events, mut recv) = broadcast::channel(1);
+        events.send(Event::ConfigReloaded).expect("receiver");
+        events.send(Event::ConfigReloaded).expect("receiver");
+        let error = recv_engine_event(&mut recv).await.expect_err("event loss");
+        assert!(error.to_string().contains("missed 1 engine events"));
     }
 }

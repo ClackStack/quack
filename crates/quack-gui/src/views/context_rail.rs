@@ -509,11 +509,13 @@ pub fn view<'a>(
     // -----------------------------------------------------------------------
     // 5. SUB-AGENTS
     // -----------------------------------------------------------------------
-    if !session.agents.is_empty() {
+    let sidebar_agents = session.sidebar_agents();
+    let agent_count = sidebar_agents.len();
+    if agent_count > 0 {
         let mut ag_sec = column![
             row![
                 kicker("SUB-AGENTS", t.cloth_mut),
-                text(session.agents.len().to_string())
+                text(agent_count.to_string())
                     .font(fonts::MONO)
                     .size(12.5)
                     .color(t.cloth_dim),
@@ -529,7 +531,7 @@ pub fn view<'a>(
         .spacing(6)
         .width(Fill);
 
-        for run in session.agents.iter().rev().take(4) {
+        for (_, run) in sidebar_agents.rev().take(4) {
             let dot = match run.ok {
                 None => t.duck,
                 Some(true) => t.cloth_ok,

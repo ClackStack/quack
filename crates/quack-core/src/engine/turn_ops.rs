@@ -40,29 +40,30 @@ impl Engine {
         text: String,
         done: &mpsc::Sender<(TurnId, Vec<Message>)>,
     ) {
-        let trimmed = text.trim().to_owned();
+        let trimmed = text.trim();
         if trimmed.is_empty() {
             return;
         }
         if let Some(running) = &self.running
-            && let Some(tx) = &running.steer_tx
-            && tx.send(trimmed.clone()).is_ok()
+            && !running.cancel.is_cancelled()
+            && let Some(steering) = &running.steering
+            && steering.queue(trimmed, || {
+                self.emit(Event::SteerQueued {
+                    turn: running.turn,
+                    text: trimmed.to_owned(),
+                });
+            })
         {
-            self.emit(Event::SteerQueued {
-                turn: running.turn,
-                text: trimmed,
-            });
             return;
         }
         // If no steerable turn is active (for example the turn just ended, or `/compact`
         // is running), fall back seamlessly to a normal user turn so input is never lost.
-        self.user_turn(vec![InputItem::Text { text: trimmed }], true, done)
+        self.user_turn(vec![InputItem::text(trimmed)], true, done)
             .await;
     }
 
     pub(super) fn interrupt(&mut self) {
-        if let Some(running) = &mut self.running {
-            running.steer_tx = None;
+        if let Some(running) = &self.running {
             running.cancel.cancel();
         }
         self.queued.clear();
@@ -183,7 +184,7 @@ impl Engine {
             egress_guard,
             audit: self.audit.clone(),
             client_bridge: self.effective_client_bridge(),
-            steer_rx: None,
+            steering: None,
         }
     }
 
@@ -206,7 +207,7 @@ impl Engine {
         self.running = Some(RunningTurn {
             turn,
             cancel: cancel.clone(),
-            steer_tx: None,
+            steering: None,
         });
         let setup = convo.setup.clone();
         let perms = convo.perms.clone();
@@ -469,16 +470,16 @@ impl Engine {
             }
         }
         let cancel = CancellationToken::new();
-        let (steer_tx, steer_rx) = mpsc::unbounded_channel();
+        let steering = Arc::new(turn::Steering::new());
         self.running = Some(RunningTurn {
             turn,
             cancel: cancel.clone(),
-            steer_tx: Some(steer_tx),
+            steering: Some(steering.clone()),
         });
         let pool = self.pool();
         let ctx = TurnCtx {
             checkpoints: self.checkpoints(),
-            steer_rx: Some(Mutex::new(steer_rx)),
+            steering: Some(steering),
             ..self.turn_ctx(
                 turn,
                 setup,
@@ -540,6 +541,7 @@ impl Engine {
                         Err(e) => {
                             let reason = format!("/{server}:{name}: {e}");
                             ctx.emit(Event::TurnStarted { turn });
+                            ctx.close_steering();
                             ctx.emit(Event::Error {
                                 error: EngineError {
                                     kind: EngineErrorKind::Config,

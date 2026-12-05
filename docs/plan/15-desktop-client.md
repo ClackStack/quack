@@ -21,6 +21,7 @@ The registry shuts down engines on tab close and app quit. Startup, shutdown, an
 
 - Open recent or new workspaces, restore tabs with `[ui] gui_restore_tabs`, or open explicit paths with `quack-gui [PATH...]`, `quack gui [PATH...]`, or the TUI's `/gui`. Later launches focus the running window and forward any folder or session target. `--no-restore` skips the saved tabs on a fresh launch.
 - The composer queues follow-ups, accepts clipboard images and dropped files, and supports keyboard completion for commands and mentions. The transcript keeps its reading position, supports rewind with conflict retry, and exports Markdown or JSON through the native Save As dialog. The Jobs rail groups work by status and links to sub-agent runs.
+- The Jobs and Context rails keep the whole sub-agent batch visible through the turn. A new turn, including `/compact`, clears the rows when all listed runs have finished. `/tasks` and the inline transcript traces still show their details.
 - Transcript cards retain the action beside its result during live turns and after session resume. Read cards show the file and line range, while search cards show the pattern, search path, and any file filter. The inline sub-agent trace also keeps the action and result together.
 - The Context rail shows only skills loaded into the current session. `/skills` opens a searchable picker for available skills; selecting one inserts its slash command in the composer. The rail also shows MCP usage. Used servers stay visible for the session, even if removed from configuration. **Show unused** reveals the other servers. Usage follows the current session in each tab; connection status and controls are in Settings.
 - The command palette (`Ctrl-K` / `Cmd-K`) runs slash commands and switches workspaces. Settings provides provider setup, project trust, typed config controls, MCP editing and OAuth, schema-driven hook setup and live checks, and manual version checks. Inspectors cover context, usage, sub-agent output, LSP diagnostics, profiles, instructions, diffs, and the network boundary. Background jobs request OS notifications for decisions, errors and completed turns.
@@ -32,6 +33,20 @@ The registry shuts down engines on tab close and app quit. Startup, shutdown, an
 `cargo build --locked -p quack-gui` builds the desktop app directly. `task run-gui` uses checkout defaults; `task gui:check` runs the standalone GUI checks. Workspace Clippy, tests and MSRV checks also cover the GUI. The Rust tests drive the bridge and session state against a mock provider, including approvals and diff delivery; they do not require a native window or a paid key.
 
 `task install` explicitly selects both apps. A combined source install builds both in one Cargo invocation, installs one shared defaults bundle, and adds a Linux application-menu entry, a macOS app bundle, or a Windows Start Menu shortcut. Tag releases use the existing `quack-gui` package names for Linux glibc `.deb`/`.rpm`, macOS `.dmg`, and Windows NSIS. Linux uses a `.tar.gz` fallback instead of building a new AppImage; earlier AppImages are still accepted. The release matrix verifies the native packages before upload. See [packaging](14-packaging-and-distribution.md#desktop-gui-bundles-updated-2026-11-29).
+
+### Software-only build
+
+To compile the desktop app with Iced's Tiny Skia renderer and no `wgpu`, build it separately
+without the default `gpu` feature. The command keeps the default provider protocols, grammars,
+keyring, and desktop path setup:
+
+```sh
+cargo build --locked --release -p quack-gui --no-default-features \
+  --features proto-openai-chat,proto-openai-responses,proto-anthropic,proto-ollama,auth-chatgpt,lang-common,keyring,path-env
+```
+
+This reduces the normal dependency graph by 36 packages on Linux x64 and macOS Arm64.
+Release packages still include GPU acceleration and the software fallback.
 
 ## Milestones
 

@@ -1,6 +1,4 @@
-//! Plain diagnostic printing. miette ships without its `fancy` renderer (18
-//! fewer crates, among them the icu segmenter data tables), so errors print as
-//! `error:` / `· path:line:col` / `help:` lines instead.
+//! Plain diagnostic printing: `error:` / `· path:line:col` / `help:` lines.
 
 use quack_config::{ConfigError, FileDiagnostic};
 

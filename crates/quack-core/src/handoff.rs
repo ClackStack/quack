@@ -35,6 +35,11 @@ pub(crate) fn brief(
                     requests.push(text);
                 }
             }
+            Message::Nudge { content } => {
+                if let Some(text) = content.strip_prefix(crate::turn::STEER_PREFIX) {
+                    requests.push(text);
+                }
+            }
             Message::Assistant {
                 content,
                 tool_calls,
@@ -125,6 +130,12 @@ mod tests {
                 content: "Q: How many?\nA: 3".into(),
                 images: Vec::new(),
             },
+            Message::Nudge {
+                content: format!("{}Use a backoff", crate::turn::STEER_PREFIX),
+            },
+            Message::Nudge {
+                content: "automatic reminder".into(),
+            },
             Message::Assistant {
                 content: "1. Wrap fetch in a loop.".into(),
                 reasoning: None,
@@ -142,9 +153,10 @@ mod tests {
         );
         assert!(b.starts_with("[Plan handoff] big/model"), "{b}");
         assert!(
-            b.contains("Request:\nAdd retries\n\n"),
-            "the plan request is taken off: {b}"
+            b.contains("Request:\nAdd retries\n\nUse a backoff\n\n"),
+            "keep the steering without the plan-mode suffix: {b}"
         );
+        assert!(!b.contains("automatic reminder"), "{b}");
         assert!(
             b.contains("answers to its questions:\nQ: How many?\nA: 3"),
             "{b}"

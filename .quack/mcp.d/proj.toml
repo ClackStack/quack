@@ -1,0 +1,3 @@
+# MCP server: proj
+command = "npx"
+args = ["-y", "proj-mcp"]

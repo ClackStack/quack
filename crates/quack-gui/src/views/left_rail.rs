@@ -631,7 +631,7 @@ fn jobs_panel<'a>(
         }
 
         if let Some(session) = session {
-            for (index, run) in session.agents.iter().enumerate().rev().take(3) {
+            for (index, run) in session.sidebar_agents().rev().take(3) {
                 let color = match run.ok {
                     None => t.duck,
                     Some(true) => t.cloth_ok,

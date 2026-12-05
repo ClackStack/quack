@@ -339,14 +339,22 @@ impl Tool for Shell {
                 .map(Duration::from_secs)
                 .unwrap_or(ctx.default_timeout)
                 .min(ctx.max_timeout);
-            let (sandboxed, output, exit_code, timed_out, cancelled, dropped_bytes) =
+            let (sandboxed, output, exit_code, timed_out, cancelled, dropped_bytes, incomplete) =
                 if let Some(bridge) = ctx.client_bridge.clone()
                     && let Some(res) = bridge
                         .run_terminal(&command, &ctx.root, timeout, ctx.cancel.clone())
                         .await
                 {
                     match res {
-                        Ok(r) => (false, r.output, r.exit_code, r.timed_out, r.cancelled, 0),
+                        Ok(r) => (
+                            false,
+                            r.output,
+                            r.exit_code,
+                            r.timed_out,
+                            r.cancelled,
+                            0,
+                            false,
+                        ),
                         Err(e) => {
                             return ToolOutput::error(format!("editor terminal failed: {e}"));
                         }
@@ -377,6 +385,7 @@ impl Tool for Shell {
                         r.timed_out,
                         r.cancelled,
                         r.dropped_bytes,
+                        r.capture_incomplete,
                     )
                 };
             let status = if timed_out {
@@ -405,9 +414,19 @@ impl Tool for Shell {
                 format!("{status}\n{trimmed}")
             };
             let lines = output.lines().count();
+            if incomplete {
+                let notice = "[Only part of the command output was captured.]";
+                body.push_str(&format!("\n{notice}"));
+                model.push_str(&format!("\n{notice}"));
+            }
             if truncated && let Some(saved) = spill_output(&body) {
+                let completeness = if incomplete || dropped_bytes > 0 {
+                    "captured"
+                } else {
+                    "full"
+                };
                 model.push_str(&format!(
-                    "\n[full output ({} bytes, {lines} lines) saved to {}]",
+                    "\n[{completeness} output ({} bytes, {lines} lines) saved to {}]",
                     body.len(),
                     saved.display()
                 ));

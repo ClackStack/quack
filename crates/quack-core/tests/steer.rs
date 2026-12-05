@@ -8,7 +8,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use quack_config::settings::SecretGuardMode;
-use quack_core::protocol::{ApprovalDecision, Event, InputItem, Op, ReplayItem, TurnOverrides};
+use quack_core::protocol::{
+    ApprovalDecision, ApprovalRequest, CallId, Event, InputItem, Op, ReplayItem, TurnOverrides,
+    WorkMode,
+};
 use quack_core::{Engine, Resume};
 use serde_json::Value;
 use wiremock::matchers::{body_string_contains, method, path};
@@ -302,5 +305,197 @@ async fn steer_is_scanned_by_secret_shield() {
         !reqs[1].contains(fake_secret),
         "raw secret must never leave over HTTP"
     );
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn plan_completion_checks_steering_until_intake_closes() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = MockServer::start().await;
+    mount_models(&server).await;
+    for (prompt, reply) in [
+        ("new planning turn", "A follow-up answer."),
+        (
+            "include rollback",
+            "<proposed_plan>\nInclude a rollback step.\n</proposed_plan>",
+        ),
+        (
+            "Draft a plan",
+            "<proposed_plan>\nDeploy immediately.\n</proposed_plan>",
+        ),
+    ] {
+        Mock::given(method("POST"))
+            .and(body_string_contains(prompt))
+            .respond_with(common::sse_text(reply))
+            .expect(1)
+            .mount(&server)
+            .await;
+    }
+    let mut loaded = common::workspace(dir.path(), &server.uri(), "[\"tiny\"]", "");
+    loaded.settings.permissions.work_mode = WorkMode::Plan;
+    loaded.settings.network.secret_guard = SecretGuardMode::Ask;
+    loaded.settings.network.secret_guard_local = true;
+    let mut engine = Engine::spawn(Arc::new(loaded));
+    wait_startup(&mut engine).await;
+
+    // Pause the original prompt's egress so a steer is pending when the draft arrives.
+    let fake_secret = ["ghp_", "SYNTHETICREVOKED00000000000000000000"].concat();
+    engine
+        .submit(Op::UserTurn {
+            items: vec![InputItem::text(format!("Draft a plan for {fake_secret}"))],
+            overrides: TurnOverrides::default(),
+        })
+        .await;
+    let call_id = secret_approval(&mut engine).await;
+    engine
+        .submit(Op::Steer {
+            text: format!("send {fake_secret}"),
+        })
+        .await;
+    engine
+        .submit(Op::ApprovalResponse {
+            call_id,
+            decision: ApprovalDecision::RedactAndSend,
+        })
+        .await;
+
+    // A steer arriving during egress approval still counts if that approval is denied.
+    let call_id = secret_approval(&mut engine).await;
+    engine
+        .submit(Op::Steer {
+            text: "include rollback".into(),
+        })
+        .await;
+    engine
+        .submit(Op::ApprovalResponse {
+            call_id,
+            decision: ApprovalDecision::Deny,
+        })
+        .await;
+
+    let mut reported_rejection = false;
+    let mut applied = Vec::new();
+    let mut reviewed = Vec::new();
+    loop {
+        match next_event(&mut engine.events).await {
+            Event::Warning { message } if message.contains("Steering not applied") => {
+                assert!(!message.contains(&fake_secret));
+                reported_rejection = true;
+            }
+            Event::SteerApplied { text, .. } => applied.push(text),
+            Event::AssistantRewrite { text } => reviewed.push(text),
+            Event::PlanSubmitted { .. } => break,
+            e @ (Event::TurnComplete { .. } | Event::TurnAborted { .. } | Event::Error { .. }) => {
+                panic!("expected the revised plan to be submitted, got {e:?}");
+            }
+            _ => {}
+        }
+    }
+    assert!(reported_rejection);
+    assert_eq!(applied, ["include rollback"]);
+    assert_eq!(reviewed, ["Include a rollback step."]);
+
+    engine
+        .submit(Op::Steer {
+            text: "new planning turn".into(),
+        })
+        .await;
+    let rest = common::until_done(&mut engine).await;
+    assert!(
+        !rest
+            .iter()
+            .any(|e| matches!(e, Event::PlanSubmitted { .. }))
+    );
+    let followup = common::until_done(&mut engine).await;
+    assert!(
+        followup
+            .iter()
+            .any(|e| matches!(e, Event::UserTurnStarting))
+    );
+
+    let requests = common::bodies(&server).await;
+    assert_eq!(requests.len(), 3);
+    assert!(requests.iter().all(|r| !r.contains(&fake_secret)));
+    let first: Value = serde_json::from_str(&requests[0]).expect("first request");
+    let revised: Value = serde_json::from_str(&requests[1]).expect("revised request");
+    let first_messages = first["messages"].as_array().expect("messages");
+    let revised_messages = revised["messages"].as_array().expect("messages");
+    assert!(revised_messages.starts_with(first_messages));
+    assert_eq!(revised_messages.last().expect("steer")["role"], "user");
+    engine.shutdown().await;
+}
+
+async fn secret_approval(engine: &mut quack_core::EngineHandle) -> CallId {
+    loop {
+        match next_event(&mut engine.events).await {
+            Event::ApprovalRequest {
+                call_id,
+                request: ApprovalRequest::EgressSecrets { .. },
+                ..
+            } => return call_id,
+            e @ (Event::PlanSubmitted { .. }
+            | Event::TurnComplete { .. }
+            | Event::TurnAborted { .. }
+            | Event::Error { .. }) => panic!("expected Secret Shield approval, got {e:?}"),
+            _ => {}
+        }
+    }
+}
+
+#[tokio::test]
+async fn interrupt_reports_queued_steering_was_not_applied() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(common::sse_call(
+            "paused_write",
+            "write",
+            serde_json::json!({"path":"a.txt", "content":"hi"}),
+        ))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let loaded = common::workspace(dir.path(), &server.uri(), "[\"tiny\"]", "");
+    let mut engine = Engine::spawn(Arc::new(loaded));
+    wait_startup(&mut engine).await;
+    engine
+        .submit(Op::UserTurn {
+            items: vec![InputItem::text("write a file")],
+            overrides: TurnOverrides::default(),
+        })
+        .await;
+    loop {
+        if matches!(
+            next_event(&mut engine.events).await,
+            Event::ApprovalRequest { .. }
+        ) {
+            break;
+        }
+    }
+    engine
+        .submit(Op::Steer {
+            text: "use b.txt".into(),
+        })
+        .await;
+    engine.submit(Op::Interrupt).await;
+
+    let mut accepted = false;
+    let mut reported = false;
+    loop {
+        match next_event(&mut engine.events).await {
+            Event::SteerQueued { text, .. } if text == "use b.txt" => accepted = true,
+            Event::Warning { message } if message.contains("Steering not applied") => {
+                assert!(accepted, "the warning follows the queue event");
+                reported = true;
+            }
+            Event::TurnAborted { .. } => break,
+            Event::SteerApplied { .. } | Event::TurnComplete { .. } | Event::Error { .. } => {
+                panic!("the interrupted steering should not apply");
+            }
+            _ => {}
+        }
+    }
+    assert!(reported, "accepted steering should not disappear silently");
+    assert_eq!(common::bodies(&server).await.len(), 1);
     engine.shutdown().await;
 }

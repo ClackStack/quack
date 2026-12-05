@@ -150,6 +150,7 @@ pub struct App {
     pub(crate) plan_expanded: bool,
     /// Sub-agent runs in this session, oldest first (`/tasks`).
     pub(crate) agents: Vec<AgentRun>,
+    first_sidebar_agent: usize,
     /// The user started working (sent a turn, resumed a session, accepted a plan), so the
     /// startup diagnostics step aside: the sidebar returns to session details and the
     /// panel in the transcript area goes.
@@ -267,6 +268,15 @@ enum Focus {
 }
 
 impl App {
+    pub(crate) fn sidebar_agents(&self) -> &[AgentRun] {
+        &self.agents[self.first_sidebar_agent..]
+    }
+
+    fn clear_agents(&mut self) {
+        self.agents.clear();
+        self.first_sidebar_agent = 0;
+    }
+
     pub(crate) fn can_steer_input(&self) -> bool {
         self.turn_running
             && self.step_limit.is_none()
@@ -339,6 +349,7 @@ impl App {
             plan: Vec::new(),
             plan_expanded: false,
             agents: Vec::new(),
+            first_sidebar_agent: 0,
             startup_dismissed: false,
             resuming: false,
             mode_before_yolo: String::new(),

@@ -10,7 +10,7 @@ authors.workspace = true
 publish.workspace = true
 
 [dependencies]
-tokio = { workspace = true, features = ["process", "fs", "io-util", "rt"] }
+tokio = { workspace = true, features = ["process", "fs", "io-util"] }
 tracing.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
@@ -35,7 +35,7 @@ windows-sys = { version = "0.61.2", features = [
 
 [dev-dependencies]
 tempfile.workspace = true
-tokio = { workspace = true, features = ["macros", "rt-multi-thread", "io-util", "net"] }
+tokio = { workspace = true, features = ["io-util", "net"] }
 
 [lints]
 workspace = true

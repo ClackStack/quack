@@ -11,27 +11,10 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio_util::sync::CancellationToken;
 
 use crate::Tree;
+use crate::run::KillOnDrop;
 
 /// Default output kept per stream; the rest is dropped.
 const MAX_CAPTURE: usize = 1024 * 1024;
-
-/// A dropped execution future must also stop grandchildren (kill_on_drop stops only
-/// the immediate child on Unix).
-struct KillOnDrop(Option<Tree>);
-
-impl KillOnDrop {
-    fn kill(&mut self) {
-        if let Some(tree) = self.0.take() {
-            tree.kill();
-        }
-    }
-}
-
-impl Drop for KillOnDrop {
-    fn drop(&mut self) {
-        self.kill();
-    }
-}
 
 #[derive(Debug)]
 pub struct ExecOptions {
@@ -51,6 +34,8 @@ pub struct ExecResult {
     pub exit_code: Option<i32>,
     pub stdout: String,
     pub stderr: String,
+    /// At least one stream was truncated, failed to read, or was not drained to EOF.
+    pub capture_incomplete: bool,
     pub timed_out: bool,
     pub cancelled: bool,
 }
@@ -76,65 +61,79 @@ pub async fn exec(
 
     let mut child = cmd.spawn()?;
     let mut tree = KillOnDrop(Some(Tree::new(&child)));
-    // A program that never reads its input must not block the write.
-    if let Some(mut stdin) = child.stdin.take() {
-        let input = opts.stdin;
-        tokio::spawn(async move {
-            let _ = stdin.write_all(&input).await;
+    let stdin = child.stdin.take();
+    let input = async move {
+        if let Some(mut stdin) = stdin {
+            let _ = stdin.write_all(&opts.stdin).await;
             let _ = stdin.shutdown().await;
-        });
-    }
-    let stdout_limit = (!opts.full_stdout).then_some(MAX_CAPTURE);
-    let out = child
-        .stdout
-        .take()
-        .map(|r| tokio::spawn(capture(r, stdout_limit)));
-    let err = child
-        .stderr
-        .take()
-        .map(|r| tokio::spawn(capture(r, Some(MAX_CAPTURE))));
-
-    let (mut status, mut timed_out, mut cancelled) = (None, false, false);
-    tokio::select! {
-        s = child.wait() => status = Some(s?),
-        () = tokio::time::sleep(opts.timeout) => timed_out = true,
-        () = opts.cancel.cancelled() => cancelled = true,
-    }
-    // On exit too: nothing the program started outlives it.
-    tree.kill();
-    if status.is_none() {
-        let _ = child.kill().await;
-    }
-    let collect = |h: Option<tokio::task::JoinHandle<Vec<u8>>>| async move {
-        let bytes = match h {
-            // Grandchildren may hold the pipe open; don't wait on them for long.
-            Some(h) => tokio::time::timeout(Duration::from_millis(500), h)
-                .await
-                .ok()
-                .and_then(Result::ok)
-                .unwrap_or_default(),
-            None => Vec::new(),
+        }
+    };
+    let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
+    let (mut out, mut err) = (Capture::default(), Capture::default());
+    let (status, timed_out, cancelled, drained) = {
+        let drain = async {
+            tokio::join!(
+                out.read(stdout, (!opts.full_stdout).then_some(MAX_CAPTURE)),
+                err.read(stderr, Some(MAX_CAPTURE)),
+            );
         };
-        String::from_utf8_lossy(&bytes).into_owned()
+        let deadline = tokio::time::sleep(opts.timeout);
+        tokio::pin!(drain, input, deadline);
+        let (mut drained, mut wrote_input) = (false, false);
+        let (status, timed_out, cancelled) = loop {
+            tokio::select! {
+                s = child.wait() => break (Some(s?), false, false),
+                () = &mut deadline => break (None, true, false),
+                () = opts.cancel.cancelled() => break (None, false, true),
+                () = &mut drain, if !drained => drained = true,
+                () = &mut input, if !wrote_input => wrote_input = true,
+            }
+        };
+        // On exit too: nothing the program started outlives it.
+        tree.kill();
+        if status.is_none() {
+            let _ = child.kill().await;
+        }
+        // Descendants may hold a pipe open. Keep what we've already read if the drain times out.
+        if !drained {
+            drained = tokio::time::timeout(Duration::from_millis(500), &mut drain)
+                .await
+                .is_ok();
+        }
+        (status, timed_out, cancelled, drained)
     };
     Ok(ExecResult {
         exit_code: status.and_then(|s| s.code()),
-        stdout: collect(out).await,
-        stderr: collect(err).await,
+        stdout: String::from_utf8_lossy(&out.bytes).into_owned(),
+        stderr: String::from_utf8_lossy(&err.bytes).into_owned(),
+        capture_incomplete: !drained || out.incomplete || err.incomplete,
         timed_out,
         cancelled,
     })
 }
 
-async fn capture(mut r: impl AsyncRead + Unpin, limit: Option<usize>) -> Vec<u8> {
-    let mut kept = Vec::new();
-    let mut buf = vec![0u8; 8192];
-    loop {
-        match r.read(&mut buf).await {
-            Ok(0) | Err(_) => return kept,
-            Ok(n) => {
-                let room = limit.map_or(n, |limit| limit.saturating_sub(kept.len()));
-                kept.extend_from_slice(&buf[..n.min(room)]);
+#[derive(Default)]
+struct Capture {
+    bytes: Vec<u8>,
+    incomplete: bool,
+}
+
+impl Capture {
+    async fn read(&mut self, stream: Option<impl AsyncRead + Unpin>, limit: Option<usize>) {
+        let Some(mut stream) = stream else { return };
+        let mut buf = [0; 8192];
+        loop {
+            match stream.read(&mut buf).await {
+                Ok(0) => return,
+                Err(_) => {
+                    self.incomplete = true;
+                    return;
+                }
+                Ok(n) => {
+                    let keep = limit.map_or(n, |cap| n.min(cap.saturating_sub(self.bytes.len())));
+                    self.bytes.extend_from_slice(&buf[..keep]);
+                    self.incomplete |= keep < n;
+                }
             }
         }
     }
@@ -147,11 +146,27 @@ mod tests {
     #[tokio::test]
     async fn capture_limits_are_optional() {
         let bytes = vec![b'x'; MAX_CAPTURE + 8192];
-        assert_eq!(capture(bytes.as_slice(), None).await, bytes);
-        assert_eq!(
-            capture(bytes.as_slice(), Some(MAX_CAPTURE)).await,
-            bytes[..MAX_CAPTURE]
-        );
+        let mut full = Capture::default();
+        full.read(Some(bytes.as_slice()), None).await;
+        assert_eq!(full.bytes, bytes);
+        assert!(!full.incomplete);
+        let mut limited = Capture::default();
+        limited
+            .read(Some(bytes.as_slice()), Some(MAX_CAPTURE))
+            .await;
+        assert_eq!(limited.bytes, bytes[..MAX_CAPTURE]);
+        assert!(limited.incomplete);
+    }
+
+    #[tokio::test]
+    async fn expired_drain_keeps_bytes_already_read() {
+        let (mut writer, reader) = tokio::io::duplex(32);
+        writer.write_all(b"partial output").await.expect("write");
+        let mut capture = Capture::default();
+        let drain =
+            tokio::time::timeout(Duration::from_millis(25), capture.read(Some(reader), None));
+        assert!(drain.await.is_err(), "the writer never closed the pipe");
+        assert_eq!(capture.bytes, b"partial output");
     }
 
     fn opts(stdin: &str, timeout_ms: u64) -> ExecOptions {

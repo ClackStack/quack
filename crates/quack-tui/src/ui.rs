@@ -1078,10 +1078,11 @@ mod tests {
     }
 
     #[test]
-    fn sidebar_lists_sub_agents_while_they_run_and_after_they_finish() {
-        use quack_protocol::CallId;
+    fn sidebar_lists_sub_agents_until_the_next_turn() {
+        use quack_protocol::{CallId, TurnId, Usage};
         let mut app = started_app();
         started(&mut app);
+        app.on_engine(Event::TurnStarted { turn: TurnId(1) });
         let start = |app: &mut App, id: &str, agent: &str, description: &str| {
             app.on_engine(Event::AgentStarted {
                 id: id.into(),
@@ -1128,6 +1129,36 @@ mod tests {
         let s = render(&app, 140, 24);
         assert!(
             s.contains("explore · 2 steps") && s.contains("fix the parser and add a test"),
+            "{s}"
+        );
+        app.on_engine(Event::AgentFinished {
+            id: "general-1".into(),
+            ok: false,
+            summary: "interrupted".into(),
+        });
+        app.on_engine(Event::TurnComplete {
+            turn: TurnId(1),
+            usage: Usage::default(),
+            diff_summary: None,
+        });
+        let s = render(&app, 140, 24);
+        assert!(
+            s.contains("explore · 2 steps") && s.contains("general · failed"),
+            "{s}"
+        );
+
+        app.on_engine(Event::TurnStarted { turn: TurnId(2) });
+        let s = render(&app, 140, 24);
+        assert!(!s.contains("Sub-agents"), "{s}");
+
+        start(&mut app, "explore-2", "explore", "check the new plan");
+        let s = render(&app, 140, 24);
+        assert!(
+            s.contains("Sub-agents") && s.contains("check the new plan"),
+            "{s}"
+        );
+        assert!(
+            !s.contains("find the empty-input case") && !s.contains("fix the parser"),
             "{s}"
         );
     }
@@ -1944,7 +1975,7 @@ mod tests {
     fn a_sub_agent_shows_under_its_task_and_in_tasks() {
         use crate::app::PlanState;
         use crossterm::event::{KeyCode, KeyModifiers};
-        use quack_protocol::{CallId, ToolCallInfo, ToolResultSummary};
+        use quack_protocol::{CallId, ToolCallInfo, ToolResultSummary, TurnId};
         let mut app = started_app();
         started(&mut app);
         app.on_engine(Event::ToolCallBegin {
@@ -2008,6 +2039,7 @@ mod tests {
                 detail: Some("The parser is parse() in src/parse.rs:12.".into()),
             },
         });
+        app.on_engine(Event::TurnStarted { turn: TurnId(2) });
         let s = render(&app, 80, 24);
         assert!(
             s.contains("› The parser is parse() in src/parse.rs:12.")

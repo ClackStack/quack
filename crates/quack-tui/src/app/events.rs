@@ -567,7 +567,7 @@ impl App {
                 self.plan_turn = None;
                 if std::mem::take(&mut self.resuming) {
                     self.clear_transcript();
-                    self.agents.clear();
+                    self.clear_agents();
                     self.plan.clear();
                     self.plan_expanded = false;
                     self.context = None;
@@ -610,6 +610,9 @@ impl App {
                 }
             }
             Event::TurnStarted { turn } => {
+                if self.sidebar_agents().iter().all(|run| run.ok.is_some()) {
+                    self.first_sidebar_agent = self.agents.len();
+                }
                 if self.info.model.is_some() {
                     self.session_saved = true;
                 }

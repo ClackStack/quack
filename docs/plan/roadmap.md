@@ -2,6 +2,12 @@
 
 Milestones are ordered by dependency and value. Each has **exit criteria** that must pass on **Linux, macOS and Windows** in CI before moving on. Dates are left out on purpose; scope is what's fixed.
 
+## Rust maintenance follow-up — 2026-12-04
+
+- Steering closes atomically at turn completion, with a warning for accepted notes that cannot be applied. Hunk rejection preserves mixed line endings and rewrites the affected undo chain when it can do so safely. Checkpoint I/O errors are surfaced, and session-index appends and pruning coordinate across processes.
+- Foreground shell output is bounded and partial captures are reported; LSP requests have a deadline for writes and replies, ACP cleans up cancelled requests, and ACP and TUI stop rather than keep using an incomplete event stream. Failed reads and edits no longer supersede earlier reads during pruning.
+- Removed `miette` without changing rendered config diagnostics (three fewer normal packages in each measured build), left obsolete tokenizer flags as compatibility no-ops, and separated desktop settings handlers from the main update loop. The optional [software-only desktop build](15-desktop-client.md#software-only-build) drops 36 more packages on Linux x64 and macOS Arm64 without changing the default renderer.
+
 ## Local PR review, Guided Walkthrough (`/tour`), and mid-flight `!` steering — 2026-12-02
 
 - **Mid-flight steering (`Op::Steer`, `Event::SteerQueued` / `SteerApplied`, `ReplayItem::Steer`):** Starting input with `!` while a turn is running (plus `Tab` mode toggle, `Ctrl-G` in TUI, `Ctrl/Cmd+Enter` in GUI, and `/steer` / `/whisper`) injects a coalesced steering note at the next safe tool-result boundary (or before turn completion) via `Message::Nudge`, keeping KV prefix caches, sealed replies, and `current_turn` reasoning intact while scanning through Pre-Egress Secret Shield (including on local → remote mid-session switches) and replaying cleanly on `/resume`.
@@ -28,7 +34,7 @@ Milestones are ordered by dependency and value. Each has **exit criteria** that 
 
 - Project trust follow-up: startup and live reload now require complete verification of trust-sensitive `.quack/` files. Links and incomplete scans are rejected, and a changed project approval triggers a full reload without the old project setup. Older fingerprinted approvals require one-time review. See [project trust](01-configuration.md#project-trust).
 - The Iced GUI sends background notifications through existing platform libraries directly. This removes the final Tauri helper and seven lockfile entries without adding a package. Standalone GUI normal-dependency counts went from 449 to 444 on Linux x64, 380 to 379 on macOS Arm64, and 381 to 378 on both Windows targets. `quack-providers` now declares TOML parsing as test-only.
-- Separate follow-ups: enforce ACP terminal and LSP request deadlines, keep compaction within its transcript budget, ignore stale GUI symbol suggestions, and preserve the built-in `generic` profile when an override fails to load.
+- Remaining follow-ups: keep compaction within its transcript budget, ignore stale GUI symbol suggestions, and preserve the built-in `generic` profile when an override fails to load. ACP request cleanup and LSP deadlines moved to the December 4 follow-up.
 
 ## Desktop tool cards — 2026-11-29
 
@@ -427,6 +433,7 @@ Optional support for Claude and GPT, as data like every other provider ([02](02-
   - Landed 2026-10-25: `<layer>/bundles/<name>/` with `bundle.toml`, loaded as extra item folders below their layer, `[bundles] disabled`, `/bundles` ([08](08-instructions-skills-commands.md#bundles))
 - Sub-agents (`task` tool) with `/tasks` views (moved from M5)
   - Landed early (2026-10-19): `agents.d` (`explore` read-only on `[model] small`, `general`), `task` with a fresh context and its own todo list, read-only agents in parallel and allowed in plan mode, workers' approvals through the client, `todo` hand-off that ticks plan items, `Event::Plan`, `/tasks`, a `doctor` row ([04](04-agent-loop-and-tools.md#sub-agents)). Mock-server tests only; not yet measured with `quack eval`. Raised sub-agent runaway step limits on 2026-11-23 (`explore` 40 → 250, `general` 60 → 500, unset default 50 → 250) and pointed sub-agent step-limit errors at `agents.d/<agent>.toml`
+  - 2026-12-04: TUI and desktop sidebars keep completed sub-agents until the next turn starts with no listed runs still active. Run details remain in `/tasks` and the transcript.
 
 Landed early (2026-10-18): the project trust flow (Trust modal, `/trust`, `quack trust`, fingerprinted decisions; [01](01-configuration.md#as-implemented-2026-10-18)), and `/reload` keeping the conversation (folder watching is still to do; [01](01-configuration.md#hot-reload)). `/undo` and `/rewind` from edit pre-images ([07](07-sessions-memory-checkpoints.md#as-implemented-2026-10-18-ahead-of-m3)). Skills discovery, the `skill` tool, `{{ skills }}`, `/<skill>` and `/skills` ([08](08-instructions-skills-commands.md#as-implemented-2026-10-18-ahead-of-m3)). Still to do for skills: other harnesses' folders through the detection prompt. Hooks (2026-10-19): `hooks.d` with all seven events, `match` on tools, targets and prompts, secrets in `env`, enforced system-layer hooks, `on_error`, a `/doctor` row and the `jira` example ([11](11-security.md#as-implemented-2026-10-19-ahead-of-m3)). Enabling a shipped hook (2026-11-09): `/hooks` ⏎ copies a hook shipped `enabled = false` into the user layer with the flag flipped (payload folder with it, shipped copy untouched), fixes hooks disabled in their own file, and clears `[hooks] disabled`; before this the toggle only rewrote that list, so the shipped jira hook stayed off ([11](11-security.md#enabling-2026-11-09)).
 

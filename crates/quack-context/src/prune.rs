@@ -100,7 +100,10 @@ pub fn plan(history: &[Message], protect_from: usize, hooks: &Hooks<'_>) -> Vec<
         })
         .filter_map(|c| Some((*results.get(c.id.as_str())?, c, (hooks.classify)(c))))
         .collect();
-    let accesses: Vec<(usize, Access)> = calls.iter().map(|(i, _, a)| (*i, a.clone())).collect();
+    let accesses: Vec<Option<&Access>> = calls
+        .iter()
+        .map(|(i, _, a)| content_ok(content_of(history, *i)).then_some(a))
+        .collect();
     // Rule 5 compares a failed call against every later one, so a naive walk re-parses
     // the same JSON arguments once per comparison. Parse each call's aim at most once.
     let mut aim_cache: Vec<Option<Option<(String, &'static str)>>> = vec![None; calls.len()];
@@ -202,6 +205,8 @@ fn content_of(history: &[Message], i: usize) -> &str {
 fn failed(content: &str) -> bool {
     let first = content.lines().next().unwrap_or_default();
     first.starts_with("Error:")
+        || first.starts_with("[Blocked by Secret Shield:")
+        || first == "Not run: interrupted by the user."
         || first.starts_with("timed out after")
         || first == "killed by a signal"
         || first
@@ -272,9 +277,9 @@ fn unnumber(content: &str) -> String {
 fn superseded(
     path: &str,
     lines: Option<(u64, u64)>,
-    later: &[(usize, Access)],
+    later: &[Option<&Access>],
 ) -> Option<&'static str> {
-    later.iter().find_map(|(_, a)| match a {
+    later.iter().flatten().find_map(|a| match a {
         Access::Write { paths } if paths.iter().any(|p| p == path) => Some("changed"),
         Access::Read { path: p, lines: l } if p == path && covers(*l, lines) => Some("read again"),
         _ => None,
@@ -582,6 +587,24 @@ mod tests {
         // Idempotent: pruned results are not pruned again, and the protected tail is kept.
         assert!(plan(&h, h.len(), &hooks()).is_empty());
         assert!(plan(&h, 4, &hooks()).is_empty());
+    }
+
+    #[test]
+    fn failed_reads_and_writes_do_not_supersede_a_successful_read() {
+        let body = "x\n".repeat(500);
+        let h = vec![
+            call("1", "read", "a.rs"),
+            result("1", body),
+            call("2", "read", "a.rs"),
+            result("2", "Error: file not found".into()),
+            call("3", "edit", "a.rs"),
+            result("3", "Error: edit did not match".into()),
+            call("4", "read", "a.rs"),
+            result("4", "[Blocked by Secret Shield: output not sent.]".into()),
+            call("5", "edit", "a.rs"),
+            result("5", "Not run: interrupted by the user.".into()),
+        ];
+        assert!(plan(&h, h.len(), &hooks()).is_empty());
     }
 
     #[test]

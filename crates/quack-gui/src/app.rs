@@ -19,7 +19,6 @@ use quack_protocol::{
     SecretText, TurnOverrides, WorkMode, WriteScope,
 };
 
-use crate::appinfo::SettingControl;
 use crate::assets::fonts;
 use crate::bridge::{self, BridgeEvent, BridgeHandle};
 use crate::commands::{ComposerSuggestion, PaletteEntry, composer_suggestions, palette_entries};
@@ -37,6 +36,8 @@ use crate::theme::{self, ThemePreference, Tokens};
 use crate::views;
 use crate::widgets::markdown::{CodeHighlights, HighlightJob, highlight_to_lines};
 use crate::{LaunchTarget, OpenError, Payload, RecentFolder, SavedTab, TabId};
+
+mod settings;
 
 /// Root application state for the native `iced` desktop client.
 #[derive(Debug)]
@@ -1675,102 +1676,21 @@ impl QuackApp {
                 self.forms.memory_prev_name = None;
                 Task::none()
             }
-            Message::SetSettingsSection(section) => {
-                self.forms.settings_section = section;
-                self.forms.settings_query.clear();
-                Task::none()
+            Message::SetSettingsSection(section) => self.set_settings_section(section),
+            Message::SettingsQueryChanged(query) => self.settings_query_changed(query),
+            Message::SettingsScopeChanged(scope) => self.settings_scope_changed(scope),
+            Message::SettingsToggleBool { key, next } => {
+                self.settings_save_value(key, next.to_string())
             }
-            Message::SettingsQueryChanged(val) => {
-                self.forms.settings_query = val;
-                Task::none()
-            }
-            Message::SettingsScopeChanged(scope) => {
-                self.forms.settings_scope = Some(scope);
-                Task::none()
-            }
-            Message::SettingsToggleBool { key, next } => self.update(Message::SettingsSaveValue {
-                key,
-                value: next.to_string(),
-            }),
-            Message::SettingsDraftChanged(key, val) => {
-                self.forms.settings_drafts.insert(key, val);
-                Task::none()
-            }
-            Message::SettingsSaveRow(key) => {
-                if let Some(mut value) = self.forms.settings_drafts.get(&key).cloned() {
-                    if self.setting_control(&key).is_some_and(|control| {
-                        matches!(control, SettingControl::Text(_) | SettingControl::Folder(_))
-                    }) {
-                        value = toml::Value::String(value).to_string();
-                    }
-                    return self.update(Message::SettingsSaveValue { key, value });
-                }
-                Task::none()
-            }
-            Message::SettingsSaveValue { key, value } => {
-                self.forms.settings_drafts.remove(&key);
-                let reload = matches!(key.as_str(), "updates.check" | "catalog.refresh");
-                self.send_active_op(Op::SaveSetting {
-                    key,
-                    value,
-                    scope: self.forms.settings_scope(),
-                });
-                if reload {
-                    self.send_active_op(Op::ReloadConfig);
-                }
-                Task::none()
-            }
-            Message::SettingsBrowse { key, path } => {
-                let Some(tab) = self.active_tab else {
-                    return Task::none();
-                };
-                let expanded = quack_config::expand_home(&path, &|k| std::env::var_os(k));
-                let directory = expanded.is_dir().then_some(expanded);
-                Task::perform(
-                    desktop::dialog::pick_folder("Choose a folder", directory),
-                    move |result| Message::SettingsFolderPicked(tab, key.clone(), result),
-                )
-            }
+            Message::SettingsDraftChanged(key, value) => self.settings_draft_changed(key, value),
+            Message::SettingsSaveRow(key) => self.settings_save_row(key),
+            Message::SettingsSaveValue { key, value } => self.settings_save_value(key, value),
+            Message::SettingsBrowse { key, path } => self.settings_browse(key, &path),
             Message::SettingsFolderPicked(tab, key, result) => {
-                match result {
-                    Ok(Some(path)) if self.active_tab == Some(tab) => {
-                        self.forms
-                            .settings_drafts
-                            .insert(key, path.to_string_lossy().into_owned());
-                    }
-                    Ok(_) => {}
-                    Err(err) => self.show_error_toast(err),
-                }
-                Task::none()
+                self.settings_folder_picked(tab, key, result)
             }
-            Message::SettingsListAdd(key) => {
-                if let Some(SettingControl::List(list)) = self.setting_control(&key)
-                    && let Some(item) = self.forms.settings_drafts.get(&key).map(|item| item.trim())
-                    && !item.is_empty()
-                {
-                    let mut list = list.clone();
-                    list.push(item.to_owned());
-                    return self.update(Message::SettingsSaveValue {
-                        key,
-                        value: format_toml_string_array(&list),
-                    });
-                }
-                Task::none()
-            }
-            Message::SettingsListRemove { key, item } => {
-                if let Some(SettingControl::List(list)) = self.setting_control(&key) {
-                    let remaining: Vec<_> = list
-                        .iter()
-                        .filter(|value| **value != item)
-                        .cloned()
-                        .collect();
-                    return self.update(Message::SettingsSaveValue {
-                        key,
-                        value: format_toml_string_array(&remaining),
-                    });
-                }
-                Task::none()
-            }
+            Message::SettingsListAdd(key) => self.settings_list_add(key),
+            Message::SettingsListRemove { key, item } => self.settings_list_remove(key, &item),
             Message::ToggleBundle { id, enable } => {
                 if let Some(info) = self.active_session().and_then(|s| s.info.as_ref()) {
                     let mut disabled = info.bundles_disabled.clone();
@@ -2835,16 +2755,6 @@ impl QuackApp {
     fn active_session_mut(&mut self) -> Option<&mut SessionState> {
         let tab = self.active_tab?;
         self.sessions.iter_mut().find(|s| s.tab == tab)
-    }
-
-    fn setting_control(&self, key: &str) -> Option<&SettingControl> {
-        self.active_session()?
-            .info
-            .as_ref()?
-            .settings
-            .iter()
-            .find(|row| row.key == key)
-            .map(|row| &row.control)
     }
 
     fn composer_accepts_focus(&self) -> bool {
@@ -4298,29 +4208,25 @@ impl QuackApp {
         ) && !modifiers.command()
             && !modifiers.alt()
             && !modifiers.control()
+            && let keyboard::Key::Named(
+                direction @ (keyboard::key::Named::ArrowDown | keyboard::key::Named::ArrowUp),
+            ) = &key
         {
-            match &key {
-                keyboard::Key::Named(
-                    direction @ (keyboard::key::Named::ArrowDown | keyboard::key::Named::ArrowUp),
-                ) => {
-                    let len = self.palette_entries().len();
-                    if len == 0 {
-                        return Task::none();
-                    }
-                    let cur = self.forms.palette_selected.min(len - 1);
-                    self.forms.palette_selected = if *direction == keyboard::key::Named::ArrowDown {
-                        (cur + 1) % len
-                    } else {
-                        (cur + len - 1) % len
-                    };
-                    return scroll_to_child(
-                        views::modals::PALETTE_RESULTS_ID,
-                        views::modals::palette_row_id(self.forms.palette_selected),
-                        true,
-                    );
-                }
-                _ => {}
+            let len = self.palette_entries().len();
+            if len == 0 {
+                return Task::none();
             }
+            let cur = self.forms.palette_selected.min(len - 1);
+            self.forms.palette_selected = if *direction == keyboard::key::Named::ArrowDown {
+                (cur + 1) % len
+            } else {
+                (cur + len - 1) % len
+            };
+            return scroll_to_child(
+                views::modals::PALETTE_RESULTS_ID,
+                views::modals::palette_row_id(self.forms.palette_selected),
+                true,
+            );
         }
 
         // Ctrl/Cmd + = / - / 0 adjusts UI text scale.
@@ -4651,6 +4557,27 @@ mod tests {
             },
         })));
         app
+    }
+
+    #[test]
+    fn settings_folder_pick_only_replaces_the_active_tab_draft() {
+        let mut app = app_with_ready_session();
+        let key = "sessions.path";
+        let _ = app.update(Message::SettingsDraftChanged(key.into(), "original".into()));
+
+        let _ = app.update(Message::SettingsFolderPicked(
+            2,
+            key.into(),
+            Ok(Some("other".into())),
+        ));
+        assert_eq!(app.forms.settings_drafts[key], "original");
+
+        let _ = app.update(Message::SettingsFolderPicked(
+            1,
+            key.into(),
+            Ok(Some("chosen".into())),
+        ));
+        assert_eq!(app.forms.settings_drafts[key], "chosen");
     }
 
     fn send_event(app: &mut QuackApp, event: Event) {

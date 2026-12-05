@@ -167,7 +167,7 @@ Keys can also be kept out of the keyring entirely: `api_key = { env = "VAR" }` i
 
 ### Review, Walkthroughs & Steering
 
-- **Mid-flight steering (`!` prefix)**: While a turn is running, start your input with `!` (for example, `!keep the old signature for callers`) to steer the active turn at the next safe tool boundary without aborting or busting KV prefix caches. Both the TUI and desktop app highlight steer mode live; `Tab` toggles `Queue ↔ Steer`, `Ctrl-G` (TUI) / `Ctrl+Enter` (GUI) and `/steer` (`/whisper`) also trigger steer, and plain `Enter` continues to queue a follow-up turn.
+- **Mid-flight steering (`!` prefix)**: While a turn is running, start your input with `!` (for example, `!keep the old signature for callers`) to steer at the next safe tool boundary or before the turn finishes, without resetting KV prefix caches. Once the turn stops accepting steering, new input queues as a follow-up; Quack warns if it couldn't apply a note it already accepted. `Tab` toggles `Queue ↔ Steer`; `Ctrl-G` (TUI), `Ctrl+Enter` (GUI), and `/steer` (`/whisper`) also trigger steer.
 - **Local PR review (`/diff`, `Ctrl-D` / `Ctrl/Cmd-D`)**: Collapses intermediate edits, sub-agent changes, and shadow-git shell mutations into one clean net diff (`Last turn` or `Whole session`). In the TUI, `↑`/`↓` select files on open; press `Tab` to scroll the selected file's diff, and `Tab` again to return to the file list. Mark files reviewed, safely reject individual hunks (automatically rebasing undo checkpoints, invalidating stale reads, and notifying LSP and the model), revert whole files, or pin PR-style inline line comments and send them together as one structured follow-up turn.
 - **Guided walkthrough (`/tour` / `/walkthrough`)**: Explains the verified net diff as an ordered architectural tour with grounded diff excerpts, `Open in Diff` jumps, and `Ask about this step` follow-ups. Runs off-history as a standalone utility request and caches by diff fingerprint across `/resume` so your conversation history and prompt cache stay untouched.
 
@@ -223,6 +223,8 @@ configuration and migration from older modes.
 - **Sub-agents**: Delegate work to isolated sub-agents using the `task` tool:
   - `explore`: Read-only scout that searches the codebase and returns file paths and line ranges, keeping exploratory reads out of the primary context.
   - `general`: Executes focused, self-contained implementation tasks.
+
+  When a new turn starts (including `/compact`), the terminal and desktop sidebars hide the listed sub-agent runs only if they have all finished. The transcript and `/tasks` still show the run details.
 - **Live checklist tracking**: See the current step and completed count above the input or in the sidebar. When there's room, a duck moves right along a blue river in proportion to the completed steps and stays at the far edge at 100%. Expand the full checklist with `/todo`.
 
 ### Context & Sessions
@@ -250,7 +252,7 @@ configuration and migration from older modes.
 ### Interface
 
 - **Full-screen Ratatui TUI**: Markdown formatting, syntax-highlighted code blocks, tables, and optional ASCII mode (`--ascii`). The welcome duck takes one short paddle at launch, then rests above notices and messages. It scrolls away as the conversation grows; **Ctrl-Home** brings it back.
-- **Wide-terminal sidebar**: At 140 columns × 24 rows and above, the right sidebar shows Session, Working folder (with Git branch), Model (with profile), Context, Plan, Sub-agents, LSP, Skills, and MCP, in that order. It lists loaded skills and all running and finished sub-agent runs. Scroll over the sidebar or use **Alt-PageUp / Alt-PageDown** when it overflows. It grows from 36 up to 48 columns on wider terminals; set `ui.sidebar = false` to disable it, or toggle it in `/config`.
+- **Wide-terminal sidebar**: At 140 columns × 24 rows and above, the right sidebar shows Session, Working folder (with Git branch), Model (with profile), Context, Plan, Sub-agents, LSP, Skills, and MCP, in that order. Scroll over the sidebar or use **Alt-PageUp / Alt-PageDown** when it overflows. It grows from 36 up to 48 columns on wider terminals; set `ui.sidebar = false` to disable it, or toggle it in `/config`.
 - **Window title**: The terminal's title shows the duck and what the session is about (`_(•)> fix the login bug`), and marks when a turn runs or quack needs you. If `[model] small` is configured, quack makes one background request to title the session (3–6 words, at most 50 characters) from the first message; thinking overhead is minimized while still leaving reasoning models room to think, broken `model.small` setups warn, and generation hiccups quietly keep the first-line fallback. The title also appears in the sidebar, `/resume` and `quack-gui` (its window title, header and job list). The first line of the message serves as the fallback, and `/title` sets it manually. `ui.terminal_title = false` turns it off.
 - **Smooth scrolling and selection**: Mouse wheel scrolling, click-to-position cursor, drag-to-select copying (`Ctrl-Shift-C` or `Ctrl-C` with a selection copies without interrupting a running turn; `Shift`-drag uses the terminal's own selection), and native system clipboard (`wl-copy`, `xclip`/`xsel`, `pbcopy`, Windows clipboard) alongside OSC 52. When scrolled up, a width-aware hint shows that **Ctrl-End** jumps to the latest output.
 - **Interactive pickers**: Fast, fuzzy-filtered modals for `/models`, `/providers`, `/config`, `/context`, `/stats`, `/doctor`, `/probe` (synthetic tool-calling probe), `/gui` (hand off session to `quack-gui`), and `/help`. In `/models` (and `quack-gui`'s model selector), set any model as the **Large** default (`[model] default`), **Small** helper (`[model] small`, used for session titles and `explore` sub-agents), or **Both** (`Ctrl-S` in `/models`, or `/models default [large|small|both] <provider>/<model>`). In `/config` → Layers, inspect each layer’s status and file path, then press Enter to copy the selected path. In `/config`, `/models`, `/profiles`, `/theme`, `/bundles`, `/hooks`, `/mcp` (including MCP add prompts), and approval prompts (`always`), press `Ctrl-L` (or `/scope [user|project]` / `--project` / `--user`) to choose whether writes go to user config or the project's `.quack/` folder.
@@ -783,6 +785,8 @@ task gui:check         # standalone GUI checks
 ```
 
 The Iced desktop app has no separate frontend build and does not require Node.js or WebKitGTK.
+The default build includes GPU acceleration and software fallback. For a software-only build that
+keeps the same providers and tools, see [desktop build options](docs/plan/15-desktop-client.md#software-only-build).
 
 Direct Cargo commands (without `task`):
 

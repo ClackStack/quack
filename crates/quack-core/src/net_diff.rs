@@ -12,27 +12,21 @@ use quack_protocol::{
     DiffHunk, DiffLine, DiffLineKind, DiffScope, DiffSummary, FileChangeStatus, NetDiffReport,
     NetFileDiff, NetFileKind,
 };
-use quack_store::checkpoint::{Change, Checkpoints};
+use quack_store::checkpoint::{Change, Checkpoints, Rebase};
 use similar::{ChangeTag, TextDiff};
 
 /// Maximum file size loaded into memory for text diffing (matches `quack-tools`).
 const MAX_NET_DIFF_BYTES: usize = 10 * 1024 * 1024;
 const CONTEXT_RADIUS: usize = 3;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct TextFormat {
-    bom: bool,
-    crlf: bool,
-}
-
 #[derive(Debug)]
-struct DecodedText {
-    text: String,
-    format: TextFormat,
+struct DecodedText<'a> {
+    text: &'a str,
+    bom: bool,
 }
 
-impl DecodedText {
-    fn from_bytes(bytes: &[u8]) -> Option<Self> {
+impl<'a> DecodedText<'a> {
+    fn from_bytes(bytes: &'a [u8]) -> Option<Self> {
         if looks_binary(bytes) {
             return None;
         }
@@ -41,32 +35,19 @@ impl DecodedText {
             Some(stripped) => (true, stripped),
             None => (false, s),
         };
-        let crlf = rest.contains("\r\n");
-        let text = if crlf {
-            rest.replace("\r\n", "\n")
-        } else {
-            rest.to_owned()
-        };
-        Some(Self {
-            text,
-            format: TextFormat { bom, crlf },
-        })
+        Some(Self { text: rest, bom })
     }
 }
 
-impl TextFormat {
-    fn encode(self, text: &str) -> Vec<u8> {
-        let mut out = String::with_capacity(text.len() + 8);
-        if self.bom {
-            out.push('\u{feff}');
-        }
-        if self.crlf {
-            out.push_str(&text.replace("\r\n", "\n").replace('\n', "\r\n"));
-        } else {
-            out.push_str(text);
-        }
-        out.into_bytes()
+fn encode_text(bom: bool, lines: impl IntoIterator<Item = impl AsRef<str>>) -> Vec<u8> {
+    let mut out = Vec::new();
+    if bom {
+        out.extend_from_slice("\u{feff}".as_bytes());
     }
+    for line in lines {
+        out.extend_from_slice(line.as_ref().as_bytes());
+    }
+    out
 }
 
 fn looks_binary(bytes: &[u8]) -> bool {
@@ -119,9 +100,9 @@ fn collect_groups(
     workspace_root: &Path,
     scope: DiffScope,
     explicit_turn: Option<u64>,
-) -> (Option<u64>, Vec<ScopedGroup>) {
+) -> std::io::Result<(Option<u64>, Vec<ScopedGroup>)> {
     let valid: Vec<(String, Change)> = cp
-        .changes()
+        .changes()?
         .into_iter()
         .filter_map(|c| {
             let rel = workspace_relative(workspace_root, &c.path)?;
@@ -154,14 +135,11 @@ fn collect_groups(
             }
         })
         .collect();
-    (target_turn, groups)
+    Ok((target_turn, groups))
 }
 
 fn read_pre_bytes(cp: &Checkpoints, oldest: &Change) -> Result<Option<Vec<u8>>, String> {
-    if !oldest.existed {
-        return Ok(None);
-    }
-    cp.read_pre(oldest.seq).map(Some).map_err(|e| {
+    cp.read_pre(oldest).map_err(|e| {
         format!(
             "could not read saved pre-image for {}: {e}",
             oldest.path.display()
@@ -230,7 +208,11 @@ fn build_hunks(old_lines: &[&str], new_lines: &[&str]) -> (Vec<ComputedHunk>, us
             for change in diff.iter_changes(op) {
                 let raw: &str = change.value();
                 let no_newline = !raw.ends_with('\n');
-                let display = raw.strip_suffix('\n').unwrap_or(raw).to_owned();
+                let display = raw
+                    .strip_suffix("\r\n")
+                    .or_else(|| raw.strip_suffix('\n'))
+                    .unwrap_or(raw)
+                    .to_owned();
                 let (kind, tag_byte) = match change.tag() {
                     ChangeTag::Equal => (DiffLineKind::Context, b' '),
                     ChangeTag::Delete => {
@@ -343,8 +325,8 @@ fn diff_group(cp: &Checkpoints, group: &ScopedGroup) -> Option<NetFileDiff> {
         None => None,
     };
 
-    let old_text = before_dec.as_ref().map_or("", |d| d.text.as_str());
-    let new_text = after_dec.as_ref().map_or("", |d| d.text.as_str());
+    let old_text = before_dec.as_ref().map_or("", |d| d.text);
+    let new_text = after_dec.as_ref().map_or("", |d| d.text);
     let old_lines: Vec<&str> = old_text.split_inclusive('\n').collect();
     let new_lines: Vec<&str> = new_text.split_inclusive('\n').collect();
     let (computed, adds, dels) = build_hunks(&old_lines, &new_lines);
@@ -389,18 +371,18 @@ pub(crate) fn compute(
     cp: Option<&Checkpoints>,
     workspace_root: &Path,
     scope: DiffScope,
-) -> NetDiffReport {
+) -> std::io::Result<NetDiffReport> {
     let Some(cp) = cp else {
-        return NetDiffReport {
+        return Ok(NetDiffReport {
             scope,
             fingerprint: fingerprint_report(scope, &[]),
             turn: None,
             files: Vec::new(),
             total_adds: 0,
             total_dels: 0,
-        };
+        });
     };
-    let (turn, groups) = collect_groups(cp, workspace_root, scope, None);
+    let (turn, groups) = collect_groups(cp, workspace_root, scope, None)?;
     let mut files = Vec::new();
     let mut total_adds = 0usize;
     let mut total_dels = 0usize;
@@ -412,14 +394,14 @@ pub(crate) fn compute(
         }
     }
     let fingerprint = fingerprint_report(scope, &files);
-    NetDiffReport {
+    Ok(NetDiffReport {
         scope,
         fingerprint,
         turn: if files.is_empty() { None } else { turn },
         files,
         total_adds,
         total_dels,
-    }
+    })
 }
 
 /// Compact summary for one completed turn, attached to `Event::TurnComplete`.
@@ -428,7 +410,13 @@ pub(crate) fn turn_summary(
     workspace_root: &Path,
     turn: u64,
 ) -> Option<DiffSummary> {
-    let (_, groups) = collect_groups(cp, workspace_root, DiffScope::LastTurn, Some(turn));
+    let groups = match collect_groups(cp, workspace_root, DiffScope::LastTurn, Some(turn)) {
+        Ok((_, groups)) => groups,
+        Err(error) => {
+            tracing::warn!(%error, "could not read checkpoints for turn summary");
+            return None;
+        }
+    };
     if groups.is_empty() {
         return None;
     }
@@ -458,6 +446,166 @@ pub(crate) struct RevertError {
     pub refreshed: Option<NetDiffReport>,
 }
 
+impl RevertError {
+    fn checkpoint(e: std::io::Error) -> Self {
+        Self {
+            message: format!("could not read saved file changes: {e}"),
+            refreshed: None,
+        }
+    }
+}
+
+struct HunkSelection<'a> {
+    old: &'a [&'a str],
+    new: &'a [&'a str],
+    hunks: &'a [ComputedHunk],
+    selected: usize,
+}
+
+impl HunkSelection<'_> {
+    fn remove_from(&self, bytes: &[u8]) -> Option<Vec<u8>> {
+        if bytes.len() > MAX_NET_DIFF_BYTES {
+            return None;
+        }
+        let text = DecodedText::from_bytes(bytes)?;
+        let lines: Vec<&str> = text.text.split_inclusive('\n').collect();
+        let selected = &self.hunks[self.selected];
+        let old = &self.old[selected.old_range.clone()];
+        let new = &self.new[selected.new_range.clone()];
+        // A file boundary anchors the selected hunk even if an unrelated hunk had churn.
+        if selected.old_range.start == 0
+            && selected.new_range.start == 0
+            && selected.old_range.end < self.old.len()
+            && selected.new_range.end < self.new.len()
+        {
+            match (lines.strip_prefix(old), lines.strip_prefix(new)) {
+                (Some(_), None) => return Some(bytes.to_vec()),
+                (None, Some(tail)) => return Some(encode_text(text.bom, old.iter().chain(tail))),
+                _ => {}
+            }
+        }
+        if selected.old_range.end == self.old.len()
+            && selected.new_range.end == self.new.len()
+            && selected.old_range.start != 0
+            && selected.new_range.start != 0
+        {
+            match (lines.strip_suffix(old), lines.strip_suffix(new)) {
+                (Some(_), None) => return Some(bytes.to_vec()),
+                (None, Some(head)) => return Some(encode_text(text.bom, head.iter().chain(old))),
+                _ => {}
+            }
+        }
+
+        // Without an edge anchor, require an unambiguous combination of whole net hunks
+        // at their original locations in the unchanged text.
+        let mut rest = lines.as_slice();
+        let mut output = Vec::new();
+        let mut old_end = 0;
+        for (i, h) in self.hunks.iter().enumerate() {
+            let gap = &self.old[old_end..h.old_range.start];
+            rest = rest.strip_prefix(gap)?;
+            output.extend_from_slice(gap);
+            let old = &self.old[h.old_range.clone()];
+            let new = &self.new[h.new_range.clone()];
+            old_end = h.old_range.end;
+            let allowed_tail =
+                |tail: &&[&str]| i + 1 < self.hunks.len() || *tail == &self.old[old_end..];
+            match (
+                rest.strip_prefix(old).filter(allowed_tail),
+                rest.strip_prefix(new).filter(allowed_tail),
+            ) {
+                (Some(tail), None) => {
+                    rest = tail;
+                    output.extend_from_slice(old);
+                }
+                (None, Some(tail)) => {
+                    rest = tail;
+                    output.extend_from_slice(if i == self.selected { old } else { new });
+                }
+                _ => return None,
+            }
+        }
+        if rest != &self.old[old_end..] {
+            return None;
+        }
+        output.extend_from_slice(rest);
+        Some(encode_text(text.bom, output))
+    }
+}
+
+#[derive(Default)]
+struct CheckpointRewrite {
+    restored: Vec<u64>,
+    changes: Vec<Rebase>,
+}
+
+fn plan_rejection(
+    cp: &Checkpoints,
+    group: &ScopedGroup,
+    selection: &HunkSelection<'_>,
+    before: Option<&[u8]>,
+    after: Option<&[u8]>,
+    rejected: Option<&[u8]>,
+) -> Result<CheckpointRewrite, RevertError> {
+    let mut rewrite = CheckpointRewrite::default();
+    if before == rejected {
+        rewrite.restored.extend(group.changes.iter().map(|c| c.seq));
+        return Ok(rewrite);
+    }
+
+    let cannot_rebase = || RevertError {
+        message: format!(
+            "Cannot safely reject this hunk in {} across overlapping edits or intervening file changes. Review the latest turn, use Revert file, or edit the hunk manually.",
+            group.rel_path
+        ),
+        refreshed: None,
+    };
+    let mut pre_hash = before.map(fnv1a_bytes);
+    let mut new_pre = None;
+    for (i, current) in group.changes.iter().enumerate() {
+        let (post_hash, next_pre) = if let Some(next) = group.changes.get(i + 1) {
+            let bytes = read_pre_bytes(cp, next).map_err(|message| RevertError {
+                message,
+                refreshed: None,
+            })?;
+            let original_hash = bytes.as_deref().map(fnv1a_bytes);
+            if original_hash != current.after {
+                return Err(cannot_rebase());
+            }
+            if bytes.as_deref() == before {
+                (original_hash, None)
+            } else {
+                let bytes = bytes.as_deref().ok_or_else(cannot_rebase)?;
+                let revised = if Some(bytes) == after
+                    && let Some(rejected) = rejected
+                {
+                    rejected.to_vec()
+                } else {
+                    selection.remove_from(bytes).ok_or_else(cannot_rebase)?
+                };
+                (
+                    Some(fnv1a_bytes(&revised)),
+                    (revised != bytes).then_some(revised),
+                )
+            }
+        } else {
+            (rejected.map(fnv1a_bytes), None)
+        };
+        if pre_hash == post_hash {
+            rewrite.restored.push(current.seq);
+        } else if new_pre.is_some() || post_hash != current.after {
+            rewrite.changes.push(Rebase {
+                seq: current.seq,
+                new_pre,
+                hash: post_hash,
+            });
+        }
+        pre_hash = post_hash;
+        new_pre = next_pre;
+    }
+    Ok(rewrite)
+}
+
 /// Safely revert a single diff hunk in `rel_path` back to its pre-image in `scope`.
 pub(crate) fn reject_hunk(
     cp: &Checkpoints,
@@ -467,30 +615,39 @@ pub(crate) fn reject_hunk(
     hunk_id: &str,
     expected_disk_hash: Option<u64>,
 ) -> Result<RevertOutcome, RevertError> {
-    let (_, groups) = collect_groups(cp, workspace_root, scope, None);
+    let (_, groups) =
+        collect_groups(cp, workspace_root, scope, None).map_err(RevertError::checkpoint)?;
     let Some(group) = groups.into_iter().find(|g| g.rel_path == rel_path) else {
         return Err(RevertError {
             message: format!("{rel_path} has no active changes in {}", scope.label()),
-            refreshed: Some(compute(Some(cp), workspace_root, scope)),
+            refreshed: compute(Some(cp), workspace_root, scope).ok(),
         });
     };
     let oldest = &group.changes[0];
     let latest = group.changes.last().expect("non-empty group");
-    let current_hash = Checkpoints::hash_path(&group.abs_path);
+    let after = read_disk_bytes(&group.abs_path).map_err(|message| RevertError {
+        message,
+        refreshed: None,
+    })?;
+    let current_hash = after.as_deref().map(fnv1a_bytes);
     if current_hash != expected_disk_hash {
         return Err(RevertError {
             message: format!(
                 "{rel_path} changed on disk since the diff was loaded; refreshed the diff before making changes"
             ),
-            refreshed: Some(compute(Some(cp), workspace_root, scope)),
+            refreshed: compute(Some(cp), workspace_root, scope).ok(),
+        });
+    }
+    if current_hash != latest.after {
+        return Err(RevertError {
+            message: format!(
+                "{rel_path} was edited outside the session. Review the file and edit the hunk manually."
+            ),
+            refreshed: None,
         });
     }
 
     let before = read_pre_bytes(cp, oldest).map_err(|message| RevertError {
-        message,
-        refreshed: None,
-    })?;
-    let after = read_disk_bytes(&group.abs_path).map_err(|message| RevertError {
         message,
         refreshed: None,
     })?;
@@ -527,66 +684,70 @@ pub(crate) fn reject_hunk(
         None => None,
     };
 
-    let format = after_dec.as_ref().or(before_dec.as_ref()).map_or(
-        TextFormat {
-            bom: false,
-            crlf: false,
-        },
-        |d| d.format,
-    );
-    let old_text = before_dec.as_ref().map_or("", |d| d.text.as_str());
-    let new_text = after_dec.as_ref().map_or("", |d| d.text.as_str());
+    let bom = after_dec
+        .as_ref()
+        .or(before_dec.as_ref())
+        .is_some_and(|d| d.bom);
+    let old_text = before_dec.as_ref().map_or("", |d| d.text);
+    let new_text = after_dec.as_ref().map_or("", |d| d.text);
     let old_lines: Vec<&str> = old_text.split_inclusive('\n').collect();
     let new_lines: Vec<&str> = new_text.split_inclusive('\n').collect();
     let (hunks, _, _) = build_hunks(&old_lines, &new_lines);
-    let total_hunks = hunks.len();
-
-    let Some(target) = hunks.into_iter().find(|h| h.hunk.id == hunk_id) else {
+    let Some(selected) = hunks.iter().position(|h| h.hunk.id == hunk_id) else {
         return Err(RevertError {
             message: format!("hunk no longer matches {rel_path}; refreshed the diff"),
-            refreshed: Some(compute(Some(cp), workspace_root, scope)),
+            refreshed: compute(Some(cp), workspace_root, scope).ok(),
         });
     };
+    let target = &hunks[selected];
+    let remove_created = before.is_none() && hunks.len() == 1;
+    let new_bytes = (!remove_created).then(|| {
+        encode_text(
+            bom,
+            new_lines[..target.new_range.start]
+                .iter()
+                .chain(&old_lines[target.old_range.clone()])
+                .chain(&new_lines[target.new_range.end..]),
+        )
+    });
+    let selection = HunkSelection {
+        old: &old_lines,
+        new: &new_lines,
+        hunks: &hunks,
+        selected,
+    };
+    let rewrite = plan_rejection(
+        cp,
+        &group,
+        &selection,
+        before.as_deref(),
+        after.as_deref(),
+        new_bytes.as_deref(),
+    )?;
 
-    let mut out = String::with_capacity(new_text.len().max(old_text.len()));
-    for line in &new_lines[..target.new_range.start] {
-        out.push_str(line);
-    }
-    for line in &old_lines[target.old_range.clone()] {
-        out.push_str(line);
-    }
-    if target.new_range.end < new_lines.len() && !out.is_empty() && !out.ends_with('\n') {
-        out.push('\n');
-    }
-    for line in &new_lines[target.new_range.end..] {
-        out.push_str(line);
-    }
-
-    let remove_created = before.is_none() && out.is_empty() && total_hunks == 1;
-    let new_bytes = if remove_created {
-        if group.abs_path.exists() {
-            std::fs::remove_file(&group.abs_path).map_err(|e| RevertError {
-                message: format!("could not remove {rel_path}: {e}"),
-                refreshed: None,
-            })?;
-        }
-        None
-    } else {
-        let encoded = format.encode(&out);
+    if let Some(encoded) = new_bytes {
         if let Some(parent) = group.abs_path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| RevertError {
                 message: format!("could not create parent directory for {rel_path}: {e}"),
                 refreshed: None,
             })?;
         }
-        std::fs::write(&group.abs_path, &encoded).map_err(|e| RevertError {
+        std::fs::write(&group.abs_path, encoded).map_err(|e| RevertError {
             message: format!("could not write {rel_path}: {e}"),
             refreshed: None,
         })?;
-        Some(encoded)
-    };
+    } else {
+        std::fs::remove_file(&group.abs_path).map_err(|e| RevertError {
+            message: format!("could not remove {rel_path}: {e}"),
+            refreshed: None,
+        })?;
+    }
 
-    sync_checkpoints(cp, &group.changes, latest.seq, &before, &new_bytes)?;
+    cp.rewrite(rewrite.restored, rewrite.changes)
+        .map_err(|e| RevertError {
+            message: format!("reverted hunk on disk but could not update checkpoint history: {e}"),
+            refreshed: None,
+        })?;
     let line_span = if target.hunk.new_count == 0 {
         format!("L{}", target.hunk.old_start)
     } else {
@@ -605,7 +766,7 @@ pub(crate) fn reject_hunk(
             "[The user rejected a diff hunk in {rel_path} ({line_span}); re-read {rel_path} before making further edits to it.]"
         )
     };
-    let report = compute(Some(cp), workspace_root, scope);
+    let report = compute(Some(cp), workspace_root, scope).map_err(RevertError::checkpoint)?;
     Ok(RevertOutcome {
         abs_path: group.abs_path,
         note,
@@ -621,22 +782,22 @@ pub(crate) fn revert_file(
     rel_path: &str,
     expected_disk_hash: Option<u64>,
 ) -> Result<RevertOutcome, RevertError> {
-    let (_, groups) = collect_groups(cp, workspace_root, scope, None);
+    let (_, groups) =
+        collect_groups(cp, workspace_root, scope, None).map_err(RevertError::checkpoint)?;
     let Some(group) = groups.into_iter().find(|g| g.rel_path == rel_path) else {
         return Err(RevertError {
             message: format!("{rel_path} has no active changes in {}", scope.label()),
-            refreshed: Some(compute(Some(cp), workspace_root, scope)),
+            refreshed: compute(Some(cp), workspace_root, scope).ok(),
         });
     };
     let oldest = &group.changes[0];
-    let latest = group.changes.last().expect("non-empty group");
     let current_hash = Checkpoints::hash_path(&group.abs_path);
     if current_hash != expected_disk_hash {
         return Err(RevertError {
             message: format!(
                 "{rel_path} changed on disk since the diff was loaded; refreshed the diff before making changes"
             ),
-            refreshed: Some(compute(Some(cp), workspace_root, scope)),
+            refreshed: compute(Some(cp), workspace_root, scope).ok(),
         });
     }
 
@@ -666,41 +827,21 @@ pub(crate) fn revert_file(
             }
         }
     }
-    sync_checkpoints(cp, &group.changes, latest.seq, &before, &before)?;
+    let seqs: Vec<u64> = group.changes.iter().map(|c| c.seq).collect();
+    cp.mark_restored(&seqs).map_err(|e| RevertError {
+        message: format!("reverted on disk but could not update checkpoint manifest: {e}"),
+        refreshed: None,
+    })?;
     let note = format!(
         "[The user reverted all changes to {rel_path} from {}; re-read before editing.]",
         scope.label()
     );
-    let report = compute(Some(cp), workspace_root, scope);
+    let report = compute(Some(cp), workspace_root, scope).map_err(RevertError::checkpoint)?;
     Ok(RevertOutcome {
         abs_path: group.abs_path,
         note,
         report,
     })
-}
-
-fn sync_checkpoints(
-    cp: &Checkpoints,
-    changes: &[Change],
-    latest_seq: u64,
-    before: &Option<Vec<u8>>,
-    after: &Option<Vec<u8>>,
-) -> Result<(), RevertError> {
-    if before == after {
-        let seqs: Vec<u64> = changes.iter().map(|c| c.seq).collect();
-        cp.mark_restored(&seqs).map_err(|e| RevertError {
-            message: format!("reverted on disk but could not update checkpoint manifest: {e}"),
-            refreshed: None,
-        })?;
-    } else {
-        let new_hash = after.as_deref().map(fnv1a_bytes);
-        cp.rebase_post(latest_seq, new_hash)
-            .map_err(|e| RevertError {
-                message: format!("reverted hunk on disk but could not update checkpoint hash: {e}"),
-                refreshed: None,
-            })?;
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -724,7 +865,7 @@ mod tests {
         std::fs::write(&file, edited.as_bytes()).expect("write edited");
         cp.after(seq, &file, true).expect("after");
 
-        let report = compute(Some(&cp), &root, DiffScope::LastTurn);
+        let report = compute(Some(&cp), &root, DiffScope::LastTurn).expect("diff");
         assert_eq!(report.files.len(), 1);
         let f = &report.files[0];
         assert_eq!(f.hunks.len(), 2, "expected 2 independent hunks: {f:?}");
@@ -746,7 +887,7 @@ mod tests {
         assert_eq!(out.report.files[0].hunks.len(), 1);
 
         // /undo (cp.restore) after partial hunk rejection must succeed WITHOUT conflicts!
-        let remaining = cp.last_call();
+        let remaining = cp.last_call().expect("last call");
         assert!(cp.conflicts(&remaining).expect("conflicts").is_empty());
 
         // Reject remaining hunk 1: file returns byte-for-byte to original and checkpoints clear.
@@ -765,9 +906,104 @@ mod tests {
         );
         assert!(out2.report.files.is_empty());
         assert!(
-            cp.changes().is_empty(),
+            cp.changes().expect("changes").is_empty(),
             "fully reverted file marks checkpoints restored"
         );
+    }
+
+    #[test]
+    fn rejecting_an_earlier_hunk_preserves_both_undo_steps_and_mixed_endings() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path();
+        let cp_dir = root.join("cp");
+        let cp = Checkpoints::open(&cp_dir);
+        let file = root.join("mixed.txt");
+        let original = "\u{feff}top\n2\r\n3\n4\r\n5\n6\r\n7\n8\r\n9\n10\r\nmiddle\n12\r\n13\n14\r\n15\n16\r\n17\n18\r\n19\n20\r\nbottom";
+        let keep_top = original.replace("top\n", "TOP\r\n");
+        let first = keep_top.replace("middle\n", "MIDDLE\r\n");
+        let second = first.replace("bottom", "BOTTOM\r\n");
+        std::fs::write(&file, original).expect("original");
+        for (turn, call, bytes) in [(1, "first", &first), (2, "second", &second)] {
+            let seq = cp.before(turn, call, &file).expect("before");
+            std::fs::write(&file, bytes).expect("edit");
+            cp.after(seq, &file, true).expect("after");
+        }
+
+        let report = compute(Some(&cp), root, DiffScope::Session).expect("diff");
+        let changed = &report.files[0];
+        assert_eq!(changed.hunks.len(), 3);
+        let stale = cp.last_call().expect("last call before rejection");
+        let outcome = reject_hunk(
+            &cp,
+            root,
+            DiffScope::Session,
+            "mixed.txt",
+            &changed.hunks[1].id,
+            changed.disk_hash,
+        )
+        .expect("reject hunk introduced by first call");
+        assert_eq!(outcome.report.files[0].hunks.len(), 2);
+
+        let reopened = Checkpoints::open(&cp_dir);
+        assert!(
+            reopened.restore(&stale, true).is_err(),
+            "stale pre-images cannot be forced back"
+        );
+        assert_eq!(
+            std::fs::read(&file).expect("after rejection"),
+            keep_top.replace("bottom", "BOTTOM\r\n").as_bytes()
+        );
+        for (call, want) in [
+            ("second", keep_top.as_bytes()),
+            ("first", original.as_bytes()),
+        ] {
+            let last = reopened.last_call().expect("last call");
+            assert_eq!(last[0].call_id, call);
+            let result = reopened.restore(&last, false).expect("undo");
+            assert!(result.conflicts.is_empty());
+            assert_eq!(std::fs::read(&file).expect("after undo"), want);
+        }
+        assert!(reopened.changes().expect("changes").is_empty());
+    }
+
+    #[test]
+    fn ambiguous_intermediate_hunk_leaves_file_and_undo_chain_intact() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path();
+        let cp = Checkpoints::open(root.join("cp"));
+        let file = root.join("overlap.txt");
+        let original = "top\n2\n3\n4\n5\n6\n7\n8\n9\n10\nbottom\n";
+        let first = original.replace("top", "INTERIM");
+        let second = original.replace("top", "FINAL").replace("bottom", "BOTTOM");
+        std::fs::write(&file, original).expect("original");
+        for (call, text) in [("first", &first), ("second", &second)] {
+            let seq = cp.before(1, call, &file).expect("before");
+            std::fs::write(&file, text).expect("edit");
+            cp.after(seq, &file, true).expect("after");
+        }
+
+        let report = compute(Some(&cp), root, DiffScope::Session).expect("diff");
+        let changed = &report.files[0];
+        assert_eq!(changed.hunks.len(), 2);
+        let error = reject_hunk(
+            &cp,
+            root,
+            DiffScope::Session,
+            "overlap.txt",
+            &changed.hunks[0].id,
+            changed.disk_hash,
+        )
+        .expect_err("overlapping intermediate content is ambiguous");
+        assert!(error.message.contains("use Revert file"));
+        assert_eq!(
+            std::fs::read(&file).expect("after refused rejection"),
+            second.as_bytes()
+        );
+
+        let last = cp.last_call().expect("last call");
+        let result = cp.restore(&last, false).expect("undo");
+        assert!(result.conflicts.is_empty());
+        assert_eq!(std::fs::read(&file).expect("after undo"), first.as_bytes());
     }
 
     #[test]
@@ -782,7 +1018,7 @@ mod tests {
         std::fs::write(&file, "fn hi() {}\n").expect("create");
         cp.after(seq, &file, true).expect("after");
 
-        let report = compute(Some(&cp), &root, DiffScope::LastTurn);
+        let report = compute(Some(&cp), &root, DiffScope::LastTurn).expect("diff");
         assert_eq!(report.files[0].status, FileChangeStatus::Created);
         let out = reject_hunk(
             &cp,
@@ -795,7 +1031,7 @@ mod tests {
         .expect("reject created file hunk");
         assert!(!file.exists(), "created file should be removed");
         assert!(out.report.files.is_empty());
-        assert!(cp.changes().is_empty());
+        assert!(cp.changes().expect("changes").is_empty());
     }
 
     #[test]
@@ -811,7 +1047,7 @@ mod tests {
         std::fs::write(&file, "two\n").expect("edit");
         cp.after(seq, &file, true).expect("after");
 
-        let report = compute(Some(&cp), &root, DiffScope::LastTurn);
+        let report = compute(Some(&cp), &root, DiffScope::LastTurn).expect("diff");
         // External edit happens before user clicks Reject.
         std::fs::write(&file, "three\n").expect("external");
         let err = reject_hunk(

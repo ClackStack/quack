@@ -41,10 +41,6 @@ futures = "0.3.34"
 keyring-core = "1.0.1"
 windows-native-keyring-store = { version = "1.1.0", default-features = false }
 apple-native-keyring-store = { version = "1.0.2", features = ["keychain"] }
-# miette without "fancy": its renderer pulls textwrap, backtrace and the icu
-# segmenter data tables (18 crates). quack-cli/src/errors.rs prints the same
-# information in plain lines instead.
-miette = "7.6"
 nucleo-matcher = "0.3.1"
 redact-secret = "0.1.0-beta.15"
 regex = "1.13.1"

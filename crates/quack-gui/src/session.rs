@@ -355,6 +355,7 @@ pub struct SessionState {
     pub sign_in_error: Option<(String, String)>,
     pub tool_probe: Option<ToolProbeReport>,
     pub agents: Vec<AgentRun>,
+    first_sidebar_agent: usize,
     pub lsp_servers: Vec<LspServerInfo>,
     pub lsp_diagnostics: Vec<LspDiagnosticItem>,
     pub diagnostics_counts: (u32, u32),
@@ -516,6 +517,7 @@ impl SessionState {
             sign_in_error: None,
             tool_probe: None,
             agents: Vec::new(),
+            first_sidebar_agent: 0,
             lsp_servers: Vec::new(),
             lsp_diagnostics: Vec::new(),
             diagnostics_counts: (0, 0),
@@ -613,6 +615,15 @@ impl SessionState {
             }
             _ => None,
         })
+    }
+
+    pub fn sidebar_agents(
+        &self,
+    ) -> impl DoubleEndedIterator<Item = (usize, &AgentRun)> + ExactSizeIterator {
+        self.agents
+            .iter()
+            .enumerate()
+            .skip(self.first_sidebar_agent)
     }
 
     pub fn find_agent_for_call(&self, call_id: &str) -> Option<(usize, &AgentRun)> {
@@ -897,6 +908,9 @@ impl SessionState {
                 }
             }
             Event::TurnStarted { turn } => {
+                if self.sidebar_agents().all(|(_, run)| run.ok.is_some()) {
+                    self.first_sidebar_agent = self.agents.len();
+                }
                 self.streaming = true;
                 self.turn_pending = false;
                 self.turn_started_at = Some(Instant::now());
@@ -1826,6 +1840,7 @@ impl SessionState {
         self.transcript_scroll_y = 0.0;
         self.edited_files.clear();
         self.agents.clear();
+        self.first_sidebar_agent = 0;
         self.used_mcp_servers.clear();
         self.mcp_drawer_open = false;
         self.plan.clear();
@@ -2232,6 +2247,63 @@ mod tests {
         session.work_mode = WorkMode::Plan;
         session.current_model = Some("mock/tiny".into());
         session
+    }
+
+    #[test]
+    fn sidebar_keeps_the_batch_until_all_agents_finish_and_another_turn_starts() {
+        let mut session = plan_session();
+        let start = |id: &str| Event::AgentStarted {
+            id: id.into(),
+            call_id: CallId::from(id),
+            agent: "explore".into(),
+            description: "Inspect the parser".into(),
+            model: "mock/tiny".into(),
+        };
+        let finish = |id: &str, ok| Event::AgentFinished {
+            id: id.into(),
+            ok,
+            summary: "Report".into(),
+        };
+
+        emit(&mut session, Event::TurnStarted { turn: TurnId(1) });
+        emit(&mut session, start("explore-1"));
+        emit(&mut session, finish("explore-1", true));
+        emit(&mut session, start("explore-2"));
+        emit(&mut session, Event::TurnStarted { turn: TurnId(2) });
+        assert_eq!(session.sidebar_agents().len(), 2);
+
+        emit(&mut session, finish("explore-2", false));
+        emit(
+            &mut session,
+            Event::Agent {
+                id: "explore-2".into(),
+                inner: Box::new(Event::TurnStarted { turn: TurnId(2) }),
+            },
+        );
+        complete_turn(&mut session, TurnId(2));
+        assert_eq!(session.sidebar_agents().len(), 2);
+
+        // Explicit compaction starts a top-level turn without UserTurnStarting.
+        emit(&mut session, Event::TurnStarted { turn: TurnId(3) });
+        assert!(session.sidebar_agents().next().is_none());
+        assert_eq!(
+            session
+                .find_agent_for_call("explore-1")
+                .map(|(i, run)| (i, run.ok)),
+            Some((0, Some(true)))
+        );
+        assert_eq!(session.agents[1].ok, Some(false));
+
+        complete_turn(&mut session, TurnId(3));
+        emit(&mut session, Event::TurnStarted { turn: TurnId(4) });
+        emit(&mut session, start("explore-3"));
+        assert_eq!(
+            session
+                .sidebar_agents()
+                .map(|(i, run)| (i, run.id.as_str()))
+                .collect::<Vec<_>>(),
+            [(2, "explore-3")]
+        );
     }
 
     #[test]

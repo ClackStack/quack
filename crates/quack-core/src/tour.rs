@@ -598,11 +598,10 @@ fn parse_lines(raw: Option<&str>) -> (Option<usize>, Option<usize>) {
     if s.is_empty() {
         return (None, None);
     }
-    let sep = s.find(['-', '–', ':']);
-    match sep {
-        Some(i) => {
-            let a = s[..i].trim().trim_start_matches(['L', 'l']).parse().ok();
-            let b = s[i + 1..]
+    match s.split_once(['-', '–', ':']) {
+        Some((start, end)) => {
+            let a = start.trim().trim_start_matches(['L', 'l']).parse().ok();
+            let b = end
                 .trim_start_matches(['-', '–', ':', 'L', 'l', ' '])
                 .trim()
                 .parse()
@@ -740,7 +739,7 @@ mod tests {
     fn parses_tagged_tour_strips_think_and_grounds_excerpts() {
         let raw = r#"<think>Let me inspect the diff carefully.</think>
 <tour_summary>Prevented a panic when the Authorization header is absent.</tour_summary>
-<step role="cause" file="./auth.rs" lines="L10-L11" title="Remove unchecked unwrap">
+<step role="cause" file="./auth.rs" lines="L10–L11" title="Remove unchecked unwrap">
 Calling `.unwrap()` crashed the handler whenever a refresh arrived without a bearer header.
 </step>
 <step role="fix" file="src/auth.rs" lines="10" title="Return typed AuthErr::Missing">
@@ -755,6 +754,8 @@ Replacing it with `let Some(tok)` turns the missing header into a clean 401 resp
         assert_eq!(report.steps.len(), 2);
         assert_eq!(report.steps[0].role, TourRole::Cause);
         assert_eq!(report.steps[0].file, "src/auth.rs");
+        assert_eq!(report.steps[0].start_line, Some(10));
+        assert_eq!(report.steps[0].end_line, Some(11));
         assert_eq!(report.steps[0].excerpt.len(), 2);
         assert_eq!(report.steps[1].role, TourRole::Fix);
         assert_eq!(report.steps[1].start_line, Some(10));

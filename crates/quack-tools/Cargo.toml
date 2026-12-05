@@ -47,7 +47,6 @@ lang-common = ["dep:tree-sitter", "dep:tree-sitter-bash", "dep:tree-sitter-c", "
 
 [dev-dependencies]
 tempfile.workspace = true
-tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 
 [lints]
 workspace = true

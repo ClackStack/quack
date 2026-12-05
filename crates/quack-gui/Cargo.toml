@@ -19,7 +19,14 @@ quack-sandbox.workspace = true
 quack-store.workspace = true
 quack-tools.workspace = true
 futures.workspace = true
-iced = { version = "0.14", features = [
+# Keep Iced's software fallback and window platform features without `gpu`.
+iced = { version = "0.14", default-features = false, features = [
+    "tiny-skia",
+    "crisp",
+    "thread-pool",
+    "linux-theme-detection",
+    "x11",
+    "wayland",
     "tokio",
     "svg",
     "image-without-codecs",
@@ -70,17 +77,19 @@ default = [
     "proto-ollama",
     "auth-chatgpt",
     "lang-common",
-    "tokenizers-hf",
     "keyring",
     "path-env",
+    "gpu",
 ]
+gpu = ["iced/wgpu", "iced/web-colors"]
 proto-openai-chat = ["quack-providers/proto-openai-chat"]
 proto-openai-responses = ["quack-providers/proto-openai-responses"]
 proto-anthropic = ["quack-providers/proto-anthropic"]
 proto-ollama = ["quack-providers/proto-ollama"]
 auth-chatgpt = ["proto-openai-responses", "quack-providers/auth-chatgpt"]
 lang-common = ["quack-tools/lang-common"]
-tokenizers-hf = ["quack-providers/tokenizers"]
+# Compatibility with older build flags; token counting uses estimates.
+tokenizers-hf = []
 keyring = ["quack-config/keyring"]
 path-env = ["dep:nix"]
 

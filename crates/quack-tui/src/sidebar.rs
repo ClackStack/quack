@@ -11,7 +11,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use quack_protocol::{LoadState, LspServerInfo, LspServerState};
 
-use crate::app::{App, PlanState};
+use crate::app::{AgentRun, App, PlanState};
 use crate::theme::{meter, tokens};
 use crate::ui::{plan_mark, truncate};
 use crate::wrap::wrap;
@@ -220,10 +220,11 @@ pub(crate) fn build(app: &App, area: Rect) -> Sidebar {
         rows.push(Line::styled(clip(&metrics, width, ascii), t.dim));
     }
     let mut details = Vec::new();
-    if !app.agents.is_empty() {
+    let agents = app.sidebar_agents();
+    if !agents.is_empty() {
         details.push(Line::raw(""));
         details.push(Line::styled("Sub-agents", heading));
-        draw_agents(app, &mut details, width, ascii);
+        draw_agents(app, agents, &mut details, width, ascii);
     }
     let active_lsp: Vec<&LspServerInfo> = app
         .lsp_servers
@@ -540,11 +541,17 @@ fn push_plan_step_single(
     ]));
 }
 
-/// The session's sub-agent runs: the running ones live with their step count, the
+/// The sidebar's sub-agent runs: the running ones live with their step count, the
 /// finished ones as their result. Newest last; `/tasks` has the detail.
-fn draw_agents(app: &App, rows: &mut Vec<Line<'static>>, width: usize, ascii: bool) {
+fn draw_agents(
+    app: &App,
+    agents: &[AgentRun],
+    rows: &mut Vec<Line<'static>>,
+    width: usize,
+    ascii: bool,
+) {
     let t = &app.theme;
-    for a in &app.agents {
+    for a in agents {
         let (icon, style) = match a.ok {
             None => (app.spinner().to_owned(), t.accent),
             Some(true) => (app.glyphs.ok.to_owned(), t.ok),

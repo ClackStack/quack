@@ -131,7 +131,7 @@ fn read(args: &Value, ctx: &ToolCtx) -> Result<ToolOutput, String> {
     let meta = std::fs::metadata(&path).map_err(|e| io_msg(&path, &e))?;
     if meta.len() > MAX_READ_BYTES {
         return Err(format!(
-            "{shown} is {} bytes; too large to read whole, use offset/limit",
+            "{shown} is {} bytes, above the {MAX_READ_BYTES}-byte read limit; use grep to search it",
             meta.len()
         ));
     }
@@ -332,6 +332,24 @@ mod tests {
         let mut ctx = test_ctx();
         ctx.root = root.to_path_buf();
         ctx
+    }
+
+    #[tokio::test]
+    async fn oversized_file_suggests_search_even_for_a_ranged_read() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::File::create(dir.path().join("huge.log"))
+            .expect("create file")
+            .set_len(MAX_READ_BYTES + 1)
+            .expect("set oversized length");
+        let out = Read
+            .run(
+                json!({"path": "huge.log", "offset": 2, "limit": 1}),
+                &ctx_at(dir.path()),
+            )
+            .await;
+        assert!(!out.ok);
+        assert!(out.model.contains("use grep to search it"), "{}", out.model);
+        assert!(!out.model.contains("offset/limit"), "{}", out.model);
     }
 
     #[tokio::test]

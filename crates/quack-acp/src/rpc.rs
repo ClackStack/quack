@@ -36,7 +36,26 @@ impl RpcError {
     }
 }
 
-type Pending = Mutex<HashMap<i64, oneshot::Sender<Result<Value, RpcError>>>>;
+type Pending = Mutex<Option<HashMap<i64, oneshot::Sender<Result<Value, RpcError>>>>>;
+
+struct Request<'a> {
+    pending: &'a Pending,
+    id: i64,
+}
+
+impl Drop for Request<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut pending) = self.pending.lock()
+            && let Some(pending) = pending.as_mut()
+        {
+            pending.remove(&self.id);
+        }
+    }
+}
+
+fn connection_closed() -> RpcError {
+    RpcError::internal("the connection closed")
+}
 
 /// The client end of the connection. Every line goes through one writer task, so
 /// messages from different sessions never interleave.
@@ -51,19 +70,20 @@ impl Peer {
     pub fn new(out: mpsc::UnboundedSender<String>) -> Self {
         Self {
             out,
-            pending: Arc::default(),
+            pending: Arc::new(Mutex::new(Some(HashMap::new()))),
             next_id: Arc::new(AtomicI64::new(1)),
         }
     }
 
-    fn send(&self, msg: &Value) {
-        // A closed writer means the client went away; the read loop ends on its own.
-        let _ = self.out.send(msg.to_string());
+    fn send(&self, msg: &Value) -> Result<(), RpcError> {
+        self.out
+            .send(msg.to_string())
+            .map_err(|_| connection_closed())
     }
 
     pub fn notify(&self, method: &str, params: impl Serialize) {
         let params = serde_json::to_value(params).unwrap_or(Value::Null);
-        self.send(&json!({"jsonrpc": "2.0", "method": method, "params": params}));
+        let _ = self.send(&json!({"jsonrpc": "2.0", "method": method, "params": params}));
     }
 
     pub fn respond(&self, id: Value, result: Result<Value, RpcError>) {
@@ -75,20 +95,27 @@ impl Peer {
                 "error": {"code": e.code, "message": e.message},
             }),
         };
-        self.send(&msg);
+        let _ = self.send(&msg);
     }
 
     /// Send a request to the client and wait for its answer.
     pub async fn request(&self, method: &str, params: impl Serialize) -> Result<Value, RpcError> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
-        if let Ok(mut pending) = self.pending.lock() {
-            pending.insert(id, tx);
+        {
+            let mut pending = self.pending.lock().map_err(|_| connection_closed())?;
+            pending
+                .as_mut()
+                .ok_or_else(connection_closed)?
+                .insert(id, tx);
         }
+        let _request = Request {
+            pending: &self.pending,
+            id,
+        };
         let params = serde_json::to_value(params).unwrap_or(Value::Null);
-        self.send(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}));
-        rx.await
-            .unwrap_or_else(|_| Err(RpcError::internal("the connection closed")))
+        self.send(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}))?;
+        rx.await.unwrap_or_else(|_| Err(connection_closed()))
     }
 
     /// A response from the client to one of [`request`](Self::request)'s messages.
@@ -96,7 +123,12 @@ impl Peer {
         let Some(id) = msg.get("id").and_then(Value::as_i64) else {
             return;
         };
-        let Some(tx) = self.pending.lock().ok().and_then(|mut p| p.remove(&id)) else {
+        let Some(tx) = self
+            .pending
+            .lock()
+            .ok()
+            .and_then(|mut p| p.as_mut()?.remove(&id))
+        else {
             return;
         };
         let result = match msg.get("error") {
@@ -116,7 +148,55 @@ impl Peer {
     /// Fail every request still waiting for the client, e.g. when it disconnects.
     pub fn close(&self) {
         if let Ok(mut pending) = self.pending.lock() {
-            pending.clear();
+            *pending = None;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn dropping_request_forgets_it_and_ignores_a_late_response() {
+        let (out, mut sent) = mpsc::unbounded_channel();
+        let peer = Peer::new(out);
+        let mut request = Box::pin(peer.request("test", Value::Null));
+        assert!(futures::poll!(&mut request).is_pending());
+        assert!(sent.try_recv().is_ok());
+        drop(request);
+        assert!(
+            peer.pending
+                .lock()
+                .expect("pending")
+                .as_ref()
+                .expect("open")
+                .is_empty()
+        );
+        peer.resolve(&json!({"id": 1, "result": "late"}));
+        let mut next = Box::pin(peer.request("test", Value::Null));
+        assert!(futures::poll!(&mut next).is_pending());
+        peer.resolve(&json!({"id": 2, "result": "current"}));
+        assert_eq!(next.await, Ok(json!("current")));
+    }
+
+    #[tokio::test]
+    async fn closed_writer_fails_request_without_waiting_for_a_response() {
+        let (out, sent) = mpsc::unbounded_channel();
+        drop(sent);
+        let peer = Peer::new(out);
+        let mut request = Box::pin(peer.request("test", Value::Null));
+        assert_eq!(
+            futures::poll!(&mut request),
+            std::task::Poll::Ready(Err(connection_closed()))
+        );
+        assert!(
+            peer.pending
+                .lock()
+                .expect("pending")
+                .as_ref()
+                .expect("open")
+                .is_empty()
+        );
     }
 }

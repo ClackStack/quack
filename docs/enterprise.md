@@ -148,7 +148,7 @@ inside it (cargo reads `.cargo/config.toml` from the current folder, not the man
 
 ```sh
 cargo build --release --locked --offline -p quack-cli \
-  --no-default-features --features proto-openai-chat,lang-common,tokenizers-hf
+  --no-default-features --features proto-openai-chat,lang-common
 scripts/package.sh x86_64-unknown-linux-gnu target/release/quack   # archives, if wanted
 ```
 

@@ -20,8 +20,6 @@ use crate::time;
 pub const FORMAT_VERSION: u64 = 1;
 
 static SESSION_SEQ: AtomicU64 = AtomicU64::new(0);
-// In-process appends must not land between retention's index read and replacement.
-static INDEX_LOCK: Mutex<()> = Mutex::new(());
 
 /// Generate a 12-character lowercase hex session id (48 bits) from OS-seeded randomness.
 pub fn new_session_id() -> String {
@@ -80,6 +78,18 @@ impl ProjectSessions {
         self.dir.join("index.jsonl")
     }
 
+    fn lock_index(&self) -> std::io::Result<File> {
+        // Lock a separate inode: pruning replaces the index itself by rename.
+        let lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(self.dir.join("index.lock"))?;
+        lock.lock()?;
+        Ok(lock)
+    }
+
     /// Sessions, most recently updated first.
     pub fn list(&self) -> Vec<IndexEntry> {
         self.read_index().unwrap_or_else(|e| {
@@ -133,7 +143,7 @@ impl ProjectSessions {
     }
 
     fn append_index(&self, e: &IndexEntry) -> std::io::Result<()> {
-        let _guard = INDEX_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        let _lock = self.lock_index()?;
         let mut f = OpenOptions::new()
             .create(true)
             .append(true)
@@ -209,7 +219,21 @@ impl ProjectSessions {
         keep_id: Option<&str>,
         mut remove_dir: impl FnMut(&Path) -> std::io::Result<()>,
     ) -> std::io::Result<PruneReport> {
-        let _guard = INDEX_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        let _lock = if dry_run {
+            None
+        } else {
+            match self.lock_index() {
+                Ok(lock) => Some(lock),
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::NotFound
+                        && std::fs::symlink_metadata(&self.dir)
+                            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+                {
+                    return Ok(PruneReport::default());
+                }
+                Err(e) => return Err(e),
+            }
+        };
         let mut entries = self.read_index()?.into_iter();
         let mut report = PruneReport::default();
         let mut kept = Vec::new();
@@ -820,6 +844,26 @@ mod tests {
     }
 
     #[test]
+    fn failing_to_open_index_lock_leaves_index_and_session_untouched() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let ps = ProjectSessions {
+            dir: tmp.path().to_owned(),
+        };
+        let old = entry("old", 1);
+        ps.append_index(&old).expect("append old entry");
+        let old_dir = ps.dir.join(&old.dir);
+        std::fs::create_dir(&old_dir).expect("create session directory");
+        let lock = ps.dir.join("index.lock");
+        std::fs::remove_file(&lock).expect("remove unused lock file");
+        std::fs::create_dir(&lock).expect("obstruct lock file");
+
+        assert!(ps.append_index(&entry("new", 3)).is_err());
+        assert!(ps.prune_older_than(2, false, None).is_err());
+        assert_eq!(ps.list(), [old]);
+        assert!(old_dir.is_dir());
+    }
+
+    #[test]
     fn prune_and_concurrent_append_keep_the_new_index_entry() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let ps = ProjectSessions {
@@ -830,6 +874,11 @@ mod tests {
         let old_dir = ps.dir.join(&old.dir);
         std::fs::create_dir(&old_dir).expect("create session directory");
         ps.append_index(&old).expect("append old entry");
+        let independent_lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(ps.dir.join("index.lock"))
+            .expect("open lock separately");
 
         std::thread::scope(|scope| {
             let (start, start_rx) = std::sync::mpsc::sync_channel(0);
@@ -844,8 +893,8 @@ mod tests {
             let report = ps
                 .prune_with(2, false, None, move |path| {
                     assert!(matches!(
-                        INDEX_LOCK.try_lock(),
-                        Err(std::sync::TryLockError::WouldBlock)
+                        independent_lock.try_lock(),
+                        Err(std::fs::TryLockError::WouldBlock)
                     ));
                     start.send(()).expect("start append after index read");
                     appending_rx.recv().expect("append is starting");

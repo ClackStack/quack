@@ -1,19 +1,21 @@
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 
-use miette::{Diagnostic, NamedSource, SourceSpan};
-
-/// A problem in one config file, rendered by miette with the offending span.
-#[derive(Debug, Clone, thiserror::Error, Diagnostic)]
+/// A problem in one config file, with the offending span when available.
+#[derive(Debug, Clone, thiserror::Error)]
 #[error("{message}")]
 pub struct FileDiagnostic {
     pub message: String,
     pub path: PathBuf,
-    #[source_code]
-    src: NamedSource<String>,
-    #[label("here")]
-    span: Option<SourceSpan>,
-    #[help]
+    span: Option<LocatedSpan>,
     pub help: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct LocatedSpan {
+    bytes: Range<usize>,
+    line: usize,
+    column: usize,
 }
 
 impl FileDiagnostic {
@@ -21,13 +23,20 @@ impl FileDiagnostic {
         path: &Path,
         text: &str,
         message: impl Into<String>,
-        span: Option<std::ops::Range<usize>>,
+        span: Option<Range<usize>>,
     ) -> Self {
+        let span = span.map(|bytes| {
+            let before = &text[..text.floor_char_boundary(bytes.start)];
+            LocatedSpan {
+                bytes,
+                line: before.matches('\n').count() + 1,
+                column: before.rsplit('\n').next().map_or(0, |l| l.chars().count()) + 1,
+            }
+        });
         Self {
             message: message.into(),
             path: path.to_path_buf(),
-            src: NamedSource::new(path.display().to_string(), text.to_owned()),
-            span: span.map(Into::into),
+            span,
             help: None,
         }
     }
@@ -45,16 +54,18 @@ impl FileDiagnostic {
         self
     }
 
+    /// The byte range in the original config text.
+    pub fn span(&self) -> Option<Range<usize>> {
+        self.span.as_ref().map(|s| s.bytes.clone())
+    }
+
     /// `path:line:col`, without the message.
     pub fn location(&self) -> String {
-        let pos = self.span.map(|s| {
-            let text = self.src.inner();
-            let before = &text[..s.offset().min(text.len())];
-            let line = before.matches('\n').count() + 1;
-            let col = before.rsplit('\n').next().map_or(0, |l| l.chars().count()) + 1;
-            format!(":{line}:{col}")
-        });
-        format!("{}{}", self.path.display(), pos.unwrap_or_default())
+        let path = self.path.display();
+        match &self.span {
+            Some(s) => format!("{path}:{}:{}", s.line, s.column),
+            None => path.to_string(),
+        }
     }
 
     /// `path:line:col: message`, for the startup panel and logs.
@@ -70,4 +81,24 @@ pub(crate) fn read_text(path: &Path) -> std::io::Result<String> {
         Some(rest) => rest.to_owned(),
         None => text,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn span_uses_bytes_but_location_counts_characters() {
+        let d = FileDiagnostic::new(
+            Path::new("config.toml"),
+            "x\r\né?",
+            "invalid value",
+            Some(5..6),
+        )
+        .with_help("check the value");
+        assert_eq!(d.span(), Some(5..6));
+        assert_eq!(d.one_line(), "config.toml:2:2: invalid value");
+        assert_eq!(d.to_string(), "invalid value");
+        assert_eq!(d.help.as_deref(), Some("check the value"));
+    }
 }

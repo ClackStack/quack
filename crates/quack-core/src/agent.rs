@@ -379,7 +379,7 @@ async fn start(
         egress_guard: Arc::default(),
         audit: parent.audit.clone(),
         client_bridge: parent.client_bridge.clone(),
-        steer_rx: None,
+        steering: None,
     };
     let cancel = ctx.cancel.clone();
     let prompt = turn::Prompt {

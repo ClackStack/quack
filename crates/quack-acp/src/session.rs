@@ -12,9 +12,8 @@ use quack_protocol::{
     ModelId, Op, PermissionMode, ProviderId, ProviderModels, Subsystem, TurnOverrides, WriteScope,
 };
 use serde_json::{Value, json};
-use tokio::sync::broadcast::error::RecvError;
-use tokio::sync::{mpsc, oneshot};
-use tokio::task::JoinHandle;
+use tokio::sync::{broadcast, broadcast::error::RecvError, mpsc, oneshot};
+use tokio::task::{JoinHandle, JoinSet};
 
 use crate::SessionError;
 use crate::convert::{self, ImageTempDir, chunk, text_content, tool_content};
@@ -49,7 +48,10 @@ pub(crate) enum Cmd {
         blocks: Vec<ContentBlock>,
     },
     Cancel,
-    Mode(String),
+    Mode {
+        value: String,
+        reply: oneshot::Sender<Result<Value, RpcError>>,
+    },
     Approvals {
         value: String,
         reply: oneshot::Sender<Result<Value, RpcError>>,
@@ -89,13 +91,13 @@ pub(crate) struct Startup {
 
 /// Read events until `want` returns something.
 pub(crate) async fn wait_for<T>(
-    engine: &mut EngineHandle,
+    events: &mut broadcast::Receiver<Event>,
     startup: &mut Startup,
     mut want: impl FnMut(&Event) -> Option<T>,
 ) -> Result<T, SessionError> {
     let wait = async {
         loop {
-            match engine.events.recv().await {
+            match events.recv().await {
                 Ok(e) => {
                     startup.mcp_ready |= mcp_settled(&e);
                     match &e {
@@ -108,7 +110,7 @@ pub(crate) async fn wait_for<T>(
                         return Ok(t);
                     }
                 }
-                Err(RecvError::Lagged(_)) => {}
+                Err(RecvError::Lagged(n)) => return Err(SessionError::Rpc(lagged(n))),
                 Err(RecvError::Closed) => return Err(SessionError::EngineStopped),
             }
         }
@@ -116,6 +118,10 @@ pub(crate) async fn wait_for<T>(
     tokio::time::timeout(OPEN_TIMEOUT, wait)
         .await
         .unwrap_or_else(|_| Err(SessionError::Timeout))
+}
+
+fn lagged(n: u64) -> String {
+    format!("the session missed {n} engine events and cannot continue · reopen the session")
 }
 
 fn mcp_settled(e: &Event) -> bool {
@@ -135,29 +141,13 @@ pub(crate) fn modes(current: &str) -> Value {
 pub(crate) fn start(id: String, engine: EngineHandle, peer: Peer, startup: Startup) -> Handle {
     let (cmds, rx) = mpsc::unbounded_channel();
     let config = engine.config().clone();
-    let approvals = config.settings.permissions.mode;
-    let images = ImageTempDir::new(&id);
-    let run = Run {
+    let run = Run::new(
         id,
-        approvals,
-        ops: engine.ops.clone(),
+        config.settings.permissions.mode,
+        engine.ops.clone(),
         peer,
-        ready: startup.mcp_ready,
-        queued: None,
-        prompt: None,
-        started: false,
-        cancelled: false,
-        error: None,
-        announced: HashSet::new(),
-        output: HashMap::new(),
-        catalog: Vec::new(),
-        current_model: None,
-        images,
-        custom_commands: startup.commands,
-        mcp_prompts: startup.mcp_prompts,
-        initial_title: startup.title,
-        agents: HashMap::new(),
-    };
+        startup,
+    );
     let task = tokio::spawn(run.run(engine, rx));
     Handle { cmds, config, task }
 }
@@ -191,9 +181,42 @@ struct Run {
     initial_title: Option<String>,
     /// Active sub-agent run id -> agent type name (e.g. `explore`).
     agents: HashMap<String, String>,
+    approvals_pending: JoinSet<()>,
 }
 
 impl Run {
+    fn new(
+        id: String,
+        approvals: ApprovalPolicy,
+        ops: mpsc::Sender<Op>,
+        peer: Peer,
+        startup: Startup,
+    ) -> Self {
+        let images = ImageTempDir::new(&id);
+        Self {
+            id,
+            approvals,
+            ops,
+            peer,
+            ready: startup.mcp_ready,
+            queued: None,
+            prompt: None,
+            started: false,
+            cancelled: false,
+            error: None,
+            announced: HashSet::new(),
+            output: HashMap::new(),
+            catalog: Vec::new(),
+            current_model: None,
+            images,
+            custom_commands: startup.commands,
+            mcp_prompts: startup.mcp_prompts,
+            initial_title: startup.title,
+            agents: HashMap::new(),
+            approvals_pending: JoinSet::new(),
+        }
+    }
+
     async fn run(mut self, mut engine: EngineHandle, mut cmds: mpsc::UnboundedReceiver<Cmd>) {
         let _ = self.ops.send(Op::ListModels).await;
         if !self.custom_commands.is_empty() || !self.mcp_prompts.is_empty() {
@@ -205,24 +228,50 @@ impl Run {
                 "title": title,
             }));
         }
+        let error = self.drive(&mut engine.events, &mut cmds).await;
+        self.finish(&mut cmds, error);
+        engine.shutdown().await;
+    }
+
+    fn finish(&mut self, cmds: &mut mpsc::UnboundedReceiver<Cmd>, error: RpcError) {
+        self.approvals_pending.abort_all();
+        cmds.close();
+        if let Some(id) = self.prompt.take().or(self.queued.take().map(|q| q.0)) {
+            self.peer.respond(id, Err(error.clone()));
+        }
+        while let Ok(cmd) = cmds.try_recv() {
+            match cmd {
+                Cmd::Prompt { id, .. } => self.peer.respond(id, Err(error.clone())),
+                Cmd::Mode { reply, .. }
+                | Cmd::Approvals { reply, .. }
+                | Cmd::Model { reply, .. } => {
+                    let _ = reply.send(Err(error.clone()));
+                }
+                Cmd::Cancel => {}
+            }
+        }
+    }
+
+    async fn drive(
+        &mut self,
+        events: &mut broadcast::Receiver<Event>,
+        cmds: &mut mpsc::UnboundedReceiver<Cmd>,
+    ) -> RpcError {
         loop {
             tokio::select! {
                 cmd = cmds.recv() => match cmd {
                     Some(cmd) => self.on_cmd(cmd).await,
                     None => break,
                 },
-                ev = engine.events.recv() => match ev {
+                ev = events.recv() => match ev {
                     Ok(ev) => self.on_event(ev).await,
-                    Err(RecvError::Lagged(n)) => tracing::warn!(n, "acp session lagged behind the engine"),
+                    Err(RecvError::Lagged(n)) => return RpcError::internal(lagged(n)),
                     Err(RecvError::Closed) => break,
                 },
+                _ = self.approvals_pending.join_next(), if !self.approvals_pending.is_empty() => {}
             }
         }
-        if let Some(id) = self.prompt.take().or(self.queued.take().map(|q| q.0)) {
-            self.peer
-                .respond(id, Err(RpcError::internal("the session closed")));
-        }
-        engine.shutdown().await;
+        RpcError::internal("the session closed")
     }
 
     fn emit_commands(&self) {
@@ -266,19 +315,25 @@ impl Run {
                     let _ = self.ops.send(Op::Interrupt).await;
                 }
             }
-            Cmd::Mode(mode) => {
-                // Editors pick from the offered mode ids; anything else has no meaning.
-                if let Ok(mode) = mode.parse::<PermissionMode>() {
-                    let _ = self.ops.send(Op::SetPermissionMode { mode }).await;
-                }
+            Cmd::Mode { value, reply } => {
+                let result = match value.parse::<PermissionMode>() {
+                    Ok(mode) => self
+                        .send_op(Op::SetPermissionMode { mode })
+                        .await
+                        .map(|()| json!({})),
+                    Err(_) => Err(RpcError::invalid("unknown mode · choose plan or edit")),
+                };
+                let _ = reply.send(result);
             }
             Cmd::Approvals { value, reply } => {
                 let result = match serde_json::from_value::<ApprovalPolicy>(json!(value)) {
-                    Ok(policy) => {
-                        let _ = self.ops.send(Op::SetApprovalPolicy { policy }).await;
-                        self.approvals = policy;
-                        Ok(self.config_options())
-                    }
+                    Ok(policy) => self
+                        .send_op(Op::SetApprovalPolicy { policy })
+                        .await
+                        .map(|()| {
+                            self.approvals = policy;
+                            self.config_options()
+                        }),
                     Err(_) => Err(RpcError::invalid("unknown approvals · choose ask or allow")),
                 };
                 let _ = reply.send(result);
@@ -286,15 +341,15 @@ impl Run {
             Cmd::Model { value, reply } => {
                 let result = match value.split_once('/') {
                     Some((provider, model)) if self.catalog.iter().any(|(v, _)| *v == value) => {
-                        let _ = self
-                            .ops
-                            .send(Op::SetModel {
-                                provider: ProviderId(provider.to_owned()),
-                                model: ModelId(model.to_owned()),
-                            })
-                            .await;
-                        self.current_model = Some(value);
-                        Ok(self.config_options())
+                        self.send_op(Op::SetModel {
+                            provider: ProviderId(provider.to_owned()),
+                            model: ModelId(model.to_owned()),
+                        })
+                        .await
+                        .map(|()| {
+                            self.current_model = Some(value);
+                            self.config_options()
+                        })
                     }
                     _ => Err(RpcError::invalid(format!(
                         "unknown model `{value}` · pick one the session lists"
@@ -303,6 +358,13 @@ impl Run {
                 let _ = reply.send(result);
             }
         }
+    }
+
+    async fn send_op(&self, op: Op) -> Result<(), RpcError> {
+        self.ops
+            .send(op)
+            .await
+            .map_err(|_| RpcError::internal("the engine stopped"))
     }
 
     async fn submit(&mut self, id: Value, items: Vec<InputItem>) {
@@ -508,12 +570,14 @@ impl Run {
                 }
             }
             Event::TurnComplete { .. } => {
+                self.approvals_pending.abort_all();
                 if let Some(id) = self.prompt.take() {
                     self.respond_stop(id, "end_turn");
                 }
                 self.announced.clear();
             }
             Event::TurnAborted { reason, .. } => {
+                self.approvals_pending.abort_all();
                 if self.cancelled {
                     if let Some(id) = self.prompt.take() {
                         self.respond_stop(id, "cancelled");
@@ -611,7 +675,7 @@ impl Run {
         });
         let peer = self.peer.clone();
         let ops = self.ops.clone();
-        tokio::spawn(async move {
+        self.approvals_pending.spawn(async move {
             let answer = peer.request("session/request_permission", req).await;
             let decision = match answer
                 .ok()
@@ -729,4 +793,90 @@ fn options(always: &[String], is_secrets: bool) -> Value {
     }
     out.push(json!({"optionId": "deny", "name": deny, "kind": "reject_once"}));
     Value::Array(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lagged_events() -> broadcast::Receiver<Event> {
+        let (tx, rx) = broadcast::channel(1);
+        tx.send(Event::ConfigReloaded).expect("receiver");
+        tx.send(Event::ConfigReloaded).expect("receiver");
+        rx
+    }
+
+    fn runner(ops: mpsc::Sender<Op>, out: mpsc::UnboundedSender<String>) -> Run {
+        Run::new(
+            "test".into(),
+            ApprovalPolicy::Ask,
+            ops,
+            Peer::new(out),
+            Startup::default(),
+        )
+    }
+
+    #[tokio::test]
+    async fn lag_during_open_fails_instead_of_using_incomplete_startup_state() {
+        let error = wait_for(&mut lagged_events(), &mut Startup::default(), |_| Some(()))
+            .await
+            .expect_err("missed startup event");
+        assert!(error.to_string().contains("missed 1 engine events"));
+    }
+
+    #[tokio::test]
+    async fn lag_fails_active_prompt_and_stops_accepting_commands() {
+        let (out, mut messages) = mpsc::unbounded_channel();
+        let (ops, _engine) = mpsc::channel(1);
+        let mut run = runner(ops, out);
+        run.prompt = Some(json!(42));
+        let (cmds, mut cmd_rx) = mpsc::unbounded_channel();
+        let error = run.drive(&mut lagged_events(), &mut cmd_rx).await;
+        run.finish(&mut cmd_rx, error);
+        assert!(cmds.send(Cmd::Cancel).is_err());
+        let message: Value = serde_json::from_str(&messages.try_recv().expect("prompt response"))
+            .expect("JSON-RPC reply");
+        assert_eq!(message["id"], 42);
+        assert!(
+            message["error"]["message"]
+                .as_str()
+                .expect("error message")
+                .contains("missed 1 engine events")
+        );
+    }
+
+    #[tokio::test]
+    async fn setters_fail_when_engine_operations_channel_is_closed() {
+        let (out, _messages) = mpsc::unbounded_channel();
+        let (ops, engine) = mpsc::channel(1);
+        drop(engine);
+        let mut run = runner(ops, out);
+        run.catalog.push(("test/model".into(), "model".into()));
+        let (reply, mode) = oneshot::channel();
+        run.on_cmd(Cmd::Mode {
+            value: "edit".into(),
+            reply,
+        })
+        .await;
+        let (reply, approvals) = oneshot::channel();
+        run.on_cmd(Cmd::Approvals {
+            value: "allow".into(),
+            reply,
+        })
+        .await;
+        let (reply, model) = oneshot::channel();
+        run.on_cmd(Cmd::Model {
+            value: "test/model".into(),
+            reply,
+        })
+        .await;
+        for response in [mode, approvals, model] {
+            assert_eq!(
+                response.await.expect("reply"),
+                Err(RpcError::internal("the engine stopped"))
+            );
+        }
+        assert_eq!(run.approvals, ApprovalPolicy::Ask);
+        assert!(run.current_model.is_none());
+    }
 }

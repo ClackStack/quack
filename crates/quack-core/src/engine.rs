@@ -211,7 +211,7 @@ fn nested(config: &Loaded, setup: &Setup, history: &[Message]) -> Arc<Nested> {
 struct RunningTurn {
     turn: TurnId,
     cancel: CancellationToken,
-    steer_tx: Option<mpsc::UnboundedSender<String>>,
+    steering: Option<Arc<turn::Steering>>,
 }
 
 #[derive(Debug)]

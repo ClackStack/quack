@@ -20,12 +20,35 @@ use crate::rpc;
 /// Lines of stderr kept for `/lsp`.
 const LOG_LINES: usize = 40;
 const INITIALIZE_TIMEOUT: Duration = Duration::from_secs(30);
+const NOTIFY_TIMEOUT: Duration = Duration::from_secs(2);
+const CANCEL_TIMEOUT: Duration = Duration::from_millis(100);
 /// Open files whose diagnostics are pulled after an edit, when files depend on each other.
 const MAX_PULLED: usize = 20;
 /// Files larger than this are not sent to the server.
 const MAX_DOCUMENT: u64 = 4 * 1024 * 1024;
 
 type Pending = Mutex<HashMap<i64, oneshot::Sender<Result<Value, String>>>>;
+
+struct PendingRequest<'a> {
+    pending: &'a Pending,
+    id: i64,
+}
+
+impl Drop for PendingRequest<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut pending) = self.pending.lock() {
+            pending.remove(&self.id);
+        }
+    }
+}
+
+fn fail_pending(pending: &Pending) {
+    if let Ok(mut pending) = pending.lock() {
+        for (_, tx) in pending.drain() {
+            let _ = tx.send(Err("the server exited".into()));
+        }
+    }
+}
 
 #[derive(Debug, Default)]
 struct State {
@@ -81,7 +104,7 @@ enum SyncStep {
 pub struct Client {
     pub id: String,
     pub root: PathBuf,
-    stdin: tokio::sync::Mutex<ChildStdin>,
+    stdin: tokio::sync::Mutex<Option<ChildStdin>>,
     next_id: AtomicI64,
     pending: Arc<Pending>,
     state: Arc<Mutex<State>>,
@@ -90,7 +113,7 @@ pub struct Client {
     caps: OnceLock<Value>,
     encoding: OnceLock<Encoding>,
     log: Arc<Mutex<VecDeque<String>>>,
-    tree: Tree,
+    tree: Mutex<Option<Tree>>,
     language_ids: Box<dyn Fn(&str) -> String + Send + Sync>,
 }
 
@@ -100,6 +123,23 @@ impl std::fmt::Debug for Client {
             .field("id", &self.id)
             .field("root", &self.root)
             .finish_non_exhaustive()
+    }
+}
+
+struct Frame<'a> {
+    client: &'a Client,
+    stdin: &'a mut Option<ChildStdin>,
+    complete: bool,
+}
+
+impl Drop for Frame<'_> {
+    fn drop(&mut self) {
+        // A cancelled or failed write may have sent only part of a frame. Do not
+        // append a new header to that stream.
+        if !self.complete {
+            self.stdin.take();
+            self.client.disconnect();
+        }
     }
 }
 
@@ -148,7 +188,7 @@ impl Client {
         let client = Arc::new(Self {
             id,
             root,
-            stdin: tokio::sync::Mutex::new(stdin),
+            stdin: tokio::sync::Mutex::new(Some(stdin)),
             next_id: AtomicI64::new(1),
             pending: Arc::default(),
             state: Arc::default(),
@@ -157,7 +197,7 @@ impl Client {
             caps: OnceLock::new(),
             encoding: OnceLock::new(),
             log,
-            tree,
+            tree: Mutex::new(Some(tree)),
             language_ids,
         });
 
@@ -292,45 +332,89 @@ impl Client {
         params: Value,
         timeout: Duration,
     ) -> Result<Value, String> {
-        if !self.alive() {
-            return Err(format!("{} is not running", self.id));
-        }
+        let deadline = tokio::time::Instant::now() + timeout;
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = oneshot::channel();
-        if let Ok(mut p) = self.pending.lock() {
-            p.insert(id, tx);
+        {
+            let mut pending = self.pending.lock().map_err(|e| e.to_string())?;
+            if !self.alive() {
+                return Err(format!("{} is not running", self.id));
+            }
+            pending.insert(id, tx);
         }
+        let pending = PendingRequest {
+            pending: &self.pending,
+            id,
+        };
         let msg = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
-        if let Err(e) = rpc::write(&mut *self.stdin.lock().await, &msg).await {
-            self.forget(id);
-            return Err(format!("{}: {e}", self.id));
-        }
-        match tokio::time::timeout(timeout, rx).await {
-            Ok(Ok(r)) => r,
-            Ok(Err(_)) => Err(format!("{} exited", self.id)),
+        let mut sent = false;
+        let result = tokio::time::timeout_at(deadline, async {
+            self.write(&msg).await?;
+            sent = true;
+            rx.await.map_err(|_| format!("{} exited", self.id))?
+        })
+        .await;
+        drop(pending);
+        match result {
+            Ok(r) => r,
             Err(_) => {
-                self.forget(id);
-                let _ = self.notify("$/cancelRequest", json!({ "id": id })).await;
+                if sent {
+                    let cancel = json!({ "jsonrpc": "2.0", "method": "$/cancelRequest", "params": { "id": id } });
+                    let _ = tokio::time::timeout(CANCEL_TIMEOUT, self.write(&cancel)).await;
+                }
                 Err(format!(
-                    "{} did not answer {method} in {}s",
-                    self.id,
-                    timeout.as_secs()
+                    "{} did not answer {method} in {timeout:?}",
+                    self.id
                 ))
             }
         }
     }
 
-    fn forget(&self, id: i64) {
-        if let Ok(mut p) = self.pending.lock() {
-            p.remove(&id);
+    fn disconnect(&self) {
+        if self.alive.swap(false, Ordering::SeqCst) {
+            fail_pending(&self.pending);
+            self.kill_tree();
         }
+    }
+
+    fn kill_tree(&self) {
+        let tree = self.tree.lock().ok().and_then(|mut tree| tree.take());
+        if let Some(tree) = tree {
+            tree.kill();
+        }
+    }
+
+    async fn write(&self, msg: &Value) -> Result<(), String> {
+        let mut stdin = self.stdin.lock().await;
+        if !self.alive() || stdin.is_none() {
+            return Err(format!("{} is not running", self.id));
+        }
+        let mut frame = Frame {
+            client: self,
+            stdin: &mut stdin,
+            complete: false,
+        };
+        let result = match frame.stdin.as_mut() {
+            Some(stdin) => rpc::write(stdin, msg).await,
+            None => return Err(format!("{} is not running", self.id)),
+        };
+        frame.complete = result.is_ok();
+        result.map_err(|e| format!("{}: {e}", self.id))
     }
 
     pub async fn notify(&self, method: &str, params: Value) -> Result<(), String> {
         let msg = json!({ "jsonrpc": "2.0", "method": method, "params": params });
-        rpc::write(&mut *self.stdin.lock().await, &msg)
-            .await
-            .map_err(|e| format!("{}: {e}", self.id))
+        match tokio::time::timeout(NOTIFY_TIMEOUT, self.write(&msg)).await {
+            Ok(result) => result,
+            Err(_) => {
+                // Document versions may already reflect the notification we failed to send.
+                self.disconnect();
+                Err(format!(
+                    "{} did not accept {method} in {NOTIFY_TIMEOUT:?}",
+                    self.id
+                ))
+            }
+        }
     }
 
     /// Send the file's current content if the server hasn't seen it: `didOpen` the first
@@ -626,13 +710,13 @@ impl Client {
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
         }
-        self.tree.kill();
+        self.kill_tree();
     }
 }
 
 impl Drop for Client {
     fn drop(&mut self) {
-        self.tree.kill();
+        self.kill_tree();
     }
 }
 
@@ -682,18 +766,20 @@ impl Reader {
                             "error": { "code": -32601, "message": e } }),
                     };
                     let Some(c) = client.upgrade() else { break };
-                    let _ = rpc::write(&mut *c.stdin.lock().await, &reply).await;
+                    if !matches!(
+                        tokio::time::timeout(NOTIFY_TIMEOUT, c.write(&reply)).await,
+                        Ok(Ok(()))
+                    ) {
+                        c.disconnect();
+                        break;
+                    }
                 }
                 (Some(m), None) => self.notification(m, &msg["params"]),
                 (None, None) => {}
             }
         }
         self.alive.store(false, Ordering::SeqCst);
-        if let Ok(mut p) = self.pending.lock() {
-            for (_, tx) in p.drain() {
-                let _ = tx.send(Err("the server exited".into()));
-            }
-        }
+        fail_pending(&self.pending);
         if let Ok(mut s) = self.state.lock() {
             s.progress.clear();
         }
@@ -858,6 +944,115 @@ fn capabilities() -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    fn client_without_reader(script: &str) -> (Client, quack_sandbox::Child) {
+        let mut cmd = quack_sandbox::unsandboxed(std::ffi::OsStr::new("/bin/sh"), ["-c", script]);
+        let mut child = cmd
+            .stdin_piped()
+            .stdout_piped()
+            .process_group(0)
+            .kill_on_drop(true)
+            .spawn()
+            .expect("test subprocess");
+        let client = Client {
+            id: "test".into(),
+            root: PathBuf::new(),
+            stdin: tokio::sync::Mutex::new(child.take_stdin()),
+            next_id: AtomicI64::new(1),
+            pending: Arc::default(),
+            state: Arc::default(),
+            changed: Arc::new(watch::channel(0).0),
+            alive: Arc::new(AtomicBool::new(true)),
+            caps: OnceLock::new(),
+            encoding: OnceLock::new(),
+            log: Arc::default(),
+            tree: Mutex::new(Some(Tree::from_sandbox_child(&child))),
+            language_ids: Box::new(str::to_owned),
+        };
+        (client, child)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn request_times_out_while_waiting_for_writer_lock() {
+        let (client, _child) = client_without_reader("exec sleep 30");
+        let _writer = client.stdin.lock().await;
+        let error = tokio::time::timeout(
+            Duration::from_secs(2),
+            client.request("blocked", Value::Null, Duration::from_millis(25)),
+        )
+        .await
+        .expect("request did not observe its own deadline")
+        .expect_err("lock is held");
+        assert!(error.contains("did not answer blocked"));
+        assert!(client.pending.lock().expect("pending").is_empty());
+        assert!(client.alive(), "no part of a frame was written");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn request_timeout_in_partial_frame_closes_the_transport() {
+        let (client, _child) = client_without_reader("exec sleep 30");
+        let error = tokio::time::timeout(
+            Duration::from_secs(3),
+            client.request(
+                "large",
+                json!("x".repeat(2 * 1024 * 1024)),
+                Duration::from_millis(100),
+            ),
+        )
+        .await
+        .expect("stalled write did not observe its own deadline")
+        .expect_err("child does not read stdin");
+        assert!(error.contains("did not answer large"));
+        assert!(client.pending.lock().expect("pending").is_empty());
+        assert!(client.stdin.lock().await.is_none());
+        assert!(
+            !client.alive(),
+            "later frames cannot follow a partial frame"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dropped_request_after_write_frees_pending_without_closing_the_transport() {
+        let (client, mut child) = client_without_reader("exec cat");
+        let mut output = BufReader::new(child.take_stdout().expect("stdout"));
+        let mut request = Box::pin(client.request("test", Value::Null, Duration::from_secs(3)));
+        tokio::select! {
+            response = &mut request => panic!("no reply expected: {response:?}"),
+            frame = rpc::read(&mut output) => {
+                assert_eq!(frame.expect("read").expect("frame")["method"], "test");
+            }
+        }
+        assert_eq!(client.pending.lock().expect("pending").len(), 1);
+        drop(request);
+        assert!(client.pending.lock().expect("pending").is_empty());
+        assert!(client.alive());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn timeout_does_not_wait_indefinitely_to_send_cancel() {
+        let (client, mut child) = client_without_reader("exec cat");
+        let mut output = BufReader::new(child.take_stdout().expect("stdout"));
+        let mut request = Box::pin(client.request("test", Value::Null, Duration::from_millis(500)));
+        tokio::select! {
+            response = &mut request => panic!("request finished before it was sent: {response:?}"),
+            frame = rpc::read(&mut output) => {
+                assert_eq!(frame.expect("read").expect("frame")["method"], "test");
+            }
+        }
+        let _writer = client.stdin.lock().await;
+        let error = tokio::time::timeout(Duration::from_secs(2), request)
+            .await
+            .expect("cancel has its own deadline")
+            .expect_err("no response");
+        assert!(error.contains("did not answer test"));
+        assert!(client.pending.lock().expect("pending").is_empty());
+        assert!(client.alive(), "no part of the cancel frame was written");
+    }
 
     #[test]
     fn configuration_sections() {

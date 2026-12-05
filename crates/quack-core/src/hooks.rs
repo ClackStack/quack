@@ -334,6 +334,11 @@ impl Hooks {
         if r.timed_out {
             return Err(format!("timed out after {}s", hook.file.timeout_secs));
         }
+        if r.capture_incomplete {
+            return Err(
+                "Hook output was incomplete; check that the hook closes its output pipes.".into(),
+            );
+        }
         parse_reply(r.exit_code, &r.stdout, &r.stderr, hook.file.event).map(Some)
     }
 
@@ -670,6 +675,12 @@ pub(crate) async fn check(
                 "The access check timed out; check the server, proxy and request timeout.".into(),
             ));
         }
+        if result.capture_incomplete {
+            return Err(
+                "The hook check returned incomplete output; check that it closes its output pipes."
+                    .into(),
+            );
+        }
         if result.exit_code != Some(0) {
             return Err(
                 "The hook check failed to run; check its setup descriptor and Python installation."
@@ -757,6 +768,7 @@ async fn check_secret_command(
     if result.exit_code != Some(0)
         || result.cancelled
         || result.timed_out
+        || result.capture_incomplete
         || result.stdout.trim().is_empty()
     {
         return Err(

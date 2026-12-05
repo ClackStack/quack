@@ -35,7 +35,7 @@ tracing-subscriber.workspace = true
 
 [features]
 default = ["proto-openai-chat", "proto-openai-responses", "proto-anthropic", "proto-ollama",
-           "auth-chatgpt", "lang-common", "tokenizers-hf", "acp", "keyring"]
+           "auth-chatgpt", "lang-common", "acp", "keyring"]
 proto-openai-chat = ["quack-providers/proto-openai-chat"]
 proto-openai-responses = ["quack-providers/proto-openai-responses"]
 proto-anthropic = ["quack-providers/proto-anthropic"]
@@ -43,7 +43,8 @@ proto-ollama = ["quack-providers/proto-ollama"]
 # Sign in with ChatGPT (`quack login`); needs the Responses adapter.
 auth-chatgpt = ["proto-openai-responses", "quack-providers/auth-chatgpt"]
 lang-common = ["quack-tools/lang-common"]
-tokenizers-hf = ["quack-providers/tokenizers"]
+# Compatibility with older build flags; token counting uses estimates.
+tokenizers-hf = []
 acp = ["dep:quack-acp"]
 keyring = ["quack-config/keyring"]
 

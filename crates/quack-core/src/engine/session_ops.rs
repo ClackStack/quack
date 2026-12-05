@@ -67,7 +67,13 @@ impl Engine {
         self.sync_ledger_log();
         self.session.id = SessionId(entry.id.clone());
         self.turns = turns;
-        let max_cp_turn = self.checkpoints().map_or(0, |cp| cp.max_turn());
+        let max_cp_turn = self
+            .checkpoints()
+            .map_or(Ok(0), |cp| cp.max_turn())
+            .unwrap_or_else(|e| {
+                self.warn(format!("could not recover saved file changes: {e}"));
+                0
+            });
         self.next_turn = self.next_turn.max(u64::from(turns)).max(max_cp_turn);
         self.title_tasks = JoinSet::new();
         self.pending_title = None;
@@ -446,7 +452,10 @@ impl Engine {
         let Some(cp) = self.checkpoints() else {
             return self.warn("nothing to undo in this session".into());
         };
-        let last = cp.last_call();
+        let last = match cp.last_call() {
+            Ok(last) => last,
+            Err(e) => return self.warn(format!("undo failed: {e}")),
+        };
         if last.is_empty() {
             return self.warn("nothing to undo in this session yet".into());
         }
@@ -476,21 +485,33 @@ impl Engine {
         }
     }
 
-    pub(super) async fn get_net_diff(&mut self, scope: quack_protocol::DiffScope) {
+    async fn read_net_diff(
+        &mut self,
+        scope: quack_protocol::DiffScope,
+    ) -> quack_protocol::NetDiffReport {
         let cp = self.checkpoints();
         let root = self.config.dirs.workspace_root.clone();
         let report = tokio::task::spawn_blocking(move || {
             crate::net_diff::compute(cp.as_deref(), &root, scope)
         })
-        .await
-        .unwrap_or_else(|_| quack_protocol::NetDiffReport {
+        .await;
+        match report {
+            Ok(Ok(report)) => return report,
+            Ok(Err(e)) => self.warn(format!("could not read saved file changes: {e}")),
+            Err(e) => self.warn(format!("could not compute file changes: {e}")),
+        }
+        quack_protocol::NetDiffReport {
             scope,
             fingerprint: 0,
             turn: None,
             files: Vec::new(),
             total_adds: 0,
             total_dels: 0,
-        });
+        }
+    }
+
+    pub(super) async fn get_net_diff(&mut self, scope: quack_protocol::DiffScope) {
+        let report = self.read_net_diff(scope).await;
         self.emit(Event::NetDiff {
             report: Box::new(report),
         });
@@ -632,20 +653,7 @@ impl Engine {
             return;
         };
 
-        let cp = self.checkpoints();
-        let root = self.config.dirs.workspace_root.clone();
-        let diff = tokio::task::spawn_blocking(move || {
-            crate::net_diff::compute(cp.as_deref(), &root, scope)
-        })
-        .await
-        .unwrap_or_else(|_| quack_protocol::NetDiffReport {
-            scope,
-            fingerprint: 0,
-            turn: None,
-            files: Vec::new(),
-            total_adds: 0,
-            total_dels: 0,
-        });
+        let diff = self.read_net_diff(scope).await;
 
         if diff.files.is_empty() {
             self.emit(Event::TourUpdated {
@@ -717,8 +725,11 @@ impl Engine {
         };
         let changes = self
             .checkpoints()
-            .map(|cp| cp.changes())
-            .unwrap_or_default();
+            .map_or(Ok(Vec::new()), |cp| cp.changes())
+            .unwrap_or_else(|error| {
+                tracing::warn!(%error, "could not read checkpoints for rewind points");
+                Vec::new()
+            });
         let root = &self.config.dirs.workspace_root;
         let mut points = Vec::new();
         let mut calls: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -790,8 +801,13 @@ impl Engine {
         };
         let mut restored = Vec::new();
         if files && let Some(cp) = self.checkpoints() {
-            let changes: Vec<_> = cp
-                .changes()
+            let changes = match cp.changes() {
+                Ok(changes) => changes,
+                Err(e) => {
+                    return self.warn(format!("could not read saved file changes for rewind: {e}"));
+                }
+            };
+            let changes: Vec<_> = changes
                 .into_iter()
                 .filter(|c| point.calls.contains(c.call_id.as_str()))
                 .collect();

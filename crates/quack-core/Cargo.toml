@@ -35,7 +35,7 @@ tracing.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
-tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net", "io-util"] }
+tokio = { workspace = true, features = ["net", "io-util"] }
 wiremock.workspace = true
 
 [lints]

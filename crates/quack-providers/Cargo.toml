@@ -43,6 +43,7 @@ proto-openai-responses = ["dep:ring", "dep:tokio-tungstenite"]
 proto-anthropic = []
 proto-ollama = []
 auth-chatgpt = ["proto-openai-responses"]
+# Compatibility with older build flags; token counting uses estimates.
 tokenizers = []
 
 [lints]

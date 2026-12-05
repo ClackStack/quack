@@ -77,7 +77,7 @@ where
     W: AsyncWrite + Unpin + Send + 'static,
 {
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<String>();
-    let writer = tokio::spawn(async move {
+    let mut writer = tokio::spawn(async move {
         let mut output = output;
         while let Some(line) = out_rx.recv().await {
             output.write_all(line.as_bytes()).await?;
@@ -93,27 +93,36 @@ where
         client_caps: wire::ClientCapabilities::default(),
     };
     let mut lines = BufReader::new(input).lines();
-    let read = loop {
-        match lines.next_line().await {
-            Ok(Some(line)) if line.trim().is_empty() => {}
-            Ok(Some(line)) => match serde_json::from_str::<Value>(&line) {
-                Ok(msg) => server.handle(msg).await,
-                Err(e) => server.peer.respond(
-                    Value::Null,
-                    Err(RpcError::new(rpc::PARSE_ERROR, format!("not JSON: {e}"))),
-                ),
-            },
-            Ok(None) => break Ok(()),
-            Err(e) => break Err(e),
+    let read = async {
+        loop {
+            match lines.next_line().await {
+                Ok(Some(line)) if line.trim().is_empty() => {}
+                Ok(Some(line)) => match serde_json::from_str::<Value>(&line) {
+                    Ok(msg) => server.handle(msg).await,
+                    Err(e) => server.peer.respond(
+                        Value::Null,
+                        Err(RpcError::new(rpc::PARSE_ERROR, format!("not JSON: {e}"))),
+                    ),
+                },
+                Ok(None) => break Ok(()),
+                Err(e) => break Err(e),
+            }
         }
+    };
+    let (read, written) = tokio::select! {
+        result = read => (result, None),
+        result = &mut writer => (Ok(()), Some(result)),
     };
     server.peer.close();
     for (_, s) in server.sessions.drain() {
         s.close().await;
     }
     drop(server);
-    let written = writer.await.unwrap_or(Ok(()));
-    read.and(written)
+    let written = match written {
+        Some(result) => result,
+        None => writer.await,
+    };
+    read.and(written.map_err(std::io::Error::other)?)
 }
 
 struct Server {
@@ -195,10 +204,24 @@ impl Server {
                 }
                 now(Ok(Value::Null))
             }
-            "session/set_mode" => now(params::<wire::SetMode>(p).and_then(|r| {
-                self.send(&r.session_id, Cmd::Mode(r.mode_id))?;
-                empty()
-            })),
+            "session/set_mode" => now(match params::<wire::SetMode>(p) {
+                Ok(r) => {
+                    let (reply, rx) = oneshot::channel();
+                    match self.send(
+                        &r.session_id,
+                        Cmd::Mode {
+                            value: r.mode_id,
+                            reply,
+                        },
+                    ) {
+                        Ok(()) => rx
+                            .await
+                            .unwrap_or_else(|_| Err(RpcError::internal("the session closed"))),
+                        Err(e) => Err(e),
+                    }
+                }
+                Err(e) => Err(e),
+            }),
             "session/set_config_option" => {
                 let r = match params::<wire::SetConfigOption>(p) {
                     Ok(r) => r,
@@ -302,12 +325,18 @@ impl Server {
             .label()
             .to_owned();
         let mut startup = Startup::default();
-        let id = session::wait_for(&mut engine, &mut startup, |e| match e {
+        let opened = session::wait_for(&mut engine.events, &mut startup, |e| match e {
             Event::SessionConfigured { session } => Some(session.id.0.clone()),
             _ => None,
         })
-        .await
-        .map_err(|e| RpcError::internal(e.to_string()))?;
+        .await;
+        let id = match opened {
+            Ok(id) => id,
+            Err(e) => {
+                engine.shutdown().await;
+                return Err(RpcError::internal(e.to_string()));
+            }
+        };
         bridge.set_session_id(id.clone());
         let handle = session::start(id.clone(), engine, self.peer.clone(), startup);
         self.sessions.insert(id.clone(), handle);
@@ -330,7 +359,7 @@ impl Server {
             .label()
             .to_owned();
         let mut startup = Startup::default();
-        let loaded = session::wait_for(&mut engine, &mut startup, |e| match e {
+        let loaded = session::wait_for(&mut engine.events, &mut startup, |e| match e {
             Event::SessionResumed { items, .. } => Some(Ok(items.clone())),
             Event::SessionResumeFailed { reason } => Some(Err(SessionError::Rpc(reason.clone()))),
             _ => None,

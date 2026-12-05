@@ -105,6 +105,54 @@ pub(crate) type Questions = Arc<Mutex<HashMap<String, oneshot::Sender<Answers>>>
 /// Turns paused at `agent.max_steps`, waiting for the user's go-ahead, by turn id.
 pub(crate) type Continues = Arc<Mutex<HashMap<TurnId, oneshot::Sender<bool>>>>;
 
+pub(crate) const STEER_PREFIX: &str = "[User steer mid-turn]: ";
+
+/// `None` means the turn has committed to finishing and no longer accepts steering.
+#[derive(Debug)]
+pub(crate) struct Steering(Mutex<Option<Vec<String>>>);
+
+impl Steering {
+    pub(crate) fn new() -> Self {
+        Self(Mutex::new(Some(Vec::new())))
+    }
+
+    pub(crate) fn queue(&self, text: &str, on_queued: impl FnOnce()) -> bool {
+        let Ok(mut intake) = self.0.lock() else {
+            return false;
+        };
+        let Some(pending) = intake.as_mut() else {
+            return false;
+        };
+        pending.push(text.to_owned());
+        // The client must see Queued before the turn can emit Applied or Complete.
+        on_queued();
+        true
+    }
+
+    fn drain(&self, completing: bool) -> Vec<String> {
+        let Ok(mut intake) = self.0.lock() else {
+            return Vec::new();
+        };
+        match intake.as_mut() {
+            Some(pending) if !pending.is_empty() => std::mem::take(pending),
+            _ => {
+                if completing {
+                    *intake = None;
+                }
+                Vec::new()
+            }
+        }
+    }
+
+    fn close(&self) -> usize {
+        self.0
+            .lock()
+            .ok()
+            .and_then(|mut intake| intake.take())
+            .map_or(0, |pending| pending.len())
+    }
+}
+
 pub(crate) struct TurnCtx {
     pub turn: TurnId,
     pub setup: Arc<Setup>,
@@ -157,8 +205,7 @@ pub(crate) struct TurnCtx {
     pub audit: Option<Arc<crate::audit::AuditLog>>,
     /// Optional host-client bridge (e.g. ACP editor `fs/*` and `terminal/*`).
     pub client_bridge: Option<Arc<dyn quack_tools::ClientBridge>>,
-    /// Mid-turn user steering messages, drained at safe tool-result boundaries.
-    pub steer_rx: Option<Mutex<mpsc::UnboundedReceiver<String>>>,
+    pub steering: Option<Arc<Steering>>,
 }
 
 /// What the user sent, ready for the model, and what they typed (which hooks see).
@@ -299,57 +346,65 @@ impl TurnCtx {
         }
     }
 
-    fn push_steer(&self, history: &mut Vec<Message>, raw_text: &str, m: Message) {
-        session::record_steer_message(self.log.as_ref(), &m, raw_text);
+    fn push_steer(&self, history: &mut Vec<Message>, text: String) {
+        let m = Message::Nudge {
+            content: format!("{STEER_PREFIX}{text}"),
+        };
+        session::record_steer_message(self.log.as_ref(), &m, &text);
         history.push(m);
         if !crate::secrets::should_skip_guard(&self.network, self.setup.provider.base_url())
             && let Ok(mut guard) = self.egress_guard.lock()
         {
             guard.scanned_upto = history.len();
         }
-    }
-
-    fn drain_steers(&self) -> Vec<String> {
-        let Some(rx) = &self.steer_rx else {
-            return Vec::new();
-        };
-        let Ok(mut rx) = rx.lock() else {
-            return Vec::new();
-        };
-        let mut out = Vec::new();
-        while let Ok(text) = rx.try_recv() {
-            let trimmed = text.trim();
-            if !trimmed.is_empty() {
-                out.push(trimmed.to_owned());
-            }
-        }
-        out
-    }
-
-    /// Inject any pending mid-turn user steering messages as one `Message::Nudge`
-    /// (preserving KV prefix stability, sealed replies, and `current_turn` reasoning).
-    async fn apply_pending_steers(&self, history: &mut Vec<Message>, step: usize) -> bool {
-        let pending = self.drain_steers();
-        if pending.is_empty() {
-            return false;
-        }
-        let combined = pending.join("\n\n");
-        let ask_id = self.key(&format!("egress-steer-{}-{step}", self.turn.0));
-        let Ok(clean) = self.guard_egress("steer", combined, &ask_id).await else {
-            return false;
-        };
-        if clean.trim().is_empty() {
-            return false;
-        }
-        let msg = Message::Nudge {
-            content: format!("[User steer mid-turn]: {clean}"),
-        };
-        self.push_steer(history, &clean, msg);
         self.emit(Event::SteerApplied {
             turn: self.turn,
-            text: clean,
+            text,
         });
-        true
+    }
+
+    pub(crate) fn close_steering(&self) {
+        if let Some(steering) = &self.steering {
+            self.warn_unapplied_steers(steering.close(), "the turn ended");
+        }
+    }
+
+    fn warn_unapplied_steers(&self, count: usize, reason: &str) {
+        if count > 0 {
+            self.emit(Event::Warning {
+                message: format!("Steering not applied ({count} queued): {reason}."),
+            });
+        }
+    }
+
+    /// Before a final reply, check again after a rejected batch: another steer may have
+    /// arrived during approval. Observing an empty queue and closing it are one operation.
+    async fn prepare_steer(&self, next_id: &mut usize, completing: bool) -> Option<String> {
+        let steering = self.steering.as_ref()?;
+        while !self.cancel.is_cancelled() {
+            let pending = steering.drain(completing);
+            if pending.is_empty() {
+                break;
+            }
+            *next_id += 1;
+            let ask_id = self.key(&format!("egress-steer-{}-{next_id}", self.turn.0));
+            let clean = self
+                .guard_egress("steer", pending.join("\n\n"), &ask_id)
+                .await;
+            if self.cancel.is_cancelled() {
+                self.warn_unapplied_steers(pending.len(), "the turn was interrupted");
+                break;
+            }
+            match clean {
+                Ok(clean) if !clean.trim().is_empty() => return Some(clean),
+                Ok(_) => self.warn_unapplied_steers(pending.len(), "nothing remained to send"),
+                Err(()) => self.warn_unapplied_steers(pending.len(), "blocked by Secret Shield"),
+            }
+            if !completing {
+                break;
+            }
+        }
+        None
     }
 
     /// Scan `system`, `session_context` (`AGENTS.md` + memory index), and any previously
@@ -773,6 +828,7 @@ pub(crate) async fn run(ctx: TurnCtx, mut history: Vec<Message>, prompt: Prompt)
         } else {
             format!(": {reason}")
         };
+        ctx.close_steering();
         ctx.emit(Event::Warning {
             message: format!("hook `{id}` blocked this prompt{reason}; nothing was sent"),
         });
@@ -796,6 +852,7 @@ pub(crate) async fn run(ctx: TurnCtx, mut history: Vec<Message>, prompt: Prompt)
         format!("{}\n\n{}", prompt.text, extra.join("\n\n"))
     };
     if ctx.guard_session_and_history(&mut history).await.is_err() {
+        ctx.close_steering();
         ctx.emit(Event::Warning {
             message:
                 "Blocked outbound session context or prior history containing sensitive credentials; nothing was sent."
@@ -816,6 +873,7 @@ pub(crate) async fn run(ctx: TurnCtx, mut history: Vec<Message>, prompt: Prompt)
     let content = match ctx.guard_egress("user_prompt", content, &ask_id).await {
         Ok(clean) => clean,
         Err(()) => {
+            ctx.close_steering();
             ctx.emit(Event::Warning {
                 message:
                     "Blocked outbound prompt containing sensitive credentials; nothing was sent."
@@ -851,10 +909,15 @@ pub(crate) async fn run(ctx: TurnCtx, mut history: Vec<Message>, prompt: Prompt)
     let mut truncated = 0;
     let mut completed_steps = 0usize;
     let mut step_limited = false;
+    let mut next_steer_id = 0;
+    let mut after_tools = false;
 
     let end = 'steps: {
         let mut steps = 0usize;
         loop {
+            if ctx.cancel.is_cancelled() {
+                break 'steps StepEnd::Aborted("interrupted".into());
+            }
             if steps >= ctx.max_steps {
                 match continue_at_limit(&ctx).await {
                     Continue::Proceed => steps = 0,
@@ -879,6 +942,15 @@ pub(crate) async fn run(ctx: TurnCtx, mut history: Vec<Message>, prompt: Prompt)
                     }
                     Continue::Interrupted => break 'steps StepEnd::Aborted("interrupted".into()),
                 }
+            }
+            if std::mem::take(&mut after_tools)
+                && let Some(text) = ctx.prepare_steer(&mut next_steer_id, false).await
+            {
+                ctx.push_steer(&mut history, text);
+                ctx.context_estimate(&history);
+            }
+            if ctx.cancel.is_cancelled() {
+                break 'steps StepEnd::Aborted("interrupted".into());
             }
             steps += 1;
             let estimated = crate::context::fit(&ctx, &mut history).await;
@@ -993,13 +1065,23 @@ pub(crate) async fn run(ctx: TurnCtx, mut history: Vec<Message>, prompt: Prompt)
                 );
                 continue;
             }
+            // A final reply (including a proposed plan) cannot end the turn until every
+            // accepted steer is handled. Keep the first reply as a draft if we continue.
+            let steer = if no_calls {
+                ctx.prepare_steer(&mut next_steer_id, true).await
+            } else {
+                None
+            };
+            if no_calls && steer.is_none() && ctx.cancel.is_cancelled() {
+                break 'steps StepEnd::Aborted("interrupted".into());
+            }
             let proposed_plan = match &msg {
                 Message::Assistant {
                     content, sealed, ..
                 } if no_calls
+                    && steer.is_none()
                     && finish == FinishReason::Stop
                     && prompt.planning
-                    && !ctx.cancel.is_cancelled()
                     && ctx
                         .perms
                         .lock()
@@ -1016,15 +1098,12 @@ pub(crate) async fn run(ctx: TurnCtx, mut history: Vec<Message>, prompt: Prompt)
                 // Servers that do not report usage still get a live context figure.
                 ctx.context_estimate(&history);
             }
-            // Move the calls out of the history entry rather than cloning them: the
-            // arguments hold whole file contents for write/edit calls. They are put
-            // back once every call has its result, so the history is unchanged.
-            let at = history.len() - 1;
-            let calls = match history.last_mut() {
-                Some(Message::Assistant { tool_calls, .. }) => std::mem::take(tool_calls),
-                _ => Vec::new(),
-            };
-            if calls.is_empty() {
+            if no_calls {
+                if let Some(text) = steer {
+                    ctx.push_steer(&mut history, text);
+                    ctx.context_estimate(&history);
+                    continue;
+                }
                 if empty {
                     ctx.emit(Event::Warning {
                         message: "the model returned an empty response".into(),
@@ -1033,32 +1112,28 @@ pub(crate) async fn run(ctx: TurnCtx, mut history: Vec<Message>, prompt: Prompt)
                 if let Some(text) = proposed_plan {
                     ctx.emit(Event::AssistantRewrite { text });
                     ctx.emit(Event::PlanSubmitted { turn: ctx.turn });
-                    break 'steps StepEnd::Done;
-                }
-                if !empty && !ctx.cancel.is_cancelled() {
-                    if ctx.apply_pending_steers(&mut history, steps).await {
-                        ctx.context_estimate(&history);
-                        continue;
-                    }
-                    if ctx.cancel.is_cancelled() {
-                        break 'steps StepEnd::Aborted("interrupted".into());
-                    }
                 }
                 break 'steps StepEnd::Done;
             }
+            // Move the calls out of the history entry rather than cloning them: the
+            // arguments hold whole file contents for write/edit calls. They are put
+            // back once every call has its result, so the history is unchanged.
+            let at = history.len() - 1;
+            let calls = match history.last_mut() {
+                Some(Message::Assistant { tool_calls, .. }) => std::mem::take(tool_calls),
+                _ => Vec::new(),
+            };
             let interrupted = run_tool_calls(&ctx, &mut history, &mut recent, calls, at).await;
-            if interrupted {
+            if interrupted || ctx.cancel.is_cancelled() {
                 break 'steps StepEnd::Aborted("interrupted".into());
             }
-            ctx.apply_pending_steers(&mut history, steps).await;
-            if ctx.cancel.is_cancelled() {
-                break 'steps StepEnd::Aborted("interrupted".into());
-            }
+            after_tools = true;
             // Tool output can be large; show its weight before the next request.
             ctx.context_estimate(&history);
         }
     };
 
+    ctx.close_steering();
     match end {
         StepEnd::Done => {
             let diff_summary = if ctx.agent.is_none()
@@ -1505,8 +1580,18 @@ fn with_session_context_text(ctx_text: &str, messages: &mut [Message]) {
 
 /// The files the session changed, as shown to the model, first change first.
 pub(crate) fn changed_files(ctx: &TurnCtx) -> Vec<String> {
+    let Some(cp) = &ctx.checkpoints else {
+        return Vec::new();
+    };
+    let changes = match cp.changes() {
+        Ok(changes) => changes,
+        Err(error) => {
+            tracing::warn!(%error, "could not read checkpoints for changed files");
+            return Vec::new();
+        }
+    };
     let mut files = Vec::new();
-    for c in ctx.checkpoints.iter().flat_map(|cp| cp.changes()) {
+    for c in changes {
         let shown = quack_tools::paths::display(&ctx.setup.tool_ctx.root, &c.path);
         if !files.contains(&shown) {
             files.push(shown);
@@ -2666,6 +2751,17 @@ pub(crate) fn save_always(ctx: &TurnCtx, scope: &WriteScope, rules: &[String]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn steering_stays_open_until_completion_finds_no_pending_messages() {
+        let steering = Steering::new();
+        assert!(steering.queue("first", || {}));
+        assert_eq!(steering.drain(true), ["first"]);
+        assert!(steering.queue("during approval", || {}));
+        assert_eq!(steering.drain(true), ["during approval"]);
+        assert!(steering.drain(true).is_empty());
+        assert!(!steering.queue("after completion", || panic!("not accepted")));
+    }
 
     #[test]
     fn images_become_a_note_for_a_model_without_vision() {

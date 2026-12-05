@@ -175,14 +175,14 @@ Path handling rules, enforced by a lint/test helper:
 | TUI | `ratatui`, `crossterm` | crossterm supports Windows |
 | Config | `serde`, `toml`, `toml_edit` | `toml_edit` for writes that keep user comments |
 | Config schema | `schemars` | Generates JSON Schema for taplo/editor completion |
-| Errors | `thiserror` (libs), `anyhow` (bin), `miette` | miette carries the config diagnostics (spans, helps); rendered by quack-cli's plain `error:`/`· path:line:col` printer, not the `fancy` renderer (2026-11-07: 20 crates fewer, icu tables and backtrace gone) |
+| Errors | `thiserror` (libs), `anyhow` (bin) | Config errors carry their byte spans and help text directly; the CLI prints `error:`/`· path:line:col`. |
 | HTTP | `reqwest` 0.13 (rustls with ring, no native-tls) | SSE is decoded by a small in-house parser. ring, not aws-lc-sys (2026-11-07): no cmake C build per cross target |
 | TLS | `rustls`, `rustls-platform-verifier` (via reqwest) | OS trust store |
 | MCP | `rmcp` | Official Rust SDK |
 | ACP | none: wire types and JSON-RPC in `quack-acp` (the official crates change serde_json features) | Feature-gated |
 | LSP | Hand-rolled JSON-RPC over stdio (`serde_json` + `url`) | No `lsp-types`/`async-lsp` overhead |
 | Tree-sitter | `tree-sitter`, `tree-sitter-<lang>` behind features | |
-| Tokenizers | `tokenizers` (HF), `tiktoken-rs` | Feature-gated; heavy |
+| Token counting | No external dependency | Local estimates corrected from server usage. |
 | Search | `ignore`, `grep-searcher`, `grep-regex`, `globset` | ripgrep internals |
 | Diff | `similar` | |
 | PTY/process | `portable-pty`, `which` | |
@@ -208,26 +208,15 @@ Keep the crate count low; every crate is supply-chain surface and build time, an
 
 ## Cargo features (binary level)
 
-```toml
-[features]
-default = ["proto-openai-chat", "proto-openai-responses", "proto-anthropic", "proto-ollama",
-           "lang-common", "tokenizers-hf", "sandbox", "acp"]
-proto-openai-chat = []
-proto-openai-responses = []
-proto-anthropic = []
-proto-ollama = []
-lang-common = ["lang-rust", "lang-python", "lang-typescript", "lang-javascript", "lang-go",
-               "lang-java", "lang-c", "lang-cpp", "lang-csharp", "lang-bash", "lang-powershell",
-               "lang-json", "lang-toml", "lang-yaml", "lang-markdown"]
-tokenizers-hf = ["quack-providers/tokenizers"]
-sandbox = ["quack-tools/sandbox"]
-acp = ["dep:quack-acp"]
-```
+See the live feature lists in [quack-cli](../../crates/quack-cli/Cargo.toml) and
+[quack-gui](../../crates/quack-gui/Cargo.toml). `lang-common` enables tree-sitter grammars;
+the desktop app's default `gpu` feature enables Iced's hardware renderer. The old
+`tokenizers-hf` feature is accepted for compatibility but does not change token counting.
 
 A minimal enterprise build:
 
 ```
-cargo build --release --no-default-features --features proto-openai-chat,lang-common,sandbox
+cargo build --release --no-default-features --features proto-openai-chat,lang-common
 ```
 
 `openai-chat` is always compiled in, so `proto-openai-chat` is effectively a no-op; the other `proto-*` features are real (`proto-ollama` is implemented). The `keyring` feature (on by default) adds the OS credential stores: 5 crates on Windows, 6 on macOS, none on Linux, where the Secret Service is reached through `secret-tool`.
