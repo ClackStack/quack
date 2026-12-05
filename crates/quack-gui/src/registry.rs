@@ -3,9 +3,9 @@
 //! Opening a tab loads the folder's config and spawns its engine (the ACP pattern),
 //! waits for the initial session announcement, and hands the engine to a
 //! forwarder task that pushes coalesced [`TabMessage`]s into the tab's [`Sink`]. The
-//! registry refuses a second live engine for a workspace before spawning it, so two
-//! engines never write to one JSONL log, and a close awaits `engine.shutdown()` so
-//! MCP/LSP servers and `session_end` hooks finish.
+//! registry focuses an already-open project or session when requested, but allows
+//! fresh jobs in the same workspace. A close awaits `engine.shutdown()` so MCP/LSP
+//! servers and `session_end` hooks finish.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -120,7 +120,7 @@ impl TabMessage {
 pub enum OpenError {
     Config(String),
     Engine(String),
-    /// The workspace is already open in that tab; focus it instead of spawning again.
+    /// The requested project or session is already open; focus that tab instead.
     AlreadyOpen {
         tab: TabId,
     },
@@ -132,7 +132,7 @@ impl std::fmt::Display for OpenError {
             Self::Config(e) => write!(f, "could not load the config: {e}"),
             Self::Engine(e) => write!(f, "the engine did not start: {e}"),
             Self::AlreadyOpen { tab } => {
-                write!(f, "this workspace is already open in tab {tab}")
+                write!(f, "this project or job is already open in tab {tab}")
             }
         }
     }
@@ -144,20 +144,39 @@ impl std::error::Error for OpenError {}
 /// inject an explicit variable map so they never read the developer's real config.
 pub type Loader = Arc<dyn Fn(LoadOptions) -> Result<quack_config::Loaded, String> + Send + Sync>;
 
-/// A reserved workspace remains owned while starting, running, or shutting down.
+/// A reserved session remains owned while starting, running, or shutting down.
 /// The task owns its engine independently of the command that opened it.
 struct Tab {
     session: watch::Receiver<Option<SessionId>>,
-    cwd: PathBuf,
-    root: PathBuf,
-    workspace_key: PathBuf,
+    project: watch::Receiver<Project>,
     history_path: Arc<std::sync::RwLock<PathBuf>>,
     ops: mpsc::Sender<Op>,
     stop: watch::Sender<bool>,
     done: watch::Receiver<bool>,
 }
 
+struct Project {
+    cwd: PathBuf,
+    root: PathBuf,
+    key: PathBuf,
+}
+
+impl Project {
+    fn new(cwd: PathBuf, root: PathBuf) -> Self {
+        let key = workspace_key(&root);
+        Self { cwd, root, key }
+    }
+}
+
 impl Tab {
+    fn owns(&self, id: &SessionId) -> bool {
+        self.session.borrow().as_ref() == Some(id)
+    }
+
+    fn root(&self) -> PathBuf {
+        self.project.borrow().root.clone()
+    }
+
     fn finished(&self) -> bool {
         *self.done.borrow() || self.done.has_changed().is_err()
     }
@@ -319,13 +338,26 @@ impl Registry {
         self.open_for(client, cwd, resume, sink).await
     }
 
-    /// Load and reserve a workspace, then await its task's first session snapshot.
+    /// Load and reserve a job, then await its task's first session snapshot.
     /// Stale config loads cannot publish an engine after a client reconnects.
     pub async fn open_for(
         &self,
         client: u64,
         cwd: PathBuf,
         resume: Resume,
+        sink: Arc<dyn Sink>,
+    ) -> Result<TabId, OpenError> {
+        let reuse_project = resume == Resume::Latest;
+        self.open_with_policy(client, cwd, resume, reuse_project, sink)
+            .await
+    }
+
+    pub(crate) async fn open_with_policy(
+        &self,
+        client: u64,
+        cwd: PathBuf,
+        resume: Resume,
+        reuse_project: bool,
         sink: Arc<dyn Sink>,
     ) -> Result<TabId, OpenError> {
         self.check_client(client).map_err(OpenError::Engine)?;
@@ -338,11 +370,19 @@ impl Registry {
         }
         let opts = LoadOptions::new(cwd.clone());
         let load = self.load.clone();
-        let loaded = tokio::task::spawn_blocking(move || load(opts))
-            .await
-            .map_err(|e| OpenError::Config(e.to_string()))?
-            .map_err(OpenError::Config)?;
-        let workspace = workspace_key(&loaded.dirs.workspace_root);
+        let (loaded, resume, reserved) = tokio::task::spawn_blocking(move || {
+            let loaded = load(opts)?;
+            // Pin prefixes and Latest before reserving: the index can change during startup.
+            let (resume, reserved) = match quack_core::resolve_resume_id(&loaded, &resume) {
+                Ok(Some(id)) => (Resume::Id(id.clone()), Some(SessionId(id))),
+                Ok(None) => (Resume::New, None),
+                Err(_) => (resume, None), // Let the engine report a failed resume as usual.
+            };
+            Ok::<_, String>((loaded, resume, reserved))
+        })
+        .await
+        .map_err(|e| OpenError::Config(e.to_string()))?
+        .map_err(OpenError::Config)?;
         let recent_root = if !loaded.dirs.workspace_root.as_os_str().is_empty()
             && loaded.dirs.workspace_root.is_dir()
         {
@@ -350,6 +390,7 @@ impl Registry {
         } else {
             cwd.clone()
         };
+        let project = Project::new(cwd, recent_root.clone());
         // A closing tab keeps its reservation until shutdown has finished. Reopen
         // waits here without blocking operations on unrelated tabs.
         let (id, tab, started) = loop {
@@ -364,7 +405,11 @@ impl Registry {
                 if let Some((&id, tab)) = tabs
                     .entries
                     .iter()
-                    .find(|(_, tab)| tab.workspace_key == workspace)
+                    .filter(|(_, tab)| {
+                        (reuse_project && tab.project.borrow().key == project.key)
+                            || reserved.as_ref().is_some_and(|id| tab.owns(id))
+                    })
+                    .max_by_key(|(id, tab)| (!*tab.stop.borrow(), **id))
                 {
                     if !*tab.stop.borrow() {
                         return Err(OpenError::AlreadyOpen { tab: id });
@@ -373,15 +418,8 @@ impl Registry {
                 } else {
                     let id = tabs.next;
                     tabs.next += 1;
-                    let (tab, started) = spawn_tab(
-                        id,
-                        Arc::new(loaded),
-                        resume,
-                        sink,
-                        cwd.clone(),
-                        recent_root.clone(),
-                        workspace,
-                    );
+                    let (tab, started) =
+                        spawn_tab(id, Arc::new(loaded), (resume, reserved), sink, project);
                     tabs.entries.insert(id, tab.clone());
                     break (id, tab, started);
                 }
@@ -454,7 +492,7 @@ impl Registry {
             .expect("tab map lock")
             .entries
             .iter()
-            .find(|(_, tab)| !tab.finished() && tab.session.borrow().as_ref() == Some(session))
+            .find(|(_, tab)| !tab.finished() && tab.owns(session))
             .map(|(id, _)| *id)
     }
 
@@ -464,7 +502,7 @@ impl Registry {
             .expect("tab map lock")
             .entries
             .get(&tab)
-            .map(|t| t.cwd.clone())
+            .map(|t| t.project.borrow().cwd.clone())
     }
 
     pub(crate) fn load_mcp_editor_for(
@@ -476,7 +514,8 @@ impl Registry {
         let tab = self
             .get_tab(client, tab)?
             .ok_or_else(|| "This workspace tab is closed".to_owned())?;
-        let config = (self.load)(LoadOptions::new(tab.cwd.clone()))?;
+        let cwd = tab.project.borrow().cwd.clone();
+        let config = (self.load)(LoadOptions::new(cwd))?;
         crate::hooks_ui::McpEditor::load(&config, id)
     }
 
@@ -490,7 +529,7 @@ impl Registry {
         let Some(tab) = self.get_tab(client, tab)? else {
             return Err("this workspace tab is closed".to_owned());
         };
-        let root = tab_root(&tab);
+        let root = tab.root();
         tokio::task::spawn_blocking(move || quack_tools::workspace_files(&root, limit))
             .await
             .map_err(|e| format!("could not list workspace files: {e}"))
@@ -508,7 +547,7 @@ impl Registry {
         let Some(tab) = self.get_tab(client, tab)? else {
             return Err("this workspace tab is closed".to_owned());
         };
-        let root = tab_root(&tab);
+        let root = tab.root();
         let query = query.unwrap_or_default();
         tokio::task::spawn_blocking(move || {
             match quack_tools::outline::list_symbols(
@@ -566,7 +605,7 @@ impl Registry {
         if path.as_os_str().is_empty() {
             return Err("empty path".to_owned());
         }
-        let root = std::fs::canonicalize(tab_root(&tab))
+        let root = std::fs::canonicalize(tab.root())
             .map_err(|e| format!("cannot locate workspace: {e}"))?;
         let candidate = if path.is_absolute() {
             path.to_path_buf()
@@ -667,14 +706,6 @@ impl Registry {
     }
 }
 
-fn tab_root(tab: &Tab) -> PathBuf {
-    if tab.root.is_dir() {
-        tab.root.clone()
-    } else {
-        tab.cwd.clone()
-    }
-}
-
 impl Default for Registry {
     fn default() -> Self {
         Self::new()
@@ -693,23 +724,20 @@ impl Drop for Registry {
 fn spawn_tab(
     id: TabId,
     loaded: Arc<quack_config::Loaded>,
-    resume: Resume,
+    (resume, reserved): (Resume, Option<SessionId>),
     sink: Arc<dyn Sink>,
-    cwd: PathBuf,
-    root: PathBuf,
-    workspace_key: PathBuf,
+    project: Project,
 ) -> (Arc<Tab>, oneshot::Receiver<Result<(), String>>) {
     let (ops, ops_rx) = mpsc::channel(16);
     let (stop, stop_rx) = watch::channel(false);
     let (done, done_rx) = watch::channel(false);
-    let (session, session_rx) = watch::channel(None);
+    let (session, session_rx) = watch::channel(reserved);
+    let (project, project_rx) = watch::channel(project);
     let (started, started_rx) = oneshot::channel();
     let history_path = Arc::new(std::sync::RwLock::new(quack_core::history_path(&loaded)));
     let tab = Arc::new(Tab {
         session: session_rx,
-        cwd,
-        root,
-        workspace_key,
+        project: project_rx,
         history_path: Arc::clone(&history_path),
         ops,
         stop,
@@ -719,6 +747,7 @@ fn spawn_tab(
         id,
         sink,
         session,
+        project,
         history_path,
     };
     tokio::spawn(async move {
@@ -733,6 +762,7 @@ struct TabRuntime {
     id: TabId,
     sink: Arc<dyn Sink>,
     session: watch::Sender<Option<SessionId>>,
+    project: watch::Sender<Project>,
     history_path: Arc<std::sync::RwLock<PathBuf>>,
 }
 
@@ -779,7 +809,14 @@ async fn run_tab(
                 event = engine.events.recv() => match event {
                     Ok(event) => {
                         if let Event::SessionConfigured { session: info } = &event {
-                            rt.session.send_replace(Some(info.id.clone()));
+                            // A resume first announces a provisional session ID.
+                            rt.session.send_if_modified(|id| {
+                                if id.is_some() {
+                                    return false;
+                                }
+                                *id = Some(info.id.clone());
+                                true
+                            });
                             startup.push(event);
                             return Ok(());
                         }
@@ -857,6 +894,11 @@ async fn run_tab(
                     if let Event::SessionConfigured { session: info }
                         | Event::SessionResumed { session: info, .. } = &event {
                         rt.session.send_replace(Some(info.id.clone()));
+                    }
+                    if let Event::WorktreeCreated { path, session_id, .. } = &event {
+                        let path = PathBuf::from(path);
+                        rt.project.send_replace(Project::new(path.clone(), path));
+                        rt.session.send_replace(Some(session_id.clone()));
                     }
                     if matches!(event, Event::StartupComplete | Event::SettingSaved { .. }) {
                         let cfg = engine.config();

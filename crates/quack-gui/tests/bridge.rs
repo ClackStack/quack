@@ -273,7 +273,11 @@ async fn refuses_a_second_engine_on_the_same_session() {
     let before = std::fs::read(&log).expect("read log");
     let (sink2, mut rx2) = collecting_sink();
     let err = registry
-        .open(ws_of(tmp.path()), Resume::Id(session.id.0.clone()), sink2)
+        .open(
+            ws_of(tmp.path()),
+            Resume::Id(session.id.0[..8].to_owned()),
+            sink2,
+        )
         .await
         .expect_err("the same session may not open twice");
     let OpenError::AlreadyOpen { tab: existing } = err else {
@@ -354,32 +358,70 @@ async fn opens_without_a_ready_model_even_when_latest_was_requested() {
 }
 
 #[tokio::test]
-async fn workspace_ownership_survives_new_session_and_releases_on_close() {
+async fn a_new_job_finishes_while_another_job_in_the_same_project_waits_for_approval() {
     let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .and(body_string_contains("hold first job"))
+        .respond_with(sse_write_call("first", "notes.txt", "hi\n"))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(sse_text("ok"))
+        .mount(&server)
+        .await;
     let tmp = tempfile::tempdir().expect("tempdir");
+    let user = tmp.path().join("user");
+    std::fs::create_dir_all(&user).expect("user config dir");
+    std::fs::write(
+        user.join("config.toml"),
+        "[permissions]\nwork_mode = \"edit\"\nmode = \"ask\"\n",
+    )
+    .expect("config");
     let (registry, tab, mut rx) = open(tmp.path(), &server).await;
-    collect_until(&mut rx, |ev| matches!(ev, Event::StartupComplete)).await;
-    let (sink, _rx2) = collecting_sink();
-    assert!(
-        matches!(registry.open(ws_of(tmp.path()), Resume::New, sink).await,
-        Err(OpenError::AlreadyOpen { tab: existing }) if existing == tab)
-    );
-    registry
-        .send_op(tab, serde_json::json!({"op":"new_session"}))
-        .await
-        .expect("new session");
     let (_, configured) =
-        collect_until(&mut rx, |ev| matches!(ev, Event::SessionConfigured { .. })).await;
-    let Event::SessionConfigured { session } = configured else {
+        collect_until(&mut rx, |e| matches!(e, Event::SessionConfigured { .. })).await;
+    let Event::SessionConfigured { session: first } = configured else {
         unreachable!()
     };
-    assert_eq!(registry.tab_of(&session.id), Some(tab));
-    registry.close(tab).await;
-    let (sink, _rx3) = collecting_sink();
     registry
+        .send_op(tab, serde_json::json!({"op":"user_turn","items":[{"type":"text","text":"hold first job"}],"overrides":{}}))
+        .await
+        .expect("start the first job");
+    let (_, approval) =
+        collect_until(&mut rx, |e| matches!(e, Event::ApprovalRequest { .. })).await;
+    let Event::ApprovalRequest { call_id, .. } = approval else {
+        unreachable!()
+    };
+
+    let (sink, mut rx2) = collecting_sink();
+    let second_tab = registry
         .open(ws_of(tmp.path()), Resume::New, sink)
         .await
-        .expect("workspace ownership released");
+        .expect("start a parallel job");
+    let (_, configured) =
+        collect_until(&mut rx2, |e| matches!(e, Event::SessionConfigured { .. })).await;
+    let Event::SessionConfigured { session: second } = configured else {
+        unreachable!()
+    };
+    assert_ne!(first.id, second.id);
+    assert_eq!(registry.tab_of(&first.id), Some(tab));
+    assert_eq!(registry.tab_of(&second.id), Some(second_tab));
+    registry
+        .send_op(second_tab, serde_json::json!({"op":"user_turn","items":[{"type":"text","text":"run second job"}],"overrides":{}}))
+        .await
+        .expect("start the second turn");
+    collect_until(&mut rx2, |e| matches!(e, Event::TurnComplete { .. })).await;
+    assert!(!ws_of(tmp.path()).join("notes.txt").exists());
+
+    registry
+        .send_op(tab, serde_json::json!({"op":"approval_response","call_id": call_id.0, "decision":{"decision":"allow_once"}}))
+        .await
+        .expect("the first job still accepts its own approval");
+    collect_until(&mut rx, |e| matches!(e, Event::TurnComplete { .. })).await;
+    assert!(ws_of(tmp.path()).join("notes.txt").exists());
     registry.close_all().await;
 }
 

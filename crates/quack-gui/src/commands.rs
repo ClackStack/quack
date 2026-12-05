@@ -738,7 +738,7 @@ pub fn palette_entries(
         ),
         (
             "New job",
-            "Start a fresh session in this project",
+            "Start a separate session in this project",
             "Session",
             None,
             PaletteAction::NewJob,
@@ -1017,6 +1017,14 @@ pub fn palette_entries(
         }
     }
 
+    if active.awaiting_decision() {
+        entries.retain(|entry| {
+            matches!(
+                entry.action,
+                PaletteAction::NewJob | PaletteAction::SwitchTab(_)
+            )
+        });
+    }
     entries
 }
 

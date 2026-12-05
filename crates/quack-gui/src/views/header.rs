@@ -25,7 +25,9 @@ pub fn view<'a>(
     theme: &Theme,
 ) -> Element<'a, Message> {
     let t = Tokens::from_theme(theme);
-    let project = project_name(&session.cwd);
+    let project = project_name(session.workspace_root());
+    let awaiting = session.awaiting_decision();
+    let modal_blocked = awaiting || session.trust.is_some();
     let display_title = if session.title.trim().is_empty() {
         "New job"
     } else {
@@ -78,7 +80,7 @@ pub fn view<'a>(
             .on_submit(Message::CommitRename)
             .into()
     } else {
-        let can_rename = !session.closed && !session.starting;
+        let can_rename = !session.closed && !session.starting && !awaiting;
         let btn = button(
             text(display_title)
                 .font(fonts::PROSE_SEMIBOLD)
@@ -121,7 +123,7 @@ pub fn view<'a>(
             button(text(label).font(fonts::MONO).size(13))
                 .padding([4, 9])
                 .style(theme::btn_pill_tone(tone))
-                .on_press(Message::OpenModal(ModalKind::Diagnostics)),
+                .on_press_maybe((!awaiting).then_some(Message::OpenModal(ModalKind::Diagnostics))),
             "Inspect LSP diagnostics",
             TipPosition::Bottom,
         ));
@@ -187,13 +189,11 @@ pub fn view<'a>(
             button(pill_row)
                 .padding([4, 9])
                 .style(theme::btn_pill_tone(tone))
-                .on_press(Message::OpenModal(ModalKind::Egress)),
+                .on_press_maybe((!awaiting).then_some(Message::OpenModal(ModalKind::Egress))),
             "Network boundary, sandbox & Secret Shield",
             TipPosition::Bottom,
         ));
     }
-
-    let modal_blocked = session.awaiting_decision() || session.trust.is_some();
 
     right_row = right_row.push(tip(
         button(
@@ -222,7 +222,12 @@ pub fn view<'a>(
         )
         .padding([5, 8])
         .style(theme::btn_ghost)
-        .on_press_maybe((!modal_blocked).then_some(Message::OpenModal(ModalKind::Palette))),
+        .on_press_maybe(
+            session
+                .trust
+                .is_none()
+                .then_some(Message::OpenModal(ModalKind::Palette)),
+        ),
         "Command palette (Ctrl/Cmd+K)",
         TipPosition::Bottom,
     ));
@@ -301,7 +306,7 @@ pub fn view<'a>(
         ))
         .padding([5, 7])
         .style(theme::btn_ghost)
-        .on_press(Message::ToggleContextRail),
+        .on_press_maybe((!awaiting).then_some(Message::ToggleContextRail)),
         if context_rail_open {
             "Hide Context rail"
         } else {

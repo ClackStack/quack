@@ -245,7 +245,7 @@ pub fn merge_startup_targets(
     }
 
     let mut out: Vec<LaunchTarget> = Vec::with_capacity(saved.len() + explicit.len());
-    let mut seen: HashMap<PathBuf, usize> = HashMap::new();
+    let mut keys = Vec::with_capacity(saved.len() + explicit.len());
     let mut saved_active: Option<usize> = None;
 
     for tab in saved {
@@ -253,12 +253,12 @@ pub fn merge_startup_targets(
         if path.as_os_str().is_empty() {
             continue;
         }
-        let key = workspace_key(&path);
-        if seen.contains_key(&key) {
+        let key = (project_key(&path), tab.session_id.as_deref(), false);
+        if keys.contains(&key) {
             continue;
         }
         let idx = out.len();
-        seen.insert(key, idx);
+        keys.push(key);
         if tab.active && saved_active.is_none() {
             saved_active = Some(idx);
         }
@@ -276,25 +276,26 @@ pub fn merge_startup_targets(
         if path.as_os_str().is_empty() {
             continue;
         }
-        let key = workspace_key(&path);
-        if let Some(&idx) = seen.get(&key) {
-            if req.resume.is_some() {
-                out[idx].resume = req.resume.clone();
-                out[idx].continue_latest = false;
-            } else if req.continue_latest {
-                out[idx].continue_latest = true;
-                out[idx].resume = None;
-            }
-            if req.focus || explicit_focus.is_none() {
-                explicit_focus = Some(idx);
-            }
+        let key = (
+            project_key(&path),
+            req.resume.as_deref(),
+            req.continue_latest,
+        );
+        let existing = if req.resume.is_none() && !req.continue_latest {
+            // A bare folder launch focuses a restored job instead of making another.
+            saved_active
+                .filter(|&idx| keys[idx].0 == key.0)
+                .or_else(|| keys.iter().position(|item| item.0 == key.0))
         } else {
-            let idx = out.len();
-            seen.insert(key, idx);
+            keys.iter().position(|item| *item == key)
+        };
+        let idx = existing.unwrap_or_else(|| {
+            keys.push(key);
             out.push(req.clone());
-            if req.focus || explicit_focus.is_none() {
-                explicit_focus = Some(idx);
-            }
+            out.len() - 1
+        });
+        if req.focus || explicit_focus.is_none() {
+            explicit_focus = Some(idx);
         }
     }
 
@@ -357,20 +358,21 @@ fn clean_lexical(path: &Path) -> PathBuf {
     stack.iter().collect()
 }
 
+fn project_key(path: &Path) -> PathBuf {
+    workspace_key(&quack_config::find_workspace_root(path))
+}
+
 fn dedupe_saved(entries: &[SavedTab], env: &dyn Fn(&str) -> Option<OsString>) -> Vec<SavedTab> {
     let mut out: Vec<SavedTab> = Vec::with_capacity(entries.len());
-    let mut seen: HashMap<PathBuf, usize> = HashMap::new();
+    let mut seen = HashMap::<_, usize>::new();
     let mut has_active = false;
     for entry in entries {
         let Some(cleaned) = crate::recent::normalize_recent_path(Path::new(&entry.path), env)
         else {
             continue;
         };
-        let key = workspace_key(&cleaned);
+        let key = (project_key(&cleaned), entry.session_id.as_deref());
         if let Some(&idx) = seen.get(&key) {
-            if out[idx].session_id.is_none() {
-                out[idx].session_id = entry.session_id.clone();
-            }
             if entry.active && !has_active {
                 out[idx].active = true;
                 has_active = true;
@@ -491,7 +493,7 @@ mod tests {
     }
 
     #[test]
-    fn merge_startup_targets_dedupes_existing_folder_and_focuses_it() {
+    fn merge_startup_targets_adds_a_different_job_in_a_restored_project() {
         let dir = tempfile::tempdir().expect("tempdir");
         let ws1 = dir.path().join("ws1");
         let ws2 = dir.path().join("ws2");
@@ -514,10 +516,10 @@ mod tests {
             focus: true,
         }];
         let merged = merge_startup_targets(&saved, &explicit, true, false);
-        assert_eq!(merged.targets.len(), 2);
-        assert_eq!(merged.active_index, Some(0));
-        assert!(merged.targets[0].focus);
-        assert_eq!(merged.targets[0].resume.as_deref(), Some("override-id"));
+        assert_eq!(merged.targets.len(), 3);
+        assert_eq!(merged.active_index, Some(2));
+        assert_eq!(merged.targets[0].resume.as_deref(), Some("s1"));
+        assert_eq!(merged.targets[2].resume.as_deref(), Some("override-id"));
     }
 
     #[test]
@@ -548,9 +550,7 @@ mod tests {
     fn store_persists_and_reloads_session_tabs() {
         let dir = tempfile::tempdir().expect("tempdir");
         let a = dir.path().join("a");
-        let b = dir.path().join("b");
         std::fs::create_dir_all(&a).expect("a");
-        std::fs::create_dir_all(&b).expect("b");
 
         let mut store = OpenTabsStore::at(dir.path().to_path_buf());
         store.save(&[
@@ -560,16 +560,30 @@ mod tests {
                 active: false,
             },
             SavedTab {
-                path: b.display().to_string(),
-                session_id: None,
+                path: a.display().to_string(),
+                session_id: Some("222222".into()),
                 active: true,
+            },
+            SavedTab {
+                path: a.display().to_string(),
+                session_id: Some("222222".into()),
+                active: false,
             },
         ]);
 
         let reloaded = OpenTabsStore::at(dir.path().to_path_buf());
         assert_eq!(reloaded.saved().len(), 2);
         assert_eq!(reloaded.saved()[0].session_id.as_deref(), Some("111111"));
-        assert!(reloaded.saved()[1].active);
-        assert_eq!(reloaded.existing_saved().len(), 2);
+        let explicit = LaunchTarget {
+            path: a.display().to_string(),
+            resume: None,
+            continue_latest: false,
+            focus: true,
+        };
+        let restored = merge_startup_targets(&reloaded.existing_saved(), &[explicit], true, false);
+        assert_eq!(restored.targets.len(), 2);
+        assert_eq!(restored.active_index, Some(1));
+        assert_eq!(restored.targets[1].resume.as_deref(), Some("222222"));
+        assert!(restored.targets[1].focus);
     }
 }

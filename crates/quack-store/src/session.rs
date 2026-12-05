@@ -169,14 +169,17 @@ impl ProjectSessions {
             model: model.to_owned(),
             turns: 0,
         };
-        self.append_index(&entry)?;
-        SessionLog::open(self.clone(), entry, &dir)
+        let log = SessionLog::open(self.clone(), entry, &dir, true)?;
+        self.append_index(&log.entry)?;
+        Ok(log)
     }
 
     /// Reopen an existing session to continue appending to it.
     pub fn reopen(&self, entry: IndexEntry) -> std::io::Result<SessionLog> {
+        // Do not acquire a new writer between pruning's lock check and deletion.
+        let _index = self.lock_index()?;
         let dir = self.dir.join(&entry.dir);
-        SessionLog::open(self.clone(), entry, &dir)
+        SessionLog::open(self.clone(), entry, &dir, false)
     }
 
     /// Read a session's records. A truncated last line (from a crash) is skipped.
@@ -197,7 +200,7 @@ impl ProjectSessions {
     }
 
     /// Remove saved sessions whose last update is strictly older than `cutoff_unix`
-    /// (never removing `keep_id`), deleting their session folders and compacting
+    /// (except open writers and `keep_id`), deleting their session folders and compacting
     /// `index.jsonl`. When `dry_run` is true, nothing is deleted or rewritten.
     /// A deletion error stops the prune and leaves that session indexed, even when
     /// earlier deletions succeeded.
@@ -244,6 +247,10 @@ impl ProjectSessions {
                 continue;
             }
             let path = self.dir.join(&entry.dir);
+            if session_has_writer(&path) {
+                kept.push(entry);
+                continue;
+            }
             let mut size = dir_size(&path);
             if !dry_run {
                 match remove_dir(&path) {
@@ -502,14 +509,41 @@ pub struct SessionLog {
     project: ProjectSessions,
     pub entry: IndexEntry,
     file: BufWriter<File>,
+    writer_lock: std::sync::Arc<File>,
+}
+
+const WRITER_LOCK: &str = "writer.lock";
+
+fn session_has_writer(dir: &Path) -> bool {
+    match OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(dir.join(WRITER_LOCK))
+    {
+        Ok(file) => file.try_lock().is_err(),
+        Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+    }
 }
 
 impl SessionLog {
-    fn open(project: ProjectSessions, entry: IndexEntry, dir: &Path) -> std::io::Result<Self> {
+    fn open(
+        project: ProjectSessions,
+        entry: IndexEntry,
+        dir: &Path,
+        create: bool,
+    ) -> std::io::Result<Self> {
         let path = dir.join("events.jsonl");
+        // Lock a separate file so readers can still access the log on Windows.
+        let writer = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(dir.join(WRITER_LOCK))?;
+        writer.try_lock()?;
         // A crash can leave a partial last line; end it so the next record starts clean.
         let torn = std::fs::read(&path).is_ok_and(|b| b.last().is_some_and(|&c| c != b'\n'));
-        let mut file = BufWriter::new(OpenOptions::new().create(true).append(true).open(&path)?);
+        let mut file = BufWriter::new(OpenOptions::new().create(create).append(true).open(&path)?);
         if torn {
             file.write_all(b"\n")?;
             file.flush()?;
@@ -518,6 +552,7 @@ impl SessionLog {
             project,
             entry,
             file,
+            writer_lock: std::sync::Arc::new(writer),
         })
     }
 
@@ -540,6 +575,7 @@ impl SessionLog {
             project: self.project.clone(),
             entry: self.entry.clone(),
             file,
+            writer_lock: self.writer_lock.clone(),
         })
     }
 
@@ -642,6 +678,7 @@ mod tests {
 
         // A crash leaves a partial line; it is skipped.
         let events = log.dir().join("events.jsonl");
+        drop(log);
         OpenOptions::new()
             .append(true)
             .open(&events)
@@ -666,6 +703,25 @@ mod tests {
                 .file_name()
                 .is_some_and(|n| n.to_string_lossy().starts_with("src-proj-"))
         }
+    }
+
+    #[test]
+    fn different_logs_can_be_open_but_each_has_one_writer() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let ps = ProjectSessions::new(tmp.path(), tmp.path());
+        let first = ps.create("first", "mock/tiny").expect("first log");
+        let _second = ps.create("second", "mock/tiny").expect("second log");
+        let entry = first.entry.clone();
+        assert!(
+            ps.read(&entry).is_ok(),
+            "readers do not block on the writer"
+        );
+        assert_eq!(
+            ps.reopen(entry.clone()).expect_err("one writer").kind(),
+            std::io::ErrorKind::WouldBlock,
+        );
+        drop(first);
+        ps.reopen(entry).expect("writer released on close");
     }
 
     #[test]
@@ -755,6 +811,13 @@ mod tests {
             .map(|e| format!("{}\n", serde_json::to_string(e).expect("json")))
             .collect();
         std::fs::write(ps.index_path(), body).expect("write index");
+
+        let live = ps.prune_older_than(200, false, None).expect("live");
+        assert!(
+            live.removed.is_empty(),
+            "retention must not delete a live job"
+        );
+        drop(old_log);
 
         // Dry run reports removal without deleting anything.
         let dry = ps.prune_older_than(200, true, None).expect("dry");

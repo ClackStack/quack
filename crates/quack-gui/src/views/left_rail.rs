@@ -1,7 +1,7 @@
 //! Full-height Pond Left Rail: brand head, `[ Projects | Jobs ]` tab switcher,
 //! open project cards containing their jobs, and urgency-ordered Jobs triage view.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use iced::widget::{button, column, container, image, row, scrollable, space, stack, text};
 use iced::{Alignment, Color, Element, Fill, Length, Padding, Theme};
@@ -37,6 +37,7 @@ pub fn view<'a>(
 ) -> Element<'a, Message> {
     let t = Tokens::from_theme(theme);
     let counts = summarize_jobs(sessions);
+    let projects = project_groups(sessions);
 
     // Brand mark: bundled icon.png (27px) beside Bitter 700 19px wordmark.
     let version = active
@@ -66,7 +67,7 @@ pub fn view<'a>(
         row![
             text("Projects").font(fonts::UI_SEMIBOLD).size(14),
             badge(
-                sessions.len().to_string(),
+                projects.len().to_string(),
                 t.cloth_deep,
                 t.pond_border(),
                 t.cloth_dim,
@@ -125,7 +126,7 @@ pub fn view<'a>(
 
     let panel_body: Element<'a, Message> = match rail_tab {
         RailTab::Projects => {
-            projects_panel(active, sessions, recent, collapsed_projects, opening, t)
+            projects_panel(active, &projects, recent, collapsed_projects, opening, t)
         }
         RailTab::Jobs => jobs_panel(active.tab, sessions, job_filter, river_phase, t),
     };
@@ -156,9 +157,22 @@ pub fn view<'a>(
         .into()
 }
 
+fn project_groups(sessions: &[SessionState]) -> Vec<Vec<&SessionState>> {
+    let mut indices = HashMap::new();
+    let mut groups = Vec::<Vec<_>>::new();
+    for session in sessions {
+        let index = *indices.entry(session.workspace_root()).or_insert_with(|| {
+            groups.push(Vec::new());
+            groups.len() - 1
+        });
+        groups[index].push(session);
+    }
+    groups
+}
+
 fn projects_panel<'a>(
     active: &'a SessionState,
-    sessions: &'a [SessionState],
+    projects: &[Vec<&'a SessionState>],
     recent: &'a [RecentFolder],
     collapsed_projects: &'a HashSet<TabId>,
     opening: bool,
@@ -190,20 +204,26 @@ fn projects_panel<'a>(
     .width(Fill);
 
     // Open workspaces — the active workspace renders as a deep-pond card containing its jobs.
-    for session in sessions {
-        let is_active = session.tab == active.tab;
+    for project in projects {
+        let selected = project.iter().copied().find(|s| s.tab == active.tab);
+        let session = selected.unwrap_or_else(|| project.last().expect("nonempty project"));
         let summary = describe_job(session);
-        let name = project_name(&session.cwd);
-        let short = shorten_home(&session.cwd);
+        let name = project_name(session.workspace_root());
+        let short = shorten_home(session.workspace_root());
 
-        if is_active {
-            let collapsed = collapsed_projects.contains(&session.tab);
+        if selected.is_some() {
+            let collapsed = collapsed_projects.contains(&project[0].tab);
             col = col.push(active_project_card(
-                session, &name, &short, &summary, collapsed, t,
+                session, project, &summary, collapsed, opening, t,
             ));
         } else {
             let dot_col = category_color(summary.category, t);
             let tab_id = session.tab;
+            let status = if project.len() > 1 {
+                format!("{} jobs", project.len())
+            } else {
+                summary.compact_status.to_owned()
+            };
             col = col.push(
                 container(
                     row![
@@ -221,7 +241,7 @@ fn projects_panel<'a>(
                                 .spacing(7)
                                 .width(Fill)
                                 .align_y(Alignment::Start),
-                                text(format!("{short} · {}", summary.compact_status))
+                                text(format!("{short} · {status}"))
                                     .font(fonts::MONO)
                                     .size(12.5)
                                     .color(t.cloth_mut)
@@ -252,7 +272,11 @@ fn projects_panel<'a>(
     // Recent closed folders not currently open.
     let unopened: Vec<&RecentFolder> = recent
         .iter()
-        .filter(|r| !sessions.iter().any(|s| s.cwd == r.path))
+        .filter(|r| {
+            !projects
+                .iter()
+                .any(|project| project[0].workspace_root() == r.path)
+        })
         .take(6)
         .collect();
 
@@ -305,10 +329,10 @@ fn projects_panel<'a>(
 
 fn active_project_card<'a>(
     session: &'a SessionState,
-    name: &str,
-    short: &str,
+    project: &[&'a SessionState],
     summary: &crate::domain::JobSummary,
     collapsed: bool,
+    opening: bool,
     t: Tokens,
 ) -> Element<'a, Message> {
     let disabled = !session.can_interact();
@@ -323,10 +347,13 @@ fn active_project_card<'a>(
     } else {
         icons::chevron_down(13.0, Some(t.cloth_mut))
     };
-    let subtitle = if collapsed {
+    let short = shorten_home(session.workspace_root());
+    let subtitle = if collapsed && project.len() > 1 {
+        format!("{short} · {} jobs", project.len())
+    } else if collapsed {
         format!("{short} · {}", summary.compact_status)
     } else {
-        short.to_owned()
+        short
     };
 
     let head = row![
@@ -336,7 +363,7 @@ fn active_project_card<'a>(
                 column![
                     row![
                         aligned_dot(t.duck, 7.0, 6.0),
-                        text(name.to_owned())
+                        text(project_name(session.workspace_root()))
                             .font(fonts::PROSE_SEMIBOLD)
                             .size(15.5)
                             .color(t.cloth_ink)
@@ -363,7 +390,7 @@ fn active_project_card<'a>(
         .width(Fill)
         .padding([4, 4])
         .style(theme::btn_pond_row(false))
-        .on_press(Message::ToggleProjectCollapsed(session.tab)),
+        .on_press(Message::ToggleProjectCollapsed(project[0].tab)),
         button(icons::close(12.0, Some(t.cloth_mut)))
             .padding([5, 6])
             .style(theme::btn_pond_row(false))
@@ -384,7 +411,7 @@ fn active_project_card<'a>(
         button(text("New job").font(fonts::UI_MEDIUM).size(12.5))
             .padding([3, 7])
             .style(theme::btn_pond_mini)
-            .on_press_maybe((!disabled).then_some(Message::NewJob)),
+            .on_press_maybe((!opening && session.can_start_job()).then_some(Message::NewJob)),
         button(text("Branch").font(fonts::UI_MEDIUM).size(12.5))
             .padding([3, 7])
             .style(theme::btn_pond_mini)
@@ -403,52 +430,67 @@ fn active_project_card<'a>(
     .spacing(4)
     .align_y(Alignment::Center);
 
-    // Inset live job card.
-    let live_dot = category_color(summary.category, t);
-    let live_title = match &jobs.open_reference {
-        Some(r) => format!("{} ({r})", jobs.open_title),
-        None => jobs.open_title.clone(),
-    };
-    let live_card_style = if summary.category == JobCategory::Error {
-        theme::pond_job_error
-    } else {
-        theme::pond_job
-    };
-    let live_job = container(
-        column![
-            row![
-                aligned_dot(live_dot, 7.0, 5.5),
-                text(live_title)
-                    .font(fonts::PROSE_SEMIBOLD)
-                    .size(14.5)
-                    .color(t.cloth_ink)
-                    .width(Fill)
-                    .wrapping(text::Wrapping::WordOrGlyph),
-            ]
-            .spacing(6)
-            .width(Fill)
-            .align_y(Alignment::Start),
-            text(summary.status_label)
-                .font(fonts::MONO)
-                .size(12.5)
-                .color(live_dot)
-                .width(Fill)
-                .wrapping(text::Wrapping::WordOrGlyph),
-        ]
-        .spacing(3)
-        .width(Fill),
-    )
-    .padding([8, 10])
-    .width(Fill)
-    .style(live_card_style);
-
     let mut jobs_col = column![
         row![kicker("JOBS", t.cloth_mut), space::horizontal()],
         job_actions,
-        live_job,
     ]
     .spacing(7)
     .width(Fill);
+
+    for job in project {
+        let active = job.tab == session.tab;
+        let summary = describe_job(job);
+        let title = if active {
+            match &jobs.open_reference {
+                Some(reference) => format!("{} ({reference})", jobs.open_title),
+                None => jobs.open_title.clone(),
+            }
+        } else {
+            summary.title
+        };
+        let dot = category_color(summary.category, t);
+        let style = if summary.category == JobCategory::Error {
+            theme::pond_job_error
+        } else if active {
+            theme::pond_job
+        } else {
+            theme::pond_card
+        };
+        jobs_col = jobs_col.push(
+            container(
+                button(
+                    column![
+                        row![
+                            aligned_dot(dot, 7.0, 5.5),
+                            text(title)
+                                .font(fonts::PROSE_SEMIBOLD)
+                                .size(14.5)
+                                .color(t.cloth_ink)
+                                .width(Fill)
+                                .wrapping(text::Wrapping::WordOrGlyph),
+                        ]
+                        .spacing(6)
+                        .width(Fill)
+                        .align_y(Alignment::Start),
+                        text(summary.status_label)
+                            .font(fonts::MONO)
+                            .size(12.5)
+                            .color(dot)
+                            .width(Fill)
+                            .wrapping(text::Wrapping::WordOrGlyph),
+                    ]
+                    .spacing(3)
+                    .width(Fill),
+                )
+                .padding([8, 10])
+                .width(Fill)
+                .style(theme::btn_pond_row(false))
+                .on_press(Message::SelectTab(job.tab)),
+            )
+            .width(Fill)
+            .style(style),
+        );
+    }
 
     if !session.items.is_empty() {
         jobs_col = jobs_col.push(
@@ -473,7 +515,16 @@ fn active_project_card<'a>(
         );
     }
 
-    for saved in jobs.saved.into_iter().take(12) {
+    for saved in jobs
+        .saved
+        .into_iter()
+        .filter(|saved| {
+            !project
+                .iter()
+                .any(|job| job.session_id.as_deref() == Some(saved.summary.id.0.as_str()))
+        })
+        .take(12)
+    {
         let label = match saved.reference {
             Some(r) => format!("{} ({r})", saved.display_title),
             None => saved.display_title,
@@ -588,7 +639,8 @@ fn jobs_panel<'a>(
             meta_parts.push(format_usd(cost));
         }
 
-        let mut card_col = column![
+        let open = Message::SelectTab(job.tab);
+        let mut summary = column![
             row![
                 aligned_dot(dot_col, 7.0, 6.0),
                 text(job.title)
@@ -617,10 +669,9 @@ fn jobs_panel<'a>(
         ]
         .spacing(5)
         .width(Fill);
-
         if job.plan_total > 0 {
             let paddling = session.is_some_and(|s| s.plan.contains("[~]"));
-            card_col = card_col.push(plan_river(
+            summary = summary.push(plan_river(
                 job.plan_fraction,
                 job.plan_done == job.plan_total,
                 paddling,
@@ -629,6 +680,15 @@ fn jobs_panel<'a>(
                 t,
             ));
         }
+        let mut card_col = column![
+            button(summary)
+                .padding(4)
+                .width(Fill)
+                .style(theme::btn_pond_row(false))
+                .on_press(open.clone()),
+        ]
+        .spacing(5)
+        .width(Fill);
 
         if let Some(session) = session {
             for (index, run) in session.sidebar_agents().rev().take(3) {
@@ -675,7 +735,7 @@ fn jobs_panel<'a>(
                 } else {
                     theme::btn_pond_mini
                 })
-                .on_press(Message::SelectTab(job.tab)),
+                .on_press(open),
         ]
         .spacing(5)
         .width(Fill)
@@ -749,5 +809,78 @@ fn category_color(category: JobCategory, t: Tokens) -> Color {
         JobCategory::Error => t.cloth_fail,
         JobCategory::Working => t.sky,
         JobCategory::Ready => t.cloth_ok,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use iced::advanced::layout::{Layout, Limits};
+    use iced::advanced::renderer::Headless;
+    use iced::advanced::widget::Tree;
+    use iced::advanced::{Shell, clipboard};
+    use iced::{Event, Pixels, Rectangle, Size, mouse};
+
+    use super::*;
+
+    #[test]
+    fn projects_group_sessions_in_the_same_folder() {
+        let sessions = [
+            SessionState::new(1, "project-a".into()),
+            SessionState::new(2, "project-b".into()),
+            SessionState::new(3, "project-a".into()),
+        ];
+        let groups = project_groups(&sessions);
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].iter().map(|s| s.tab).collect::<Vec<_>>(), [1, 3]);
+    }
+
+    #[test]
+    fn clicking_the_title_or_description_selects_the_same_tab_as_open() {
+        let renderer = futures::executor::block_on(iced::Renderer::new(
+            fonts::UI,
+            Pixels(13.5),
+            Some("tiny-skia"),
+        ))
+        .expect("a headless software renderer");
+        let mut session = SessionState::new(5, "project-a".into());
+        session.title = "A ready job".into();
+        session.starting = false;
+        session.current_model = Some("mock/tiny".into());
+        let sessions = [session];
+        let mut panel = jobs_panel(0, &sessions, None, 0.0, Tokens::from_theme(&Theme::Light));
+        let mut tree = Tree::new(panel.as_widget());
+        let viewport = Rectangle::with_size(Size::new(320.0, 400.0));
+        let node = panel.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &Limits::new(Size::ZERO, viewport.size()),
+        );
+        let layout = Layout::new(&node);
+        let card = layout.children().nth(2).expect("one job card");
+        let content = card.children().next().expect("card content");
+        let summary = content.children().next().expect("summary button");
+        let summary = summary.children().next().expect("summary content");
+        let title = summary.children().next().expect("title row");
+        let title = title.children().nth(1).expect("title text");
+        let description = summary.children().nth(2).expect("description");
+        let actions = content.children().last().expect("actions");
+        let open = actions.children().next().expect("open button");
+
+        for target in [title, description, open] {
+            let mut messages = Vec::new();
+            for event in [mouse::Event::ButtonPressed, mouse::Event::ButtonReleased] {
+                panel.as_widget_mut().update(
+                    &mut tree,
+                    &Event::Mouse(event(mouse::Button::Left)),
+                    layout,
+                    mouse::Cursor::Available(target.bounds().center()),
+                    &renderer,
+                    &mut clipboard::Null,
+                    &mut Shell::new(&mut messages),
+                    &viewport,
+                );
+            }
+            assert!(matches!(messages.as_slice(), [Message::SelectTab(5)]));
+        }
     }
 }

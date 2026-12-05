@@ -268,6 +268,7 @@ pub enum PendingRestore {
 pub struct SessionState {
     pub tab: TabId,
     pub cwd: String,
+    workspace_root: Option<String>,
     pub info: Option<AppInfo>,
     pub session_id: Option<String>,
     pub title: String,
@@ -418,7 +419,7 @@ pub enum HookSetupSignal {
 }
 
 /// Side-effect signals returned by [`SessionState::apply_payload`] so the top-level
-/// app can snap scrollbars, request user attention, or open newly created worktrees.
+/// app can snap scrollbars or request user attention.
 #[derive(Debug, Default)]
 pub struct EventOutcome {
     pub scroll_to_end: bool,
@@ -427,7 +428,6 @@ pub struct EventOutcome {
     pub mcp_saved: Option<String>,
     pub error: Option<String>,
     pub open_url: Option<String>,
-    pub open_worktree: Option<(String, String)>,
     pub refresh_inspectors: bool,
     pub refresh_mcp: bool,
     pub theme_from_config: Option<String>,
@@ -449,6 +449,7 @@ impl SessionState {
         Self {
             tab,
             cwd,
+            workspace_root: None,
             info: None,
             session_id: None,
             title: String::new(),
@@ -563,16 +564,23 @@ impl SessionState {
         self.streaming || self.turn_pending
     }
 
+    pub fn workspace_root(&self) -> &str {
+        self.workspace_root.as_deref().unwrap_or(&self.cwd)
+    }
+
     pub fn awaiting_decision(&self) -> bool {
         self.approval.is_some() || self.questions.is_some() || self.step_limit.is_some()
     }
 
     pub fn can_interact(&self) -> bool {
+        self.can_start_job() && !self.is_busy()
+    }
+
+    pub fn can_start_job(&self) -> bool {
         !self.closed
             && !self.starting
             && !self.switching
             && !self.setup_working
-            && !self.is_busy()
             && self.trust.is_none()
             && self.current_model.is_some()
     }
@@ -854,6 +862,7 @@ impl SessionState {
                     && self.current_model != session.model
                     && !switched_session;
                 self.session_id = Some(session.id.0);
+                self.workspace_root = Some(session.cwd);
                 self.current_model = session.model;
                 self.current_profile = Some(session.profile);
                 self.reasoning_effort = session.reasoning_effort;
@@ -872,6 +881,7 @@ impl SessionState {
             }
             Event::SessionResumed { session, items } => {
                 self.session_id = Some(session.id.0);
+                self.workspace_root = Some(session.cwd);
                 self.current_model = session.model;
                 self.current_profile = Some(session.profile);
                 self.reasoning_effort = session.reasoning_effort;
@@ -1682,7 +1692,11 @@ impl SessionState {
                     NoticeTone::Success,
                     format!("Created worktree on branch {branch} at {path}"),
                 );
-                outcome.open_worktree = Some((path, session_id.0));
+                self.cwd = path.clone();
+                self.workspace_root = Some(path);
+                self.session_id = Some(session_id.0);
+                self.sessions.clear();
+                outcome.refresh_inspectors = true;
             }
             Event::SettingSaved {
                 key,

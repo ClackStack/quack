@@ -15,7 +15,7 @@ use quack_protocol::{ApprovalPolicy, WorkMode};
 
 use crate::assets::fonts;
 use crate::commands::{ComposerSuggestion, composer_suggestions};
-use crate::domain::{compact_tokens, format_duration_ms};
+use crate::domain::{compact_snippet, compact_tokens, format_duration_ms};
 use crate::icons;
 use crate::messages::{Message, ModalKind, UiForms};
 use crate::session::SessionState;
@@ -539,30 +539,38 @@ fn control_strip<'a>(
 
     let model_label = session.current_model.as_deref().unwrap_or("Choose model…");
 
-    let approvals_btn: Element<'a, Message> = match session.approvals {
-        ApprovalPolicy::Yolo => button(text(approval_label).font(fonts::UI_SEMIBOLD).size(13.5))
-            .padding([4, 11])
-            .style(theme::btn_pill_tone(NoticeTone::Error))
-            .on_press_maybe((!disabled).then_some(Message::ToggleApprovalsPicker))
-            .into(),
-        ApprovalPolicy::Ask => button(text(approval_label).font(fonts::UI_MEDIUM).size(13.5))
-            .padding([4, 11])
-            .style(theme::btn_pill(false))
-            .on_press_maybe((!disabled).then_some(Message::ToggleApprovalsPicker))
-            .into(),
-        _ => button(text(approval_label).font(fonts::UI_MEDIUM).size(13.5))
-            .padding([4, 11])
-            .style(theme::btn_pill(true))
-            .on_press_maybe((!disabled).then_some(Message::ToggleApprovalsPicker))
-            .into(),
-    };
+    // Reserve room for the longest state of each toggle so changing it doesn't move its neighbors.
+    let approvals = session.approvals;
+    let approvals_btn = button(
+        text(approval_label)
+            .font(if approvals == ApprovalPolicy::Yolo {
+                fonts::UI_SEMIBOLD
+            } else {
+                fonts::UI_MEDIUM
+            })
+            .size(13.5)
+            .wrapping(text::Wrapping::None),
+    )
+    .width(if session.sandbox_off { 240.0 } else { 154.0 })
+    .padding([4, 11])
+    .style(move |theme, status| match approvals {
+        ApprovalPolicy::Yolo => theme::btn_pill_tone(NoticeTone::Error)(theme, status),
+        _ => theme::btn_pill(approvals != ApprovalPolicy::Ask)(theme, status),
+    })
+    .on_press_maybe((!disabled).then_some(Message::ToggleApprovalsPicker));
 
     let mut left_controls = row![
         tip(
-            button(text(mode_label).font(fonts::UI_MEDIUM).size(13.5))
-                .padding([4, 11])
-                .style(theme::btn_pill(session.work_mode == WorkMode::Plan))
-                .on_press_maybe((!disabled).then_some(Message::SetWorkMode(next_work))),
+            button(
+                text(mode_label)
+                    .font(fonts::UI_MEDIUM)
+                    .size(13.5)
+                    .wrapping(text::Wrapping::None),
+            )
+            .width(92)
+            .padding([4, 11])
+            .style(theme::btn_pill(session.work_mode == WorkMode::Plan))
+            .on_press_maybe((!disabled).then_some(Message::SetWorkMode(next_work))),
             "Toggle Edit / Plan mode (Shift+Tab)",
             TipPosition::Top,
         ),
@@ -593,9 +601,10 @@ fn control_strip<'a>(
                 .align_y(Alignment::Center),
             )
             .padding([4, 11])
+            .clip(true)
             .style(theme::btn_pill(busy || session.current_model.is_none()))
             .on_press_maybe((!disabled).then_some(Message::OpenModal(ModalKind::Models))),
-            "Switch model or assign default / small / planner roles",
+            format!("Switch model or assign model roles · {model_label}"),
             TipPosition::Top,
         ),
     ]
@@ -634,16 +643,20 @@ fn control_strip<'a>(
     }
 
     if !session.reasoning_efforts.is_empty() {
-        let effort_label = match &session.reasoning_effort {
-            Some(e) => format!("Thinking: {e}"),
-            None => "Thinking: default".to_owned(),
-        };
+        let effort = session.reasoning_effort.as_deref().unwrap_or("default");
         left_controls = left_controls.push(tip(
-            button(text(effort_label).font(fonts::UI_MEDIUM).size(13.5))
-                .padding([4, 10])
-                .style(theme::btn_pill(session.reasoning_effort.is_some()))
-                .on_press_maybe((!disabled).then_some(Message::ToggleThinkingPicker)),
-            "Choose reasoning effort level",
+            button(
+                text(format!("Thinking: {}", compact_snippet(effort, 8)))
+                    .font(fonts::UI_MEDIUM)
+                    .size(13.5)
+                    .wrapping(text::Wrapping::None),
+            )
+            .width(132)
+            .padding([4, 10])
+            .clip(true)
+            .style(theme::btn_pill(session.reasoning_effort.is_some()))
+            .on_press_maybe((!disabled).then_some(Message::ToggleThinkingPicker)),
+            format!("Choose reasoning effort level (current: {effort})"),
             TipPosition::Top,
         ));
     }
@@ -654,8 +667,8 @@ fn control_strip<'a>(
             format!(
                 "{}% · {}/{}",
                 (fill * 100.0).round() as u32,
-                compact_tokens(u64::from(used)),
-                compact_tokens(u64::from(base))
+                context_chip_tokens(used),
+                context_chip_tokens(base)
             ),
             near,
         ),
@@ -663,19 +676,40 @@ fn control_strip<'a>(
     };
 
     let right_chip = tip(
-        button(text(ctx_label).font(fonts::MONO).size(13))
-            .padding([4, 10])
-            .style(theme::btn_pill(ctx_near))
-            .on_press_maybe((!disabled).then_some(Message::OpenModal(ModalKind::Context))),
+        button(
+            text(ctx_label)
+                .font(fonts::MONO)
+                .size(13)
+                .width(Fill)
+                .align_x(Alignment::Center)
+                .wrapping(text::Wrapping::None),
+        )
+        .width(164)
+        .padding([4, 10])
+        .style(theme::btn_pill(ctx_near))
+        .on_press_maybe((!disabled).then_some(Message::OpenModal(ModalKind::Context))),
         "Inspect context segments, prune tail, or compact",
         TipPosition::Top,
     );
 
-    row![left_controls.wrap(), space::horizontal(), right_chip]
-        .spacing(8)
-        .align_y(Alignment::Center)
-        .width(Fill)
-        .into()
+    // Lay out Context first; only the left-hand group wraps in the remaining space.
+    row![
+        container(left_controls.wrap().vertical_spacing(6)).width(Fill),
+        right_chip
+    ]
+    .spacing(8)
+    .width(Fill)
+    .into()
+}
+
+fn context_chip_tokens(tokens: u32) -> String {
+    // Keep large counts short enough for the fixed-width chip.
+    if tokens >= 1_000_000 {
+        let precision = usize::from(tokens < 10_000_000);
+        format!("{:.precision$}M", f64::from(tokens) / 1_000_000.0)
+    } else {
+        compact_tokens(u64::from(tokens))
+    }
 }
 
 fn build_suggestions<'a>(
@@ -865,4 +899,103 @@ fn attachment_chip<'a>(label: String, on_remove: Message, t: Tokens) -> Element<
         ..Default::default()
     })
     .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iced::advanced::layout::{Limits, Node};
+    use iced::advanced::renderer::Headless;
+    use iced::advanced::widget::Tree;
+    use iced::{Pixels, Rectangle, Size};
+
+    use crate::assets::{FONT_ARCHIVO, FONT_SPLINE_MONO};
+    use crate::session::ContextState;
+
+    fn control_layout(
+        session: &SessionState,
+        width: f32,
+        renderer: &iced::Renderer,
+    ) -> (Vec<Rectangle>, Rectangle) {
+        let mut strip = control_strip(session, false, false, Tokens::from_theme(&Theme::Light));
+        let mut tree = Tree::new(strip.as_widget());
+        let limits = Limits::new(Size::ZERO, Size::new(width, 400.0));
+        let node = strip.as_widget_mut().layout(&mut tree, renderer, &limits);
+        let [left, context] = node.children() else {
+            panic!("the toolbar has a wrapping group and a Context chip");
+        };
+        let controls = left.children()[0]
+            .children()
+            .iter()
+            .map(Node::bounds)
+            .collect();
+        (controls, context.bounds())
+    }
+
+    #[test]
+    fn composer_controls_hold_their_positions_as_labels_change() {
+        let renderer = futures::executor::block_on(iced::Renderer::new(
+            fonts::UI,
+            Pixels(13.5),
+            Some("tiny-skia"),
+        ))
+        .expect("a headless software renderer");
+        {
+            let mut fonts = iced::advanced::graphics::text::font_system()
+                .write()
+                .expect("font system lock");
+            fonts.load_font(FONT_ARCHIVO.into());
+            fonts.load_font(FONT_SPLINE_MONO.into());
+        }
+
+        let mut session = SessionState::new(1, String::new());
+        session.current_model = Some("mock/coding-model".into());
+        session.reasoning_efforts = vec!["low".into(), "long-custom-effort".into()];
+
+        for width in [480.0, 600.0, 740.0] {
+            for sandbox_off in [false, true] {
+                session.sandbox_off = sandbox_off;
+                session.work_mode = WorkMode::Edit;
+                session.approvals = ApprovalPolicy::Ask;
+                session.reasoning_effort = None;
+                session.context = None;
+                let (controls, context) = control_layout(&session, width, &renderer);
+                assert_eq!(controls.len(), 4);
+                assert!((context.x + context.width - width).abs() < 1.0);
+                assert!((16.0..30.0).contains(&context.height));
+                assert!(
+                    controls
+                        .iter()
+                        .all(|b| b.width > 0.0 && b.x + b.width <= context.x)
+                );
+                if width == 480.0 {
+                    assert!(controls.iter().any(|b| b.y >= context.height));
+                } else if width == 740.0 && !sandbox_off {
+                    assert!(controls.iter().all(|b| b.y < context.height));
+                }
+
+                session.work_mode = WorkMode::Plan;
+                session.reasoning_effort = Some("long-custom-effort".into());
+                session.context = Some(ContextState {
+                    used: u32::MAX,
+                    budget: Some(u32::MAX),
+                    window: None,
+                    threshold: None,
+                });
+                for approvals in [
+                    ApprovalPolicy::ReadOnly,
+                    ApprovalPolicy::AutoEdit,
+                    ApprovalPolicy::Allow,
+                    ApprovalPolicy::Yolo,
+                ] {
+                    session.approvals = approvals;
+                    assert_eq!(
+                        control_layout(&session, width, &renderer),
+                        (controls.clone(), context),
+                        "width={width}, sandbox_off={sandbox_off}, approvals={approvals:?}",
+                    );
+                }
+            }
+        }
+    }
 }

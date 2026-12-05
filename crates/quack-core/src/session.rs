@@ -127,6 +127,11 @@ pub use quack_store::session::{
     append_history_file as append_history, load_history_file as load_history,
 };
 
+/// Resolve a resume request to a full saved session ID, without opening its log.
+pub fn resolve_resume_id(config: &Loaded, resume: &Resume) -> Result<Option<String>, String> {
+    find(config, resume).map(|entry| entry.map(|entry| entry.id))
+}
+
 pub(crate) fn find(config: &Loaded, resume: &Resume) -> Result<Option<IndexEntry>, String> {
     let ps = project_sessions(config);
     match resume {

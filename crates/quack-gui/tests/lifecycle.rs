@@ -140,7 +140,7 @@ async fn closing_keeps_workspace_reserved_without_blocking_other_tabs() {
         }
     });
     let first_tab = registry
-        .open(first_cwd.clone(), Resume::New, sink)
+        .open(first_cwd.clone(), Resume::Latest, sink)
         .await
         .expect("first open");
     let (sink, mut rx) = collecting_sink();
@@ -158,7 +158,7 @@ async fn closing_keeps_workspace_reserved_without_blocking_other_tabs() {
         let registry = registry.clone();
         async move {
             registry
-                .open(first_cwd, Resume::New, collecting_sink().0)
+                .open(first_cwd, Resume::Latest, collecting_sink().0)
                 .await
         }
     });
@@ -270,19 +270,48 @@ async fn config_load_started_before_reconnect_cannot_spawn_an_orphan_engine() {
 }
 
 #[tokio::test]
-async fn simultaneous_opens_reserve_one_workspace_before_startup() {
+async fn simultaneous_folder_opens_focus_one_project_before_startup() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let registry =
         Registry::with_parts(fixed_loader(loaded(tmp.path())), tmp.path().join("recent"));
     let (first, second) = tokio::join!(
-        registry.open(ws_of(tmp.path()), Resume::New, collecting_sink().0),
-        registry.open(ws_of(tmp.path()), Resume::New, collecting_sink().0)
+        registry.open(ws_of(tmp.path()), Resume::Latest, collecting_sink().0),
+        registry.open(ws_of(tmp.path()), Resume::Latest, collecting_sink().0)
     );
     assert!(
         matches!((&first, &second), (Ok(tab), Err(OpenError::AlreadyOpen { tab: existing }))
         | (Err(OpenError::AlreadyOpen { tab: existing }), Ok(tab)) if tab == existing),
         "{first:?}, {second:?}"
     );
+    registry.close_all().await;
+}
+
+#[tokio::test]
+async fn concurrent_resumes_reserve_each_saved_job_not_the_whole_project() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let loaded = loaded(tmp.path());
+    let (root, _) = quack_core::sessions_dirs(&loaded);
+    let sessions = quack_store::session::ProjectSessions::new(&root, &loaded.dirs.workspace_root);
+    sessions.create("first", "mock/tiny").expect("first log");
+    sessions.create("second", "mock/tiny").expect("second log");
+    let registry = Registry::with_parts(fixed_loader(loaded), tmp.path().join("recent"));
+    let cwd = ws_of(tmp.path());
+    let (first, duplicate, second) = tokio::join!(
+        registry.open(cwd.clone(), Resume::Id("first".into()), collecting_sink().0),
+        registry.open(cwd.clone(), Resume::Id("fir".into()), collecting_sink().0),
+        registry.open(cwd, Resume::Id("second".into()), collecting_sink().0),
+    );
+    let second = second.expect("another job in the same project opens");
+    let first = match (first, duplicate) {
+        (Ok(tab), Err(OpenError::AlreadyOpen { tab: existing }))
+        | (Err(OpenError::AlreadyOpen { tab: existing }), Ok(tab))
+            if tab == existing =>
+        {
+            tab
+        }
+        result => panic!("the same session opened twice or failed: {result:?}"),
+    };
+    assert_ne!(first, second);
     registry.close_all().await;
 }
 

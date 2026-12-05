@@ -33,7 +33,27 @@ impl BridgeHandle {
     }
 
     pub fn open_folder(&self, cwd: PathBuf, resume: Resume, focus: bool) {
-        self.send(BridgeCommand::OpenFolder { cwd, resume, focus });
+        let reuse_project = resume == Resume::Latest;
+        self.send(BridgeCommand::OpenFolder {
+            cwd,
+            resume,
+            focus,
+            reuse_project,
+        });
+    }
+
+    pub(crate) fn open_launch_target(&self, target: LaunchTarget) {
+        let resume = match target.resume {
+            Some(id) => Resume::Id(id),
+            None if target.continue_latest => Resume::Latest,
+            None => Resume::New,
+        };
+        self.send(BridgeCommand::OpenFolder {
+            cwd: PathBuf::from(target.path),
+            reuse_project: resume == Resume::New,
+            resume,
+            focus: target.focus,
+        });
     }
 
     pub fn send_op(&self, tab: TabId, op: Op) {
@@ -79,6 +99,7 @@ pub enum BridgeCommand {
         cwd: PathBuf,
         resume: Resume,
         focus: bool,
+        reuse_project: bool,
     },
     SendOp {
         tab: TabId,
@@ -131,7 +152,6 @@ pub enum BridgeEvent {
     TabOpenFailed {
         cwd: String,
         error: OpenError,
-        resume_id: Option<quack_protocol::SessionId>,
         focus: bool,
     },
     TabMessage(TabMessage),
@@ -224,18 +244,14 @@ fn worker() -> impl Stream<Item = BridgeEvent> {
                 }
                 Some(cmd) = cmd_rx.recv() => {
                     match cmd {
-                        BridgeCommand::OpenFolder { cwd, resume, focus } => {
+                        BridgeCommand::OpenFolder { cwd, resume, focus, reuse_project } => {
                             let reg = Arc::clone(&registry);
                             let tab_tx = tab_tx.clone();
                             let out_tx = internal_tx.clone();
                             tokio::spawn(async move {
                                 let cwd_str = cwd.display().to_string();
-                                let resume_id = match &resume {
-                                    Resume::Id(id) => Some(quack_protocol::SessionId(id.clone())),
-                                    _ => None,
-                                };
                                 let sink: Arc<dyn Sink> = Arc::new(ChannelSink(tab_tx));
-                                match reg.open_for(client, cwd, resume, sink).await {
+                                match reg.open_with_policy(client, cwd, resume, reuse_project, sink).await {
                                     Ok(tab) => {
                                         let real_cwd = reg
                                             .cwd(tab)
@@ -254,7 +270,6 @@ fn worker() -> impl Stream<Item = BridgeEvent> {
                                         let _ = out_tx.send(BridgeEvent::TabOpenFailed {
                                             cwd: cwd_str,
                                             error,
-                                            resume_id,
                                             focus,
                                         });
                                     }
@@ -262,7 +277,7 @@ fn worker() -> impl Stream<Item = BridgeEvent> {
                             });
                         }
                         BridgeCommand::SendOp { tab, op } => {
-                            // Keep UI operations ordered within a workspace without
+                            // Keep UI operations ordered within a job without
                             // letting its backpressure hold up other tabs or events.
                             let tx = tab_ops.entry(tab).or_insert_with(|| {
                                 let (tx, mut rx) = mpsc::unbounded_channel();

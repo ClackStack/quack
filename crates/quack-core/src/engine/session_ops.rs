@@ -19,7 +19,22 @@ impl Engine {
                 return None;
             }
         };
+        if self.session.id.0 == entry.id {
+            self.resume_failed("already in this session".into());
+            return None;
+        }
         let ps = session::project_sessions(&self.config);
+        let log = ps.reopen(entry.clone());
+        if log
+            .as_ref()
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::WouldBlock)
+        {
+            self.resume_failed(format!(
+                "session {} is already open · switch to that job or close it first",
+                entry.id
+            ));
+            return None;
+        }
         let records = match ps.read(&entry) {
             Ok(r) => r,
             Err(e) => {
@@ -50,7 +65,7 @@ impl Engine {
         self.ledger.reset(&egress);
         self.reset_secret_allowlist();
         self.log = None;
-        match ps.reopen(entry.clone()) {
+        match log {
             Ok(log) => {
                 let log = Arc::new(Mutex::new(log));
                 session::record(

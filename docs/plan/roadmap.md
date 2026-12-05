@@ -2,6 +2,10 @@
 
 Milestones are ordered by dependency and value. Each has **exit criteria** that must pass on **Linux, macOS and Windows** in CI before moving on. Dates are left out on purpose; scope is what's fixed.
 
+## Parallel desktop jobs — 2026-12-05
+
+- **New job** starts a separate session in the same project without interrupting running turns. The desktop groups open jobs by project and restores them by session ID. Clicking a job's title or description in **Jobs** opens its live transcript, just like **View live** or **Open**. See [the desktop client](15-desktop-client.md#the-ui).
+
 ## Rust maintenance follow-up — 2026-12-04
 
 - Steering closes atomically at turn completion, with a warning for accepted notes that cannot be applied. Hunk rejection preserves mixed line endings and rewrites the affected undo chain when it can do so safely. Checkpoint I/O errors are surfaced, and session-index appends and pruning coordinate across processes.

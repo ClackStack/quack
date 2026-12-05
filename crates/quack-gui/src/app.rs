@@ -69,7 +69,7 @@ pub struct QuackApp {
     now: Instant,
 
     // Opening / errors / overlays
-    opening: bool,
+    pending_opens: usize,
     open_error: Option<String>,
     active_modal: Option<ModalKind>,
     forms: UiForms,
@@ -107,7 +107,7 @@ impl QuackApp {
             pond_phase: 0.0,
             river_phase: 0.0,
             now: Instant::now(),
-            opening: false,
+            pending_opens: 0,
             open_error: None,
             active_modal: None,
             forms: UiForms::default(),
@@ -330,7 +330,7 @@ impl QuackApp {
             }
 
             Message::PickFolder => {
-                if self.opening {
+                if self.pending_opens != 0 {
                     return Task::none();
                 }
                 Task::perform(
@@ -409,15 +409,16 @@ impl QuackApp {
                 }
                 self.sessions.retain(|s| s.tab != tab);
                 self.persist_open_tabs();
+                self.send_active_op(Op::ListSessions);
                 self.focus_composer_if_ready()
             }
 
             Message::ReopenTab(tab) => {
-                let cwd = self
+                let job = self
                     .sessions
                     .iter()
                     .find(|s| s.tab == tab)
-                    .map(|s| s.cwd.clone());
+                    .map(|s| (s.cwd.clone(), s.session_id.clone()));
                 self.closing_tabs.insert(tab);
                 self.collapsed_projects.remove(&tab);
                 if self.active_tab == Some(tab) {
@@ -428,8 +429,12 @@ impl QuackApp {
                     handle.close_tab(tab);
                 }
                 self.sessions.retain(|s| s.tab != tab);
-                if let Some(cwd) = cwd {
-                    self.open_workspace(PathBuf::from(cwd), Resume::Latest, true)
+                if let Some((cwd, id)) = job {
+                    self.open_workspace(
+                        PathBuf::from(cwd),
+                        id.map_or(Resume::New, Resume::Id),
+                        true,
+                    )
                 } else {
                     Task::none()
                 }
@@ -511,14 +516,22 @@ impl QuackApp {
             }
 
             Message::NewJob => {
-                if let Some(s) = self.active_session_mut() {
-                    s.switching = true;
+                let Some(session) = self.active_session().filter(|s| s.can_start_job()) else {
+                    return Task::none();
+                };
+                if self.pending_opens != 0 {
+                    return Task::none();
                 }
-                self.send_active_op(Op::NewSession);
-                self.send_active_op(Op::ListSessions);
-                self.focus_composer_if_ready()
+                self.open_workspace(PathBuf::from(&session.cwd), Resume::New, true)
             }
             Message::ResumeSession(id) => {
+                if let Some(session) = self
+                    .sessions
+                    .iter()
+                    .find(|s| !s.closed && s.session_id.as_deref() == Some(id.0.as_str()))
+                {
+                    return self.update(Message::SelectTab(session.tab));
+                }
                 if let Some(s) = self.active_session_mut() {
                     s.switching = true;
                 }
@@ -2496,12 +2509,13 @@ impl QuackApp {
     pub fn view(&self) -> Element<'_, Message> {
         let theme = self.theme();
         let t = Tokens::from_theme(&theme);
+        let opening = self.pending_opens != 0;
 
         let Some(active) = self.active_session() else {
             return views::welcome::view(
                 &self.recent,
                 &self.forms.manual_path,
-                self.opening,
+                opening,
                 self.open_error.as_deref(),
                 self.theme_pref,
                 self.pond_phase,
@@ -2566,7 +2580,46 @@ impl QuackApp {
             surface.into()
         };
 
-        let workspace_pane = container(column![header, main_surface].width(Fill).height(Fill))
+        let mut job_surface = stack![main_surface];
+        // Keep decisions in the job pane so they don't block navigation to other jobs.
+        if awaiting {
+            let plate: Element<'_, Message> = if let Some(approval) = &active.approval {
+                views::plates::approval_plate(approval, &self.forms, &theme)
+            } else if let Some(questions) = &active.questions {
+                views::plates::questions_card(questions, &self.forms, &theme)
+            } else if let Some(step) = &active.step_limit {
+                views::plates::step_limit_plate(step, &theme)
+            } else {
+                space::horizontal().into()
+            };
+
+            job_surface = job_surface.push(opaque(
+                container(
+                    scrollable(
+                        container(plate)
+                            .width(Fill)
+                            .align_x(Alignment::Center)
+                            .padding([16, 20]),
+                    )
+                    .width(Fill)
+                    .height(Length::Shrink)
+                    .style(theme::scrollable_paper),
+                )
+                .width(Fill)
+                .height(Fill)
+                .align_x(Alignment::Center)
+                .align_y(Alignment::Center)
+                .padding([20, 16])
+                .style(move |_th: &Theme| container::Style {
+                    background: Some(Background::Color(Color {
+                        a: if t.is_dark { 0.56 } else { 0.36 },
+                        ..t.scrim
+                    })),
+                    ..Default::default()
+                }),
+            ));
+        }
+        let workspace_pane = container(column![header, job_surface].width(Fill).height(Fill))
             .width(Fill)
             .height(Fill)
             .style(theme::paper);
@@ -2583,7 +2636,7 @@ impl QuackApp {
                 &self.collapsed_projects,
                 self.rail_tab,
                 self.job_filter,
-                self.opening,
+                opening,
                 self.river_phase,
                 &theme,
             )
@@ -2608,7 +2661,7 @@ impl QuackApp {
                                 &self.collapsed_projects,
                                 self.rail_tab,
                                 self.job_filter,
-                                self.opening,
+                                opening,
                                 self.river_phase,
                                 &theme,
                             ))
@@ -2628,7 +2681,7 @@ impl QuackApp {
         }
 
         // Narrow-window right context drawer overlay.
-        if compact_right && self.context_drawer_open && show_right_slot {
+        if compact_right && self.context_drawer_open && show_right_slot && !awaiting {
             let drawer = opaque(
                 mouse_area(
                     container(
@@ -2654,50 +2707,9 @@ impl QuackApp {
             layers = layers.push(drawer);
         }
 
-        // Decision-Focus Rule (`DESIGN.md`): while a Specimen Plate, Questions Card,
-        // or Step Limit Pause is waiting, the rest of the room steps back behind a
-        // soft dim wash so one decision owns the room's full-strength ink.
-        if awaiting {
-            let plate: Element<'_, Message> = if let Some(approval) = &active.approval {
-                views::plates::approval_plate(approval, &self.forms, &theme)
-            } else if let Some(questions) = &active.questions {
-                views::plates::questions_card(questions, &self.forms, &theme)
-            } else if let Some(step) = &active.step_limit {
-                views::plates::step_limit_plate(step, &theme)
-            } else {
-                space::horizontal().into()
-            };
-
-            let dim = opaque(
-                container(
-                    scrollable(
-                        container(plate)
-                            .width(Fill)
-                            .align_x(Alignment::Center)
-                            .padding([16, 20]),
-                    )
-                    .width(Fill)
-                    .height(Length::Shrink)
-                    .style(theme::scrollable_paper),
-                )
-                .width(Fill)
-                .height(Fill)
-                .align_x(Alignment::Center)
-                .align_y(Alignment::Center)
-                .padding([20, 16])
-                .style(move |_th: &Theme| container::Style {
-                    background: Some(Background::Color(Color {
-                        a: if t.is_dark { 0.56 } else { 0.36 },
-                        ..t.scrim
-                    })),
-                    ..Default::default()
-                }),
-            );
-            layers = layers.push(dim);
-        }
-
-        // Centered modal overlay (when not waiting on a decision plate).
-        if !awaiting && let Some(modal) = &self.active_modal {
+        if let Some(modal) = &self.active_modal
+            && (!awaiting || *modal == ModalKind::Palette)
+        {
             layers = layers.push(views::modals::view(
                 modal,
                 active,
@@ -2819,7 +2831,7 @@ impl QuackApp {
     }
 
     fn open_workspace(&mut self, cwd: PathBuf, resume: Resume, focus: bool) -> Task<Message> {
-        self.opening = true;
+        self.pending_opens += 1;
         self.open_error = None;
         if let Some(handle) = &self.bridge {
             handle.open_folder(cwd, resume, focus);
@@ -2840,6 +2852,10 @@ impl QuackApp {
     }
 
     fn persist_open_tabs(&self) {
+        // Don't overwrite a restore batch with a partial list or provisional session IDs.
+        if self.pending_opens != 0 || self.sessions.iter().any(|s| s.starting) {
+            return;
+        }
         let Some(handle) = &self.bridge else {
             return;
         };
@@ -2881,7 +2897,7 @@ impl QuackApp {
                 Task::none()
             }
             BridgeEvent::TabOpened { tab, cwd, focus } => {
-                self.opening = false;
+                self.pending_opens = self.pending_opens.saturating_sub(1);
                 self.open_error = None;
                 if let Some(existing) = self.sessions.iter_mut().find(|s| s.tab == tab) {
                     existing.cwd = cwd;
@@ -2903,28 +2919,14 @@ impl QuackApp {
                     Task::none()
                 }
             }
-            BridgeEvent::TabOpenFailed {
-                cwd,
-                error,
-                resume_id,
-                focus,
-            } => {
-                self.opening = false;
+            BridgeEvent::TabOpenFailed { cwd, error, focus } => {
+                self.pending_opens = self.pending_opens.saturating_sub(1);
+                if !self.sessions.is_empty() {
+                    self.persist_open_tabs();
+                }
                 match error {
                     OpenError::AlreadyOpen { tab } => {
                         self.open_error = None;
-                        if let Some(id) = resume_id {
-                            let session = self.sessions.iter_mut().find(|s| s.tab == tab);
-                            if session.is_none_or(|s| {
-                                if s.session_id.as_deref() == Some(id.0.as_str()) {
-                                    return false;
-                                }
-                                s.switching = true;
-                                true
-                            }) {
-                                self.send_tab_op(tab, Op::ResumeSession { id });
-                            }
-                        }
                         if focus {
                             if self.sessions.iter().any(|s| s.tab == tab) {
                                 self.update(Message::SelectTab(tab))
@@ -3096,11 +3098,6 @@ impl QuackApp {
                 if let Some(url) = outcome.open_url {
                     let _ = bridge::open_external_url(&url);
                 }
-                if let Some((path, session_id)) = outcome.open_worktree
-                    && let Some(handle) = &self.bridge
-                {
-                    handle.open_folder(PathBuf::from(path), Resume::Id(session_id), true);
-                }
                 if let Some(title) = outcome.attention
                     && (!is_active || !self.window_focused)
                     && let Some(session) = self.sessions.iter().find(|s| s.tab == tab)
@@ -3240,14 +3237,9 @@ impl QuackApp {
 
     fn open_launch_targets(&mut self, targets: Vec<LaunchTarget>) {
         if let Some(handle) = &self.bridge {
-            self.opening |= !targets.is_empty();
+            self.pending_opens += targets.len();
             for target in targets {
-                let resume = match target.resume {
-                    Some(id) => Resume::Id(id),
-                    None if target.continue_latest => Resume::Latest,
-                    None => Resume::New,
-                };
-                handle.open_folder(PathBuf::from(target.path), resume, target.focus);
+                handle.open_launch_target(target);
             }
         }
     }
@@ -4557,6 +4549,36 @@ mod tests {
             },
         })));
         app
+    }
+
+    #[test]
+    fn new_job_opens_a_tab_without_switching_the_running_job() {
+        let mut app = app_with_ready_session();
+        send_event(&mut app, Event::TurnStarted { turn: TurnId(1) });
+        send_event(
+            &mut app,
+            Event::ApprovalRequest {
+                call_id: CallId::from("pending"),
+                request: ApprovalRequest::Tool {
+                    name: "shell".into(),
+                    arguments: "ls".into(),
+                },
+                always: vec![],
+            },
+        );
+        let _ = app.update(Message::NewJob);
+        assert_eq!(app.pending_opens, 1);
+        let _ = app.update(Message::Bridge(BridgeEvent::TabOpened {
+            tab: 2,
+            cwd: "/tmp/demo".into(),
+            focus: true,
+        }));
+        assert_eq!(app.active_tab, Some(2));
+        let first = &app.sessions[0];
+        assert!(first.is_busy());
+        assert!(first.awaiting_decision());
+        assert!(!first.switching);
+        assert_eq!(first.session_id.as_deref(), Some("s1"));
     }
 
     #[test]

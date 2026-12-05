@@ -39,7 +39,7 @@ pub use env::memory_dirs;
 pub use mcp::oauth_client as mcp_oauth_client;
 pub use session::{
     Resume, append_history, history_path, list_sessions, load_history, prune_sessions,
-    sessions_dirs,
+    resolve_resume_id, sessions_dirs,
 };
 
 pub use quack_protocol as protocol;
