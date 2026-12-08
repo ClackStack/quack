@@ -333,11 +333,11 @@ impl TurnCtx {
 
     /// Add to history and the session log together, so the log is the source of truth.
     fn push(&self, history: &mut Vec<Message>, m: Message) {
-        self.push_message(history, m, false);
+        self.push_message(history, m, session::PlanRecord::None);
     }
 
-    fn push_message(&self, history: &mut Vec<Message>, m: Message, plan_submitted: bool) {
-        session::record_message(self.log.as_ref(), &m, plan_submitted);
+    fn push_message(&self, history: &mut Vec<Message>, m: Message, plan: session::PlanRecord) {
+        session::record_message(self.log.as_ref(), &m, plan);
         history.push(m);
         if !crate::secrets::should_skip_guard(&self.network, self.setup.provider.base_url())
             && let Ok(mut guard) = self.egress_guard.lock()
@@ -1092,7 +1092,20 @@ pub(crate) async fn run(ctx: TurnCtx, mut history: Vec<Message>, prompt: Prompt)
                 }
                 _ => None,
             };
-            ctx.push_message(&mut history, msg, proposed_plan.is_some());
+            let (plan_record, display_rewrite) = if let Some(text) = proposed_plan {
+                (session::PlanRecord::Submitted, Some(text))
+            } else if steer.is_none()
+                && let Message::Assistant {
+                    content, sealed, ..
+                } = &msg
+                && let Some(text) = crate::plan_reply::strip_markup(content, sealed.as_ref())
+            {
+                (session::PlanRecord::Markup, Some(text))
+            } else {
+                (session::PlanRecord::None, None)
+            };
+            let submitted = plan_record == session::PlanRecord::Submitted;
+            ctx.push_message(&mut history, msg, plan_record);
             completed_steps += 1;
             if !reported {
                 // Servers that do not report usage still get a live context figure.
@@ -1109,11 +1122,16 @@ pub(crate) async fn run(ctx: TurnCtx, mut history: Vec<Message>, prompt: Prompt)
                         message: "the model returned an empty response".into(),
                     });
                 }
-                if let Some(text) = proposed_plan {
+                if let Some(text) = display_rewrite {
                     ctx.emit(Event::AssistantRewrite { text });
+                }
+                if submitted {
                     ctx.emit(Event::PlanSubmitted { turn: ctx.turn });
                 }
                 break 'steps StepEnd::Done;
+            }
+            if let Some(text) = display_rewrite {
+                ctx.emit(Event::AssistantRewrite { text });
             }
             // Move the calls out of the history entry rather than cloning them: the
             // arguments hold whole file contents for write/edit calls. They are put

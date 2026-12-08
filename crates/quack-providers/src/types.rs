@@ -122,14 +122,11 @@ pub struct Sealed {
 }
 
 impl Sealed {
-    /// Locate the final answer in the streamed text when Responses preserved message phases.
-    /// An empty range means the response ended with only commentary; `None` means there is
-    /// no usable phase layout. Check the whole layout before using its byte offsets.
-    pub fn final_answer_range(&self, content: &str) -> Option<std::ops::Range<usize>> {
+    /// Locate the byte range of each message item in `content` when the sealed layout
+    /// matches the streamed text verbatim.
+    pub fn message_ranges(&self, content: &str) -> Option<Vec<std::ops::Range<usize>>> {
         let mut remaining = content;
-        let mut answer = None;
-        let mut unlabelled_answer = None;
-        let mut commentary = false;
+        let mut ranges = Vec::new();
         for item in &self.items {
             if item["type"] != "message" {
                 continue;
@@ -137,18 +134,48 @@ impl Sealed {
             let start = content.len() - remaining.len();
             remaining = remaining.strip_prefix(item["text"].as_str()?)?;
             let end = content.len() - remaining.len();
-            match item["phase"].as_str() {
-                Some("final_answer") => answer = Some(start..end),
-                Some("commentary") => {
-                    commentary = true;
-                    unlabelled_answer = None;
-                }
-                _ if commentary => unlabelled_answer = Some(start..end),
-                _ => {}
-            }
+            ranges.push(start..end);
         }
         if !remaining.is_empty() {
             return None;
+        }
+        Some(ranges)
+    }
+
+    /// Locate the final answer in the streamed text when Responses preserved message phases.
+    /// An empty range means the response ended with only commentary; `None` means there is
+    /// no usable phase layout. Check the whole layout before using its byte offsets.
+    pub fn final_answer_range(&self, content: &str) -> Option<std::ops::Range<usize>> {
+        let ranges = self.message_ranges(content)?;
+        let mut answer: Option<std::ops::Range<usize>> = None;
+        let mut unlabelled_answer: Option<std::ops::Range<usize>> = None;
+        let mut commentary = false;
+        for (item, range) in self
+            .items
+            .iter()
+            .filter(|item| item["type"] == "message")
+            .zip(ranges)
+        {
+            match item["phase"].as_str() {
+                Some("final_answer") => {
+                    answer = Some(match answer {
+                        Some(prev) if prev.end == range.start => prev.start..range.end,
+                        _ => range,
+                    });
+                }
+                Some("commentary") => {
+                    commentary = true;
+                    answer = None;
+                    unlabelled_answer = None;
+                }
+                _ if commentary => {
+                    unlabelled_answer = Some(match unlabelled_answer {
+                        Some(prev) if prev.end == range.start => prev.start..range.end,
+                        _ => range,
+                    });
+                }
+                _ => {}
+            }
         }
         answer
             .or(unlabelled_answer)
@@ -408,5 +435,25 @@ mod tests {
             json!({ "add_generation_prompt": true })
         );
         assert_eq!(extra["fallbacks"], "default");
+    }
+
+    #[test]
+    fn final_answer_range_merges_consecutive_final_answer_items() {
+        let sealed = Sealed {
+            provider: "openai".into(),
+            model: "gpt-6.1-sol".into(),
+            fingerprint: String::new(),
+            items: vec![
+                json!({ "type": "message", "phase": "commentary", "text": "Checking. " }),
+                json!({ "type": "message", "phase": "final_answer", "text": "Part 1." }),
+                json!({ "type": "message", "phase": "final_answer", "text": " Part 2." }),
+            ],
+        };
+        let content = "Checking. Part 1. Part 2.";
+        assert_eq!(
+            sealed.message_ranges(content),
+            Some(vec![0..10, 10..17, 17..25])
+        );
+        assert_eq!(sealed.final_answer_range(content), Some(10..25));
     }
 }

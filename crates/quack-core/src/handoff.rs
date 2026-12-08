@@ -22,7 +22,7 @@ pub(crate) fn brief(
     let submission_guidance = format!("\n\n{}", crate::plan_reply::GUIDANCE);
     let mut requests = Vec::new();
     let mut answers = Vec::new();
-    let mut summary = "";
+    let mut summary = String::new();
     let mut asks: Vec<&str> = Vec::new();
     for m in segment {
         match m {
@@ -48,7 +48,9 @@ pub(crate) fn brief(
             } => {
                 if !content.trim().is_empty() {
                     summary = crate::plan_reply::submitted(content, sealed.as_ref())
-                        .map_or_else(|| content.trim(), |plan| plan.body);
+                        .map(|plan| plan.body.to_owned())
+                        .or_else(|| crate::plan_reply::strip_markup(content, sealed.as_ref()))
+                        .unwrap_or_else(|| content.trim().to_owned());
                 }
                 asks.extend(
                     tool_calls

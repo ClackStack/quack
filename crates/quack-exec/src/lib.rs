@@ -124,6 +124,9 @@ async fn drive(
                 }
                 text.push_str(&delta);
             }
+            Event::AssistantRewrite { text: rewritten } => {
+                text = rewritten;
+            }
             Event::ToolCallBegin { call } => {
                 if !text.is_empty() && !text.ends_with('\n') {
                     text.push('\n');

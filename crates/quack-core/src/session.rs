@@ -1,7 +1,8 @@
 //! Session persistence: what the engine records, and rebuilding history on resume.
 //!
 //! Record types: `session_start`, `resume`, `message` (one chat message, exactly as sent;
-//! `plan_submitted` identifies live submissions in the replayed transcript),
+//! `plan_submitted` identifies live submissions and `plan_markup` identifies stripped
+//! `<proposed_plan>` display markup in the replayed transcript),
 //! `tool` (UI summary of a tool call, with `detail` when the tool returned one), `usage` (with
 //! `cost` when priced), `agent_usage` (the
 //! same for a sub-agent's request, for `/stats`), `prune` (tool results replaced),
@@ -369,18 +370,31 @@ pub(crate) fn replay(records: &[Record]) -> Replayed {
                             });
                         }
                         if !content.trim().is_empty() {
-                            let plan = if r.data.get("plan_submitted").and_then(|v| v.as_bool())
+                            let plan_text = if r
+                                .data
+                                .get("plan_submitted")
+                                .and_then(|v| v.as_bool())
                                 == Some(true)
                             {
                                 crate::plan_reply::submitted(content, sealed.as_ref())
                                     .or_else(|| crate::plan_reply::submitted(content, None))
+                                    .map(|plan| plan.display())
+                                    .or_else(|| {
+                                        crate::plan_reply::strip_markup(content, sealed.as_ref())
+                                    })
+                            } else if r.data.get("plan_markup").and_then(|v| v.as_bool())
+                                == Some(true)
+                            {
+                                crate::plan_reply::strip_markup(content, sealed.as_ref())
+                                    .or_else(|| crate::plan_reply::strip_markup(content, None))
                             } else if tool_calls.is_empty() {
                                 crate::plan_reply::historical(content, sealed.as_ref())
+                                    .map(|plan| plan.display())
                             } else {
                                 None
                             };
                             items.push(ReplayItem::Assistant {
-                                text: plan.map_or_else(|| content.clone(), |plan| plan.display()),
+                                text: plan_text.unwrap_or_else(|| content.clone()),
                             });
                         }
                     }
@@ -623,11 +637,18 @@ pub(crate) fn record(log: Option<&SharedLog>, kind: &str, payload: serde_json::V
     }
 }
 
-pub(crate) fn record_message(log: Option<&SharedLog>, m: &Message, plan_submitted: bool) {
-    let data = if plan_submitted {
-        json!({ "message": m, "plan_submitted": true })
-    } else {
-        json!({ "message": m })
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PlanRecord {
+    None,
+    Submitted,
+    Markup,
+}
+
+pub(crate) fn record_message(log: Option<&SharedLog>, m: &Message, plan: PlanRecord) {
+    let data = match plan {
+        PlanRecord::None => json!({ "message": m }),
+        PlanRecord::Submitted => json!({ "message": m, "plan_submitted": true }),
+        PlanRecord::Markup => json!({ "message": m, "plan_markup": true }),
     };
     record(log, "message", data);
 }

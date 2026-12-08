@@ -42,6 +42,69 @@ pub(crate) fn submitted<'a>(text: &'a str, sealed: Option<&Sealed>) -> Option<Su
     submitted_in(text, answer_range(text, sealed))
 }
 
+/// Strip complete non-empty `<proposed_plan>...</proposed_plan>` markup outside Markdown code
+/// and blockquotes for display, without treating the reply as a Plan-mode submission.
+pub(crate) fn strip_markup(text: &str, sealed: Option<&Sealed>) -> Option<String> {
+    if !text.contains(OPEN) {
+        return None;
+    }
+    let mut blocks = Vec::new();
+    let mut scan_range = |range: Range<usize>| {
+        let mut outer: Option<(usize, usize)> = None;
+        let mut depth = 0usize;
+        for tag in scan_tags(text, range) {
+            match tag.kind {
+                TagKind::Open => {
+                    if depth == 0 {
+                        outer = Some((tag.start, tag.end));
+                    }
+                    depth += 1;
+                }
+                TagKind::Close => {
+                    if depth == 0 {
+                        continue;
+                    }
+                    depth -= 1;
+                    if depth == 0
+                        && let Some((open_start, open_end)) = outer.take()
+                        && !text[open_end..tag.start].trim().is_empty()
+                    {
+                        blocks.push((open_start, open_end, tag.start, tag.end));
+                    }
+                }
+            }
+        }
+    };
+    if let Some(ranges) = sealed.and_then(|s| s.message_ranges(text)) {
+        for range in ranges {
+            scan_range(range);
+        }
+    } else {
+        scan_range(0..text.len());
+    }
+    if blocks.is_empty() {
+        return None;
+    }
+    let mut parts: Vec<&str> = Vec::new();
+    let mut cursor = 0;
+    for (open_start, open_end, close_start, close_end) in blocks {
+        let before = text[cursor..open_start].trim();
+        if !before.is_empty() {
+            parts.push(before);
+        }
+        let body = text[open_end..close_start].trim();
+        if !body.is_empty() {
+            parts.push(body);
+        }
+        cursor = close_end;
+    }
+    let after = text[cursor..].trim();
+    if !after.is_empty() {
+        parts.push(after);
+    }
+    Some(parts.join("\n\n"))
+}
+
 /// Older logs may not say whether a reply was submitted. Treat an outer pair of tags
 /// on their own lines as display markup only, not as evidence of a submission.
 pub(crate) fn historical<'a>(text: &'a str, sealed: Option<&Sealed>) -> Option<Submission<'a>> {
@@ -69,12 +132,54 @@ fn answer_range(text: &str, sealed: Option<&Sealed>) -> Range<usize> {
         .unwrap_or(0..text.len())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TagKind {
+    Open,
+    Close,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Tag {
+    kind: TagKind,
+    start: usize,
+    end: usize,
+}
+
 fn submitted_in(text: &str, range: Range<usize>) -> Option<Submission<'_>> {
+    let tags = scan_tags(text, range);
+    let [
+        Tag {
+            kind: TagKind::Open,
+            start: before,
+            end: body_start,
+        },
+        Tag {
+            kind: TagKind::Close,
+            start: body_end,
+            end: after,
+        },
+    ] = tags.as_slice()
+    else {
+        return None;
+    };
+    let body = text[*body_start..*body_end].trim();
+    if body.is_empty() {
+        return None;
+    }
+    Some(Submission {
+        body,
+        before: text[..*before].trim(),
+        after: text[*after..].trim(),
+    })
+}
+
+fn scan_tags(text: &str, range: Range<usize>) -> Vec<Tag> {
+    let range_end = range.end;
     let mut offset = range.start;
-    let mut opening = None;
-    let mut plan = None;
-    let mut fence = None;
-    let mut inline_ticks = 0;
+    let mut tags = Vec::new();
+    let mut depth = 0usize;
+    let mut fence: Option<(char, usize)> = None;
+    let mut inline_ticks = 0usize;
     for raw in text[range].split_inclusive('\n') {
         let start = offset;
         offset += raw.len();
@@ -96,7 +201,10 @@ fn submitted_in(text: &str, range: Range<usize>) -> Option<Submission<'_>> {
                     fence = None;
                     continue;
                 }
-                None if len >= 3 && (marker != '`' || !rest.contains('`')) => {
+                None if len >= 3
+                    && (marker != '`' || !rest.contains('`'))
+                    && (depth == 0 || has_closing_fence(&text[offset..range_end], marker, len)) =>
+                {
                     fence = Some((marker, len));
                     inline_ticks = 0;
                 }
@@ -106,28 +214,83 @@ fn submitted_in(text: &str, range: Range<usize>) -> Option<Submission<'_>> {
         if fence.is_some() {
             continue;
         }
-        for (at, marker) in markers(line, &mut inline_ticks) {
-            let start = start + indent + at;
-            let end = start + marker.len();
-            match marker {
-                OPEN if opening.is_none() && plan.is_none() => opening = Some((start, end)),
-                CLOSE if plan.is_none() => {
-                    let (before, body_start) = opening.take()?;
-                    let body = text[body_start..start].trim();
-                    if body.is_empty() {
-                        return None;
-                    }
-                    plan = Some(Submission {
-                        body,
-                        before: text[..before].trim(),
-                        after: text[end..].trim(),
-                    });
-                }
-                _ => return None,
+        let paragraph_tail = &text[offset..range_end];
+        for (at, kind, len) in markers(line, &mut inline_ticks, paragraph_tail) {
+            let tag_start = start + indent + at;
+            let tag_end = tag_start + len;
+            match kind {
+                TagKind::Open => depth += 1,
+                TagKind::Close => depth = depth.saturating_sub(1),
+            }
+            tags.push(Tag {
+                kind,
+                start: tag_start,
+                end: tag_end,
+            });
+        }
+    }
+    tags
+}
+
+fn has_closing_fence(tail: &str, kind: char, width: usize) -> bool {
+    for raw in tail.split_inclusive('\n') {
+        let line = raw.trim_start_matches(' ');
+        let indent = raw.len() - line.len();
+        let line = line.trim_end();
+        if indent > 3 || line.starts_with(['\t', '>']) {
+            continue;
+        }
+        if let Some(marker) = line.chars().next()
+            && marker == kind
+        {
+            let rest = line.trim_start_matches(marker);
+            if line.len() - rest.len() >= width && rest.is_empty() {
+                return true;
             }
         }
     }
-    plan
+    false
+}
+
+fn has_closing_ticks(line_rest: &str, paragraph_tail: &str, width: usize) -> bool {
+    if contains_tick_run(line_rest, width) {
+        return true;
+    }
+    for raw in paragraph_tail.split_inclusive('\n') {
+        let trimmed = raw.trim_start_matches(' ');
+        let indent = raw.len() - trimmed.len();
+        let line = trimmed.trim_end();
+        if line.is_empty() {
+            break;
+        }
+        if indent <= 3 {
+            if line.starts_with('>') {
+                break;
+            }
+            if let Some(marker @ ('`' | '~')) = line.chars().next() {
+                let rest = line.trim_start_matches(marker);
+                let len = line.len() - rest.len();
+                if len >= 3 && (marker != '`' || !rest.contains('`')) {
+                    break;
+                }
+            }
+        }
+        if contains_tick_run(raw, width) {
+            return true;
+        }
+    }
+    false
+}
+
+fn contains_tick_run(mut s: &str, width: usize) -> bool {
+    while let Some(at) = s.find('`') {
+        let tail = &s[at..];
+        s = tail.trim_start_matches('`');
+        if tail.len() - s.len() == width {
+            return true;
+        }
+    }
+    false
 }
 
 // Tags can touch the plan or a preceding commentary message. Ignore literal examples
@@ -135,7 +298,8 @@ fn submitted_in(text: &str, range: Range<usize>) -> Option<Submission<'_>> {
 fn markers<'a>(
     line: &'a str,
     inline_ticks: &'a mut usize,
-) -> impl Iterator<Item = (usize, &'static str)> + 'a {
+    paragraph_tail: &'a str,
+) -> impl Iterator<Item = (usize, TagKind, usize)> + 'a {
     let mut rest = line;
     std::iter::from_fn(move || {
         while let Some(at) = rest.find(['<', '`']) {
@@ -152,18 +316,22 @@ fn markers<'a>(
                 let width = tail.len() - rest.len();
                 if *inline_ticks == width {
                     *inline_ticks = 0;
-                } else if *inline_ticks == 0 && !escaped {
+                } else if *inline_ticks == 0
+                    && !escaped
+                    && has_closing_ticks(rest, paragraph_tail, width)
+                {
                     *inline_ticks = width;
                 }
             } else {
                 rest = &tail[1..];
                 if *inline_ticks == 0
                     && !escaped
-                    && let Some(marker) =
-                        [OPEN, CLOSE].into_iter().find(|tag| tail.starts_with(tag))
+                    && let Some((kind, len)) = [(OPEN, TagKind::Open), (CLOSE, TagKind::Close)]
+                        .into_iter()
+                        .find_map(|(tag, kind)| tail.starts_with(tag).then_some((kind, tag.len())))
                 {
-                    rest = &tail[marker.len()..];
-                    return Some((start, marker));
+                    rest = &tail[len..];
+                    return Some((start, kind, len));
                 }
             }
         }
@@ -312,5 +480,36 @@ mod tests {
         assert!(super::submitted(draft, Some(&layout)).is_none());
         let plan = super::historical(draft, Some(&layout)).expect("standalone display markup");
         assert_eq!(plan.body, "Update the docs.");
+    }
+
+    #[test]
+    fn unmatched_backtick_or_unclosed_inner_fence_does_not_hide_closing_tag() {
+        let with_dangling_tick = "<proposed_plan>\n1. Update `src/lib.rs\n</proposed_plan>";
+        let plan = submitted(with_dangling_tick).expect("dangling backtick is literal");
+        assert_eq!(plan.body, "1. Update `src/lib.rs");
+
+        let with_unclosed_fence = "<proposed_plan>\n1. Add:\n```rust\nfn x() {}\n</proposed_plan>";
+        let plan = submitted(with_unclosed_fence).expect("unclosed inner fence does not swallow");
+        assert_eq!(plan.body, "1. Add:\n```rust\nfn x() {}");
+    }
+
+    #[test]
+    fn strip_markup_cleans_commentary_and_multiple_blocks_without_touching_code_examples() {
+        let commentary = "I checked `docs.";
+        let draft = "<proposed_plan>\n1. Edit.\n</proposed_plan>";
+        let answer = "<proposed_plan>\n2. Test.\n</proposed_plan>";
+        let layout = sealed(vec![
+            json!({"type":"message", "phase":"commentary", "text":commentary}),
+            json!({"type":"message", "phase":"commentary", "text":draft}),
+            json!({"type":"message", "phase":"final_answer", "text":answer}),
+        ]);
+        let combined = format!("{commentary}{draft}{answer}");
+        assert_eq!(
+            super::strip_markup(&combined, Some(&layout)).as_deref(),
+            Some("I checked `docs.\n\n1. Edit.\n\n2. Test.")
+        );
+
+        let example = "Example:\n```xml\n<proposed_plan>\nExample\n</proposed_plan>\n```";
+        assert_eq!(super::strip_markup(example, None), None);
     }
 }

@@ -747,3 +747,53 @@ async fn plan_mode_shell_denial_lists_only_profiles_read_only_tools() {
     assert!(!second.contains("list_dir"), "{second}");
     engine.shutdown().await;
 }
+
+#[tokio::test]
+async fn edit_mode_and_commentary_plan_tags_strip_xml_without_submitting() {
+    let server = MockServer::start().await;
+    let raw = "Here is a plan:\n\n<proposed_plan>\n1. Update `src/lib.rs\n2. Run tests.\n</proposed_plan>\n\nWant me to apply it?";
+    let display = "Here is a plan:\n\n1. Update `src/lib.rs\n2. Run tests.\n\nWant me to apply it?";
+    Mock::given(method("POST"))
+        .respond_with(sse_text(raw))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .respond_with(sse_text("Applied."))
+        .mount(&server)
+        .await;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let spawn = |resume| {
+        let mut loaded = common::workspace_in(tmp.path(), &server.uri(), r#"["tiny"]"#, "", None);
+        loaded.settings.permissions.work_mode = WorkMode::Edit;
+        Engine::spawn_with(Arc::new(loaded), resume)
+    };
+    let mut engine = spawn(Resume::New);
+    let events = turn(&mut engine, "Outline a refactor first.").await;
+    assert!(
+        !events.iter().any(is_submission),
+        "Edit mode must not open the Plan-mode review bar"
+    );
+    assert!(events.iter().any(|e| matches!(
+        e, Event::AssistantRewrite { text } if text == display
+    )));
+    engine.shutdown().await;
+
+    let mut resumed = spawn(Resume::Latest);
+    let events = turn(&mut resumed, "Go ahead.").await;
+    assert!(events.iter().any(|e| matches!(e, Event::SessionResumed { items, .. }
+        if items.iter().any(|item| matches!(item, ReplayItem::Assistant { text } if text == display))
+    )));
+    let requests = bodies(&server).await;
+    let followup: serde_json::Value = serde_json::from_str(&requests[1]).expect("followup request");
+    assert!(
+        followup["messages"]
+            .as_array()
+            .expect("messages")
+            .iter()
+            .any(|m| m["role"] == "assistant" && m["content"] == raw),
+        "provider history keeps the raw reply: {followup}"
+    );
+    resumed.shutdown().await;
+}
