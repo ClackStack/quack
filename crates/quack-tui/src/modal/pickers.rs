@@ -414,7 +414,7 @@ pub(crate) fn model_defaults(
             roles.default_locked,
             roles.default,
             &format!("Save as the main default model (`model.default`) in {target}."),
-            "Used when starting new sessions.",
+            "Used for new sessions, and right away if this session has no activity yet.",
         ),
         build_choice(
             "Small (helper model)",

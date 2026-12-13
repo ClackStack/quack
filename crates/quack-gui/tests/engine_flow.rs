@@ -214,6 +214,151 @@ async fn typed_ops_approval_and_diff_flow_through_session_state() {
     registry.close_all().await;
 }
 
+#[tokio::test]
+async fn changing_default_large_model_updates_active_model_only_for_fresh_tab() {
+    use quack_protocol::WriteScope;
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(sse_raw(&[
+            serde_json::json!({"choices":[{"delta":{"content":"Ready."},"finish_reason":"stop"}]})
+                .to_string(),
+        ]))
+        .mount(&server)
+        .await;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let loaded = isolated_workspace(
+        tmp.path(),
+        "mock",
+        &format!(
+            "base_url = \"{}/v1\"\nmodels = [\"small\", \"big\"]\n",
+            server.uri()
+        ),
+    );
+    std::fs::write(
+        loaded.dirs.user_config.join("config.toml"),
+        "[model]\ndefault = \"mock/small\"\n",
+    )
+    .expect("write user config");
+    let loaded = loaded.reload().expect("reload with default");
+    let ws = loaded.dirs.workspace_root.clone();
+    let loader: Loader = Arc::new(move |_| Ok(loaded.clone()));
+    let registry = Registry::with_parts(loader, tmp.path().join("gui"));
+    let client = registry.connect().await.expect("connect");
+
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let sink: Arc<dyn Sink> = Arc::new(move |m| {
+        let _ = tx.send(m);
+    });
+    let tab = registry
+        .open_for(client, ws.clone(), Resume::New, sink)
+        .await
+        .expect("open workspace");
+    let mut session = SessionState::new(tab, ws.display().to_string());
+
+    loop {
+        let msg = next_msg(&mut rx).await;
+        let done = matches!(
+            &msg.payload,
+            Payload::Event { event } if matches!(**event, Event::StartupComplete)
+        );
+        session.apply_payload(msg.payload);
+        if done {
+            break;
+        }
+    }
+    assert_eq!(session.current_model.as_deref(), Some("mock/small"));
+
+    // Fresh tab: changing the default large model switches the active model too.
+    registry
+        .send_typed_op_for(
+            client,
+            tab,
+            Op::SaveSetting {
+                key: "model.default".into(),
+                value: "\"mock/big\"".into(),
+                scope: WriteScope::User,
+            },
+        )
+        .await
+        .expect("save default on fresh tab");
+    loop {
+        let msg = next_msg(&mut rx).await;
+        session.apply_payload(msg.payload);
+        if session.current_model.as_deref() == Some("mock/big")
+            && session
+                .info
+                .as_ref()
+                .and_then(|i| i.default_model.as_deref())
+                == Some("mock/big")
+        {
+            break;
+        }
+    }
+
+    // Run a turn so the tab now has activity.
+    registry
+        .send_typed_op_for(
+            client,
+            tab,
+            Op::UserTurn {
+                items: vec![InputItem::text("hello")],
+                overrides: TurnOverrides::default(),
+            },
+        )
+        .await
+        .expect("submit turn");
+    loop {
+        let msg = next_msg(&mut rx).await;
+        let done = matches!(
+            &msg.payload,
+            Payload::Event { event } if matches!(**event, Event::TurnComplete { .. })
+        );
+        session.apply_payload(msg.payload);
+        if done {
+            break;
+        }
+    }
+
+    // Active tab: changing the default large model updates `default_model` but keeps `current_model`.
+    registry
+        .send_typed_op_for(
+            client,
+            tab,
+            Op::SaveSetting {
+                key: "model.default".into(),
+                value: "\"mock/small\"".into(),
+                scope: WriteScope::User,
+            },
+        )
+        .await
+        .expect("save default on active tab");
+    loop {
+        let msg = next_msg(&mut rx).await;
+        let saved = matches!(
+            &msg.payload,
+            Payload::Event { event }
+                if matches!(&**event, Event::SettingSaved { key, .. } if key == "model.default")
+        );
+        session.apply_payload(msg.payload);
+        if saved {
+            break;
+        }
+    }
+    assert_eq!(
+        session
+            .info
+            .as_ref()
+            .and_then(|i| i.default_model.as_deref()),
+        Some("mock/small")
+    );
+    assert_eq!(session.current_model.as_deref(), Some("mock/big"));
+
+    registry.close_all().await;
+}
+
 #[cfg(feature = "auth-chatgpt")]
 #[tokio::test]
 async fn chatgpt_sol_final_plan_opens_gui_review_and_can_be_accepted() {

@@ -76,7 +76,14 @@ impl Engine {
         });
     }
 
-    pub(super) async fn save_setting(&mut self, key: &str, value: &str, scope: &WriteScope) {
+    pub(super) async fn save_setting(
+        &mut self,
+        key: &str,
+        value: &str,
+        scope: &WriteScope,
+        done: &mpsc::Sender<(TurnId, Vec<Message>)>,
+        reload: &mpsc::Sender<Reload>,
+    ) {
         let layer = match scope {
             WriteScope::User => LayerKind::User,
             WriteScope::Project => LayerKind::Project,
@@ -99,12 +106,17 @@ impl Engine {
         match outcome {
             Ok((updated, path, note)) => {
                 self.replace_config(Arc::new(updated));
+                let overridden = note.is_some();
                 self.emit(Event::SettingSaved {
                     key: key.to_owned(),
                     value: value.to_owned(),
                     path: path.display().to_string(),
                     note,
                 });
+                if key == "model.default" && !overridden {
+                    self.queued.push_back(Queued::AdoptDefaultModel(*scope));
+                    self.next_queued(done, reload).await;
+                }
             }
             Err(message) => self.emit(Event::Error {
                 error: EngineError {
@@ -113,6 +125,72 @@ impl Engine {
                 },
             }),
         }
+    }
+
+    /// Whether this session has any recorded or in-flight conversation activity.
+    pub(super) fn has_session_activity(&self) -> bool {
+        self.turns > 0
+            || self.log.is_some()
+            || self.running.is_some()
+            || self.resume != Resume::New
+            || self
+                .convo
+                .as_ref()
+                .is_some_and(|c| c.history.as_ref().is_none_or(|h| !h.is_empty()))
+            || self
+                .suspended_history
+                .as_ref()
+                .is_some_and(|h| !h.is_empty())
+    }
+
+    /// When a new session has no activity yet, adopt the effective `model.default` as the
+    /// active model (or as the saved editor model while a separate planner is active).
+    pub(super) fn adopt_default_model(&mut self, scope: WriteScope) {
+        if self.has_session_activity() {
+            return;
+        }
+        let wanted = self.config.settings.model.default.trim().to_owned();
+        let Some((provider, model)) = wanted
+            .split_once('/')
+            .filter(|(p, m)| !p.is_empty() && !m.is_empty())
+        else {
+            return;
+        };
+        let remember = scope == WriteScope::User;
+        if let Some(c) = &mut self.convo {
+            if let Some(editor) = &c.editor {
+                if matches_setup(editor, provider, model) {
+                    return;
+                }
+                if matches_setup(&c.setup, provider, model) {
+                    c.editor = None;
+                    if remember && self.config.settings.model.remember_last {
+                        let _ = quack_config::save_last_model(
+                            &self.config.dirs.user_data,
+                            &c.setup.model_ref,
+                        );
+                    }
+                    return;
+                }
+                self.switch_to(
+                    Role::Editor { remember },
+                    provider.to_owned(),
+                    model.to_owned(),
+                );
+                return;
+            }
+            if matches_setup(&c.setup, provider, model) {
+                return;
+            }
+        }
+        self.switch_to(
+            Role::Session {
+                remember,
+                soft_error: true,
+            },
+            provider.to_owned(),
+            model.to_owned(),
+        );
     }
 
     /// `/setup`: write the provider file, then switch to the model like `/models` does.
@@ -155,7 +233,14 @@ impl Engine {
             Ok(None) => {}
             Err(e) => self.warn(format!("cannot save the default model: {e}")),
         }
-        self.switch_to(Role::Session, added.id, model);
+        self.switch_to(
+            Role::Session {
+                remember: true,
+                soft_error: false,
+            },
+            added.id,
+            model,
+        );
     }
 
     /// `/setup`'s key and URL steps: write the provider in the background, then list its
@@ -213,18 +298,27 @@ impl Engine {
         });
     }
 
-    /// Build the setup for `provider/model` in the background; `on_switched` (or
-    /// `on_planner`) gets it.
-    pub(super) fn switch_to(&self, role: Role, provider: String, model: String) {
+    /// Build the setup for `provider/model` in the background; `on_switched`,
+    /// `on_editor_switched`, or `on_planner` gets it.
+    pub(super) fn switch_to(&mut self, role: Role, provider: String, model: String) {
+        let seq = if matches!(role, Role::Planner) {
+            0
+        } else {
+            self.model_switch_seq += 1;
+            self.pending_model_switch = Some(self.model_switch_seq);
+            self.model_switch_seq
+        };
         if let Some(done) = self.switch_tx.clone() {
             let config = self.extension_config.clone();
             let tx = self.tx.clone();
             let mcp = self.mcp.clone();
             let lsp = self.lsp.clone();
             tokio::spawn(async move {
-                let r = startup::switch(config, tx, mcp, lsp, provider, model).await;
-                let _ = done.send((role, r)).await;
+                let result = startup::switch(config, tx, mcp, lsp, provider, model).await;
+                let _ = done.send(SwitchDone { role, seq, result }).await;
             });
+        } else if !matches!(role, Role::Planner) {
+            self.pending_model_switch = None;
         }
     }
 
@@ -289,7 +383,14 @@ impl Engine {
             serde_json::Value::String(value)
         ));
         self.replace_config(Arc::new(config));
-        self.switch_to(Role::Session, provider, model);
+        self.switch_to(
+            Role::Session {
+                remember: true,
+                soft_error: false,
+            },
+            provider,
+            model,
+        );
     }
 
     /// Apply this session's selection without changing the prompt or tool surface. A
@@ -375,16 +476,25 @@ impl Engine {
         });
     }
 
-    pub(super) fn on_switched(&mut self, result: Result<Setup, String>) {
+    pub(super) fn on_switched(
+        &mut self,
+        result: Result<Setup, String>,
+        remember: bool,
+        soft_error: bool,
+    ) {
         let mut setup = match result {
             Ok(s) => s,
             Err(e) => {
-                self.emit(Event::Error {
-                    error: EngineError {
-                        kind: EngineErrorKind::Provider,
-                        message: format!("cannot switch model: {e}"),
-                    },
-                });
+                if soft_error {
+                    self.warn(format!("could not switch active model: {e}"));
+                } else {
+                    self.emit(Event::Error {
+                        error: EngineError {
+                            kind: EngineErrorKind::Provider,
+                            message: format!("cannot switch model: {e}"),
+                        },
+                    });
+                }
                 return;
             }
         };
@@ -393,7 +503,8 @@ impl Engine {
         setup.provider.set_ledger(self.ledger.clone());
         self.merge_secret_allowlist();
         self.configure_reasoning(&setup);
-        if self.config.settings.model.remember_last
+        if remember
+            && self.config.settings.model.remember_last
             && let Err(e) =
                 quack_config::save_last_model(&self.config.dirs.user_data, &setup.model_ref)
         {
@@ -458,6 +569,34 @@ impl Engine {
         });
     }
 
+    pub(super) fn on_editor_switched(&mut self, result: Result<Setup, String>, remember: bool) {
+        let mut setup = match result {
+            Ok(s) => s,
+            Err(e) => {
+                self.warn(format!("could not switch session model: {e}"));
+                return;
+            }
+        };
+        if self.convo.as_ref().is_some_and(|c| c.editor.is_some()) {
+            setup.provider.set_ledger(self.ledger.clone());
+            self.merge_secret_allowlist();
+            if remember
+                && self.config.settings.model.remember_last
+                && let Err(e) =
+                    quack_config::save_last_model(&self.config.dirs.user_data, &setup.model_ref)
+            {
+                self.warn(format!("cannot remember the model for next time: {e}"));
+            }
+            if let Some(c) = &mut self.convo {
+                setup.tool_ctx.plan = c.setup.tool_ctx.plan.clone();
+                c.editor = Some(Arc::new(setup));
+            }
+            return;
+        }
+        // Plan mode ended while the new default model was loading; make it active now.
+        self.on_switched(Ok(setup), remember, true);
+    }
+
     pub(super) fn list_models(&self) {
         let config = self.config.clone();
         let tx = self.tx.clone();
@@ -485,14 +624,21 @@ impl Engine {
     }
 
     pub(super) fn set_model(
-        &self,
+        &mut self,
         provider: quack_protocol::ProviderId,
         model: quack_protocol::ModelId,
     ) {
         if self.running.is_some() {
             self.warn("wait for the current turn to finish before switching models".into());
         } else {
-            self.switch_to(Role::Session, provider.0, model.0);
+            self.switch_to(
+                Role::Session {
+                    remember: true,
+                    soft_error: false,
+                },
+                provider.0,
+                model.0,
+            );
         }
     }
 
@@ -946,6 +1092,12 @@ impl Engine {
             .collect();
         self.emit(Event::LspDiagnostics { items });
     }
+}
+
+/// Whether `setup` already refers to `provider/model` (by raw id or alias).
+fn matches_setup(setup: &Setup, provider: &str, model: &str) -> bool {
+    setup.provider.id == provider
+        && (setup.model.id == model || setup.model.alias.as_deref() == Some(model))
 }
 
 /// Steps of a reload, reported back to the engine loop.

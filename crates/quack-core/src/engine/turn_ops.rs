@@ -13,6 +13,8 @@ impl Engine {
             self.queue_turn(items, submitted, "the config reload");
         } else if self.switching {
             self.queue_turn(items, submitted, "the planner model");
+        } else if self.pending_model_switch.is_some() {
+            self.queue_turn(items, submitted, "the model switch");
         } else if !self.started {
             self.queue_turn(items, submitted, "startup");
         } else if self.running.is_some() {

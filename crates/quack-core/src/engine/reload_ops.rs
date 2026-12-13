@@ -380,10 +380,27 @@ impl Engine {
             }
         };
         self.imports.on_reload();
-        // Keep the session model selection, including while the planner is in use.
-        let keep = self.convo.as_ref().map(|c| {
-            let s = c.editor.as_ref().unwrap_or(&c.setup);
-            (s.provider.id.clone(), s.model.id.clone())
+        // Keep the session model selection, including while the planner is in use, unless
+        // this is a fresh session with no activity yet and `model.default` changed.
+        let default_changed = config.settings.model.default != self.config.settings.model.default
+            && !config.settings.model.default.is_empty();
+        let keep = if default_changed && !self.has_session_activity() {
+            config
+                .settings
+                .model
+                .default
+                .trim()
+                .split_once('/')
+                .filter(|(p, m)| !p.is_empty() && !m.is_empty())
+                .map(|(p, m)| (p.to_owned(), m.to_owned()))
+        } else {
+            None
+        }
+        .or_else(|| {
+            self.convo.as_ref().map(|c| {
+                let s = c.editor.as_ref().unwrap_or(&c.setup);
+                (s.provider.id.clone(), s.model.id.clone())
+            })
         });
         let approval_changed = !self.config.same_project_approval(&config)
             && matches!(

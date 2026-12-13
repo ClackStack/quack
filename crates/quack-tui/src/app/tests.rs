@@ -1099,7 +1099,8 @@ fn models_modal_ctrl_s_saves_default() {
         note: None,
     });
     assert_eq!(app.info.default_model.as_deref(), Some("charm/true"));
-    assert!(matches!(app.transcript.last(), Some(Entry::System(t)) if t.contains("next start")));
+    // Fresh session with no activity yet adopts `model.default` right away.
+    assert!(matches!(app.transcript.last(), Some(Entry::System(t)) if !t.contains("next start")));
 
     // Selecting Small (second item) saves model.small and applies immediately.
     type_str(&mut app, "/models");
@@ -1173,6 +1174,17 @@ fn models_modal_ctrl_s_saves_default() {
             },
         ]
     );
+
+    // Once the session has activity, saving `model.default` takes effect on the next start.
+    app.on_engine(Event::TurnStarted { turn: TurnId(1) });
+    app.on_engine(Event::SettingSaved {
+        key: "model.default".into(),
+        value: "\"charm/flash\"".into(),
+        path: "/u/config.toml".into(),
+        note: None,
+    });
+    assert_eq!(app.info.default_model.as_deref(), Some("charm/flash"));
+    assert!(matches!(app.transcript.last(), Some(Entry::System(t)) if t.contains("next start")));
 }
 
 #[test]

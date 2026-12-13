@@ -969,6 +969,17 @@ impl App {
         }
     }
 
+    fn session_has_activity(&self) -> bool {
+        self.session_saved
+            || self.turn_running
+            || self.queued
+            || self.resuming
+            || self
+                .transcript
+                .iter()
+                .any(|e| matches!(e, Entry::User(_) | Entry::Assistant(_)))
+    }
+
     pub(super) fn on_setting_saved(
         &mut self,
         key: &str,
@@ -1013,7 +1024,14 @@ impl App {
             }
             "model.default" => {
                 self.info.default_model = parsed_model;
-                false
+                !self.session_has_activity()
+                    && note.is_none()
+                    && self
+                        .info
+                        .default_model
+                        .as_deref()
+                        .and_then(|m| m.split_once('/'))
+                        .is_some_and(|(p, m)| !p.is_empty() && !m.is_empty())
             }
             "model.small" => {
                 self.info.small_model = parsed_model;

@@ -149,6 +149,8 @@ enum Queued {
         save: bool,
     },
     ReasoningEffort(Option<String>),
+    /// After saving `model.default`, switch the active model if the session has no activity yet.
+    AdoptDefaultModel(WriteScope),
 }
 
 /// The conversation once a model is ready.
@@ -184,11 +186,27 @@ impl Conversation {
     }
 }
 
-/// Which slot a model switch fills: the session's model, or the planner in plan mode.
+/// Which slot a model switch fills: the session's model, its saved editor model while a
+/// planner is active in plan mode, or the planner itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Role {
-    Session,
+    Session {
+        /// Persist the switched model as `last_model` in `state.toml` when enabled.
+        remember: bool,
+        /// Report failures as a warning instead of an error (used for automatic default adoption).
+        soft_error: bool,
+    },
+    Editor {
+        remember: bool,
+    },
     Planner,
+}
+
+#[derive(Debug)]
+struct SwitchDone {
+    role: Role,
+    seq: u64,
+    result: Result<Setup, String>,
 }
 
 /// Nested instruction tracking for a session: the startup chain, plus any nested file
@@ -224,6 +242,10 @@ pub struct Engine {
     reloading: bool,
     /// The planner's setup is being built; turns wait for it.
     switching: bool,
+    /// Sequence number for session/editor model switches; older completions are ignored.
+    model_switch_seq: u64,
+    /// In-flight session/editor model switch; queued turns and ops wait for it to settle.
+    pending_model_switch: Option<u64>,
     tx: broadcast::Sender<Event>,
     session: SessionInfo,
     reasoning_efforts: BTreeMap<String, String>,
@@ -245,7 +267,7 @@ pub struct Engine {
     /// Title generation deferred until Turn 1 finishes when `model.small` targets a
     /// local loopback server, avoiding concurrent KV-cache eviction mid-turn.
     pending_title: Option<(Arc<Setup>, String)>,
-    switch_tx: Option<mpsc::Sender<(Role, Result<Setup, String>)>>,
+    switch_tx: Option<mpsc::Sender<SwitchDone>>,
     /// A mode set before startup finished, applied once a model is ready.
     pending_mode: Option<PermissionMode>,
     pending_work_mode: Option<WorkMode>,
@@ -350,6 +372,8 @@ impl Engine {
             imports: Default::default(),
             reloading: false,
             switching: false,
+            model_switch_seq: 0,
+            pending_model_switch: None,
             tx: tx.clone(),
             session,
             reasoning_efforts: BTreeMap::new(),
@@ -459,7 +483,7 @@ impl Engine {
             None,
         ));
         let (done_tx, mut done_rx) = mpsc::channel::<(TurnId, Vec<Message>)>(8);
-        let (switch_tx, mut switch_rx) = mpsc::channel::<(Role, Result<Setup, String>)>(2);
+        let (switch_tx, mut switch_rx) = mpsc::channel::<SwitchDone>(8);
         self.switch_tx = Some(switch_tx);
         let (reload_tx, mut reload_rx) = mpsc::channel::<Reload>(2);
 
@@ -476,9 +500,23 @@ impl Engine {
                     crate::checks::background(self.config.clone(), self.tx.clone());
                     self.next_queued(&done_tx, &reload_tx).await;
                 }
-                Some((role, result)) = switch_rx.recv() => {
+                Some(SwitchDone { role, seq, result }) = switch_rx.recv() => {
                     match role {
-                        Role::Session => self.on_switched(result),
+                        Role::Session {
+                            remember,
+                            soft_error,
+                        } => {
+                            if seq == self.model_switch_seq {
+                                self.pending_model_switch = None;
+                                self.on_switched(result, remember, soft_error);
+                            }
+                        }
+                        Role::Editor { remember } => {
+                            if seq == self.model_switch_seq {
+                                self.pending_model_switch = None;
+                                self.on_editor_switched(result, remember);
+                            }
+                        }
                         Role::Planner => self.on_planner(result),
                     }
                     self.next_queued(&done_tx, &reload_tx).await;
@@ -1159,7 +1197,9 @@ impl Engine {
             Op::GetContext => self.context_report(),
             Op::GetStats => self.stats_report(),
             Op::SetTitle { title } => self.set_session_title(title),
-            Op::SaveSetting { key, value, scope } => self.save_setting(&key, &value, &scope).await,
+            Op::SaveSetting { key, value, scope } => {
+                self.save_setting(&key, &value, &scope, done, reload).await
+            }
             Op::ReloadConfig => self.queue_reload(done, reload).await,
             Op::TrustProject { decision } => self.trust_project(decision, done, reload).await,
             Op::ImportCompat { kind, path, save } => {
@@ -1218,7 +1258,12 @@ impl Engine {
         done: &mpsc::Sender<(TurnId, Vec<Message>)>,
         reload: &mpsc::Sender<Reload>,
     ) {
-        while self.started && self.running.is_none() && !self.reloading && !self.switching {
+        while self.started
+            && self.running.is_none()
+            && !self.reloading
+            && !self.switching
+            && self.pending_model_switch.is_none()
+        {
             if let Some(ev) = self.pending_watch.take() {
                 self.apply_watch(ev, reload).await;
                 continue;
@@ -1250,6 +1295,7 @@ impl Engine {
                     self.import_compat(kind, path, save).await
                 }
                 Some(Queued::ReasoningEffort(effort)) => self.set_reasoning_effort(effort),
+                Some(Queued::AdoptDefaultModel(scope)) => self.adopt_default_model(scope),
                 None => break,
             }
         }
