@@ -47,6 +47,15 @@ fn main() -> ExitCode {
     if let Some(p) = &cli.global.profile {
         overrides.push(format!("model.profile={}", toml_string(p)));
     }
+    if let Some(effort) = cli
+        .global
+        .reasoning_effort
+        .as_deref()
+        .map(str::trim)
+        .filter(|e| !e.is_empty())
+    {
+        overrides.push(format!("model.reasoning_effort={}", toml_string(effort)));
+    }
     if let Some(key) = cli
         .global
         .cache_key
@@ -96,6 +105,7 @@ fn main() -> ExitCode {
         (None, Some(prompt)) => Cmd::Exec(cli::ExecArgs {
             prompt,
             output_format: cli::Format::Text,
+            atif: None,
         }),
         (None, None) => Cmd::Tui,
     };
@@ -221,12 +231,27 @@ fn main() -> ExitCode {
                     return code(exit::AGENT_ERROR);
                 }
             };
+            let mut loaded = loaded;
+            // One-shot headless runs default memory off unless explicitly configured.
+            if loaded.origin_of("memory.enabled") == &quack_config::Origin::Default {
+                loaded.settings.memory.enabled = false;
+            }
+            let config = Arc::new(loaded);
+            let atif_path = args.atif;
             block_on(async move {
-                let engine = Engine::spawn_with(Arc::new(loaded), resume);
+                let engine = Engine::spawn_headless(Arc::clone(&config), resume);
                 if plan {
                     engine.submit(plan_op()).await;
                 }
-                quack_exec::run(engine, prompt, args.output_format.into()).await
+                let outcome =
+                    quack_exec::run_with_outcome(engine, prompt, args.output_format.into()).await;
+                if let Some(path) = atif_path
+                    && let Some(sid) = outcome.session_id.as_deref()
+                    && let Err(e) = quack_core::atif::export_session(&config, sid, &path)
+                {
+                    eprintln!("warning: {e}");
+                }
+                outcome.exit_code
             })
         }
     }

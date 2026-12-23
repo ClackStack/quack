@@ -2461,7 +2461,8 @@ async fn execute(
     // `workspace/didChangeWatchedFiles` track files created, modified, or deleted by shell.
     let shell_snapshot = match &subject {
         Subject::Shell(cmd) | Subject::ShellOutsideSandbox(cmd)
-            if !quack_tools::is_read_only_shell(cmd) =>
+            if ctx.pool.config.settings.sessions.checkpoints
+                && !quack_tools::is_read_only_shell(cmd) =>
         {
             let shadow_dir = ctx
                 .checkpoints

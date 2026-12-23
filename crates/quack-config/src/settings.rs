@@ -101,6 +101,10 @@ pub struct ModelSettings {
     /// A profile id for every model this session, e.g. `qwen-code`. Empty: each model's
     /// own `profile` (normally `auto`).
     pub profile: String,
+    /// Reasoning effort override for the active model (e.g. `"none"`, `"low"`, `"medium"`,
+    /// `"high"`, `"xhigh"`). Empty: use the model's default or remembered selection.
+    /// Honored even when a proxied or unlisted model declares no `reasoning.efforts`.
+    pub reasoning_effort: String,
 }
 
 impl Default for ModelSettings {
@@ -111,6 +115,7 @@ impl Default for ModelSettings {
             planner: String::new(),
             remember_last: true,
             profile: String::new(),
+            reasoning_effort: String::new(),
         }
     }
 }
@@ -231,6 +236,10 @@ pub struct ToolSettings {
     /// When running under ACP (`quack acp`) and the editor advertises `terminal` support,
     /// run foreground `shell` commands inside the editor's terminal (`terminal/*`).
     pub acp_client_terminal: bool,
+    /// Leave `shell` jobs started with `background: true` running when the session exits
+    /// instead of killing them on shutdown. Useful for headless tasks that start a daemon
+    /// for an external verifier.
+    pub keep_background_on_exit: bool,
 }
 
 impl Default for ToolSettings {
@@ -243,6 +252,7 @@ impl Default for ToolSettings {
             web_fetch: WebFetchSettings::default(),
             acp_client_fs: false,
             acp_client_terminal: false,
+            keep_background_on_exit: false,
         }
     }
 }
@@ -364,6 +374,9 @@ impl SandboxMode {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct MemorySettings {
+    /// Enable cross-session memory notes and the `memory` tool. In one-shot headless
+    /// `quack exec` runs, memory is disabled unless explicitly enabled here or via `-c`.
+    pub enabled: bool,
     /// Where memory notes live. Empty: `<user data>/memory`.
     pub path: String,
     pub project_scope: MemoryScope,
@@ -379,6 +392,7 @@ pub struct MemorySettings {
 impl Default for MemorySettings {
     fn default() -> Self {
         Self {
+            enabled: true,
             path: String::new(),
             project_scope: MemoryScope::default(),
             writes: MemoryWrites::default(),
@@ -406,13 +420,27 @@ pub enum MemoryScope {
     Repo,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct SessionSettings {
     /// Empty: `<user data>/sessions`.
     pub path: String,
     /// 0 keeps sessions forever.
     pub retention_days: u32,
+    /// Record per-turn file undo checkpoints and shadow-git shell snapshots for `/undo`,
+    /// `/rewind`, and `/diff`. Set `false` in one-shot headless or benchmark runs to skip
+    /// snapshot I/O on large workspaces.
+    pub checkpoints: bool,
+}
+
+impl Default for SessionSettings {
+    fn default() -> Self {
+        Self {
+            path: String::new(),
+            retention_days: 0,
+            checkpoints: true,
+        }
+    }
 }
 
 /// What the pre-egress secret shield does when it finds potential secrets in outbound

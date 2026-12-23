@@ -313,8 +313,10 @@ impl Engine {
             let tx = self.tx.clone();
             let mcp = self.mcp.clone();
             let lsp = self.lsp.clone();
+            let interactive = self.interactive;
             tokio::spawn(async move {
-                let result = startup::switch(config, tx, mcp, lsp, provider, model).await;
+                let result =
+                    startup::switch(config, tx, mcp, lsp, provider, model, interactive).await;
                 let _ = done.send(SwitchDone { role, seq, result }).await;
             });
         } else if !matches!(role, Role::Planner) {
@@ -393,19 +395,25 @@ impl Engine {
         );
     }
 
-    /// Apply this session's selection without changing the prompt or tool surface. A
-    /// model this session has not set falls back to the level remembered from earlier
-    /// runs; anything the model no longer declares is ignored.
+    /// Apply this session's selection without changing the prompt or tool surface.
+    /// Precedence: explicit session switch (`/thinking`) → configured override
+    /// (`[model].reasoning_effort` / `--reasoning-effort` / `QUACK_REASONING_EFFORT`) →
+    /// remembered level from earlier runs → the model's default. A configured override
+    /// works even when a proxied/unlisted model declares no selectable `efforts`.
     pub(super) fn configure_reasoning(&mut self, setup: &Setup) {
         let key = setup.reasoning_key();
         let levels = &setup.model.reasoning.efforts;
         let remembered = quack_config::reasoning_efforts(&self.config.dirs.user_data);
+        let configured = Some(self.config.settings.model.reasoning_effort.trim())
+            .filter(|e| !e.is_empty())
+            .map(str::to_owned);
         let selected = self
             .reasoning_efforts
             .get(&key)
-            .or_else(|| remembered.get(&key))
             .filter(|e| levels.contains(e))
-            .cloned();
+            .cloned()
+            .or(configured)
+            .or_else(|| remembered.get(&key).filter(|e| levels.contains(e)).cloned());
         if let Ok(mut effort) = setup.reasoning_effort.write() {
             *effort = selected;
         }

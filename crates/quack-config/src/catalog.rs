@@ -77,6 +77,38 @@ impl Catalog {
         self.providers.get(provider)?.get(model)
     }
 
+    /// Best-effort context window for `model` when its provider is not in the catalog
+    /// (for example a local gateway or metering proxy). Matches exact model IDs first,
+    /// then case-insensitive trailing `/`-segments, returning the minimum reported
+    /// window across matching providers so compaction stays conservative. Never returns
+    /// prices.
+    pub fn context_window_by_model(&self, model: &str) -> Option<u32> {
+        let exact = self
+            .providers
+            .values()
+            .filter_map(|models| models.get(model)?.context_window)
+            .min();
+        if exact.is_some() {
+            return exact;
+        }
+        let target = model.rsplit('/').next().unwrap_or(model).trim();
+        if target.is_empty() {
+            return None;
+        }
+        self.providers
+            .values()
+            .flat_map(BTreeMap::iter)
+            .filter(|(id, _)| {
+                id.eq_ignore_ascii_case(model)
+                    || id
+                        .rsplit('/')
+                        .next()
+                        .is_some_and(|leaf| leaf.eq_ignore_ascii_case(target))
+            })
+            .filter_map(|(_, facts)| facts.context_window)
+            .min()
+    }
+
     /// Every entry, by catalog provider id and model id.
     pub fn entries(&self) -> impl Iterator<Item = (&str, &str, &ModelFacts)> {
         self.providers
@@ -209,6 +241,15 @@ impl Catalogs {
                 .unwrap_or_default(),
         }
     }
+
+    /// Context-window-only fallback across all catalog providers when a custom or proxied
+    /// provider has no exact catalog match and did not report a window via `/models`.
+    pub fn context_window_fallback(&self, model: &str) -> Option<u32> {
+        [&self.downloaded, &self.bundled]
+            .into_iter()
+            .flatten()
+            .find_map(|c| c.context_window_by_model(model))
+    }
 }
 
 fn read(path: &Path) -> Option<Catalog> {
@@ -317,5 +358,30 @@ mod tests {
             !known("acme", &local),
             "a local server serves its own window"
         );
+    }
+
+    #[test]
+    fn context_window_fallback_matches_across_providers_conservatively() {
+        let feed = r#"{
+            "alpha": { "models": {
+                "org/model-x": { "limit": { "context": 262144 }, "cost": { "input": 1, "output": 2 } }
+            } },
+            "beta": { "models": {
+                "accounts/beta/models/Model-X": { "limit": { "context": 131072 } },
+                "exact-only": { "limit": { "context": 65536 } }
+            } }
+        }"#;
+        let c = Catalogs {
+            bundled: Catalog::parse(feed).ok(),
+            ..Catalogs::default()
+        };
+        assert_eq!(c.context_window_fallback("exact-only"), Some(65536));
+        assert_eq!(c.context_window_fallback("org/model-x"), Some(262144));
+        assert_eq!(
+            c.context_window_fallback("proxy/model-x"),
+            Some(131072),
+            "trailing-segment fallback uses the conservative minimum window"
+        );
+        assert_eq!(c.context_window_fallback("unknown-model"), None);
     }
 }

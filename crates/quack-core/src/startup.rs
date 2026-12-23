@@ -204,6 +204,7 @@ pub(crate) async fn run(
     mcp: Arc<crate::mcp::Mcp>,
     lsp: Arc<quack_lsp::LspManager>,
     keep: Option<(String, String)>,
+    interactive: bool,
 ) -> StartupOutcome {
     let reporter = |subsystem| Reporter {
         tx: tx.clone(),
@@ -236,19 +237,25 @@ pub(crate) async fn run(
     reporter(Subsystem::Tokenizer).send(LoadState::Ready {
         detail: "estimate, corrected by server usage".into(),
     });
-    let store = env::memory_store(&config);
-    let notes = store.list(Scope::Global).len() + store.list(Scope::Project).len();
-    let fill = store.index_fill();
-    reporter(Subsystem::Memory).send(LoadState::Ready {
-        detail: format!(
-            "{notes} note{}{} · {}",
-            if notes == 1 { "" } else { "s" },
-            quack_store::memory::fill_warning(fill)
-                .map(|w| format!(" · {w}"))
-                .unwrap_or_default(),
-            store.project.display()
-        ),
-    });
+    if config.settings.memory.enabled {
+        let store = env::memory_store(&config);
+        let notes = store.list(Scope::Global).len() + store.list(Scope::Project).len();
+        let fill = store.index_fill();
+        reporter(Subsystem::Memory).send(LoadState::Ready {
+            detail: format!(
+                "{notes} note{}{} · {}",
+                if notes == 1 { "" } else { "s" },
+                quack_store::memory::fill_warning(fill)
+                    .map(|w| format!(" · {w}"))
+                    .unwrap_or_default(),
+                store.project.display()
+            ),
+        });
+    } else {
+        reporter(Subsystem::Memory).send(LoadState::Disabled {
+            reason: "disabled".into(),
+        });
+    }
 
     // Instructions (AGENTS.md) are cheap; read them while providers load.
     let instr = reporter(Subsystem::Instructions);
@@ -377,6 +384,7 @@ pub(crate) async fn run(
         },
         &reporter(Subsystem::Profile),
         &tx,
+        interactive,
     )
     .await;
     StartupOutcome {
@@ -396,6 +404,7 @@ pub(crate) async fn switch(
     lsp: Arc<quack_lsp::LspManager>,
     pid: String,
     mid: String,
+    interactive: bool,
 ) -> Result<Setup, String> {
     let reporter = |subsystem| Reporter {
         tx: tx.clone(),
@@ -457,6 +466,7 @@ pub(crate) async fn switch(
         },
         &reporter(Subsystem::Profile),
         &tx,
+        interactive,
     )
     .await
     .ok_or_else(|| "the model profile failed to load".to_owned())
@@ -733,6 +743,9 @@ async fn try_provider(
             .unwrap_or_default();
         let facts = catalogs.facts(pid, &provider.file, &model.id);
         model.context_window = model.context_window.or(facts.context_window);
+        if model.context_window.is_none() && provider.file.catalog.as_deref() != Some("") {
+            model.context_window = catalogs.context_window_fallback(&model.id);
+        }
         model.cost = model.cost.take().or(facts.cost);
         if model.reasoning.efforts.is_empty() {
             model.reasoning.efforts = facts.efforts;
@@ -744,6 +757,7 @@ async fn try_provider(
     Ok((provider, model))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn build_setup(
     config: &Arc<Loaded>,
     provider: Provider,
@@ -758,6 +772,7 @@ async fn build_setup(
     }: Files,
     rep: &Reporter,
     tx: &broadcast::Sender<Event>,
+    interactive: bool,
 ) -> Option<Setup> {
     rep.send(LoadState::Running {
         detail: "loading profiles.d".into(),
@@ -790,6 +805,18 @@ async fn build_setup(
         std::env::var("SHELL").ok().as_deref(),
     );
     let timeout = Duration::from_secs(config.settings.tools.default_timeout_secs.max(1));
+    let effective_mode = config
+        .settings
+        .policy
+        .max_permission_mode
+        .map_or(config.settings.permissions.mode, |cap| {
+            config.settings.permissions.mode.min(cap)
+        });
+    let sandbox = if effective_mode == quack_config::settings::PermissionMode::Yolo {
+        quack_tools::SandboxState::Off
+    } else {
+        crate::sandbox::state(config)
+    };
     let mut tool_ctx = ToolCtx {
         root: root.clone(),
         shell: shell.clone(),
@@ -799,10 +826,14 @@ async fn build_setup(
         on_output: None,
         ask: None,
         reads: Arc::new(ReadTracker::default()),
-        memory: Some(Arc::new(env::memory_store(config))),
+        memory: config
+            .settings
+            .memory
+            .enabled
+            .then(|| Arc::new(env::memory_store(config))),
         skills: Arc::new(found.skills),
         lsp: Some(lsp),
-        sandbox: crate::sandbox::state(config),
+        sandbox,
         plan: Default::default(),
         agents: Arc::new(
             agents
@@ -823,9 +854,12 @@ async fn build_setup(
         grammars: Arc::new(quack_tools::grammar::Grammars::from_layers(
             config.item_layers().iter().map(|(_, d)| d.as_path()),
         )),
-        bg: Arc::default(),
+        bg: Arc::new(quack_shell::BackgroundManager::with_keep_on_exit(
+            config.settings.tools.keep_background_on_exit,
+        )),
         web_fetch: build_web_fetcher(config, &provider),
         client_bridge: None,
+        interactive,
     };
     let registry = Arc::new(Registry::builtin());
     let vars = PromptVars {
@@ -896,10 +930,12 @@ async fn build_setup(
         let ratio = config.settings.context.budget_ratio.clamp(0.1, 1.0);
         (f64::from(c) * ratio) as u32
     });
+    let configured_effort =
+        Some(config.settings.model.reasoning_effort.trim().to_owned()).filter(|e| !e.is_empty());
     Some(Setup {
         provider,
         model,
-        reasoning_effort: std::sync::RwLock::default(),
+        reasoning_effort: std::sync::RwLock::new(configured_effort),
         model_ref,
         profile,
         system,
@@ -1111,6 +1147,8 @@ pub(crate) fn shape(
         .name_of(edit_tool(ctx.edit_format))
         .unwrap_or("write")
         .to_owned();
+    vars.has_ask_user = surface.name_of("ask_user").is_some();
+    vars.has_memory = surface.name_of("memory").is_some();
     Shaped {
         edit_format: ctx.edit_format,
         system: profile.render_system(&vars),

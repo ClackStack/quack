@@ -66,7 +66,7 @@ pub(super) async fn generate(job: Job) -> Result<String, TitleError> {
         let (quiet, _) = broadcast::channel(16);
         let switched = tokio::time::timeout(
             SETUP_TIMEOUT,
-            startup::switch(config, quiet, mcp, lsp, provider, model),
+            startup::switch(config, quiet, mcp, lsp, provider, model, false),
         )
         .await
         .map_err(|_| TitleError::Generation("setting up the model timed out".to_owned()))?

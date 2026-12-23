@@ -440,8 +440,9 @@ impl Engine {
         let mcp = self.mcp.clone();
         let lsp = self.lsp.clone();
         let reload = reload.clone();
+        let interactive = self.interactive;
         tokio::spawn(async move {
-            let outcome = startup::run(config, tx, mcp, lsp, keep).await;
+            let outcome = startup::run(config, tx, mcp, lsp, keep, interactive).await;
             let _ = reload.send(Reload::Ready(Box::new(outcome))).await;
         });
     }

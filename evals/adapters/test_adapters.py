@@ -23,11 +23,36 @@ class AdapterTests(unittest.TestCase):
             (None, "fireworks/accounts/fireworks/models/kimi-k3"),
             ("kimi-k3", "fireworks/accounts/fireworks/models/kimi-k3"),
             ("fireworks_ai/accounts/fireworks/models/kimi-k3", "fireworks/accounts/fireworks/models/kimi-k3"),
+            ("openai/fireworks_ai/accounts/fireworks/models/kimi-k3", "fireworks/accounts/fireworks/models/kimi-k3"),
             ("together_ai/moonshotai/Kimi-K3", "together/moonshotai/Kimi-K3"),
+            ("hf/Qwen/Qwen3-Coder-480B-A35B-Instruct", "huggingface/Qwen/Qwen3-Coder-480B-A35B-Instruct"),
+            ("openai/gpt-6.2-sol", "openai/gpt-6.2-sol"),
             ("charm-hyper/kimi-k3", "charm-hyper/kimi-k3"),
         ]:
             with self.subTest(route=supplied):
                 self.assertEqual(adapter.quack_model(supplied), expected)
+
+    def test_custom_base_url_routes_through_harbor_provider(self):
+        self.assertEqual(
+            adapter.quack_model("openai/Qwen/Qwen3-Coder", base_url="http://127.0.0.1:4000/v1"),
+            "harbor/Qwen/Qwen3-Coder",
+        )
+        toml_text = adapter.render_proxy_provider_toml(
+            "http://127.0.0.1:4000/v1/",
+            "Qwen/Qwen3-Coder",
+            context_window=131072,
+            reasoning_effort="high",
+        )
+        self.assertIn('base_url = "http://127.0.0.1:4000/v1"', toml_text)
+        self.assertIn('api_key = { env = "OPENAI_API_KEY" }', toml_text)
+        self.assertIn("context_window = 131072", toml_text)
+        self.assertIn('reasoning = { effort = "high" }', toml_text)
+
+    def test_proxy_env_does_not_require_named_provider_key(self):
+        with patch.dict(os.environ, {"OPENAI_BASE_URL": "http://proxy.local/v1", "OPENAI_API_KEY": "tok"}, clear=True):
+            env = adapter.quack_env("custom-org/custom-model")
+        self.assertEqual(env["OPENAI_API_KEY"], "tok")
+        self.assertTrue(env["QUACK_CONFIG_DIR"].startswith("/logs/agent/"))
 
     def test_only_the_selected_providers_credential_is_forwarded(self):
         with patch.dict(os.environ, {"FIREWORKS_API_KEY": "test-fireworks", "CHARM_API_KEY": "test-charm"}, clear=True):
@@ -62,13 +87,37 @@ class AdapterTests(unittest.TestCase):
             prompt = root / "prompt"
             prompt.write_text("synthetic task")
             with patch.multiple(adapter, BIN=str(binary), AGENT_LOGS=root / "logs", PROMPT=str(prompt)), patch.dict(os.environ, {}, clear=True):
-                result = subprocess.run(["bash", "-c", adapter.quack_command("kimi-k3")], capture_output=True)
+                result = subprocess.run(
+                    ["bash", "-c", adapter.quack_command("kimi-k3", reasoning_effort="high")],
+                    capture_output=True,
+                )
             self.assertEqual(result.returncode, 7)
             args = args_file.read_text().splitlines()
             self.assertIn('model.small=""', args)
             self.assertIn("agent.max_steps=500", args)
-            self.assertIn("generic", args)
+            self.assertIn("sandbox.mode=off", args)
+            self.assertIn("network.secret_guard=off", args)
+            self.assertIn("sessions.checkpoints=false", args)
+            self.assertIn("tools.keep_background_on_exit=true", args)
+            self.assertIn("tools.default_timeout_secs=300", args)
+            self.assertIn("--reasoning-effort", args)
+            self.assertIn("high", args)
+            self.assertIn("--atif", args)
+            self.assertNotIn("--profile", args, "auto profile lets quack choose validated family profiles")
             self.assertIn("quack exit code: 7", (root / "logs/quack.log").read_text())
+
+    def test_explicit_profile_and_edit_format_override_auto(self):
+        cmd = adapter.quack_command("kimi-k3", profile="generic", edit_format="hashline")
+        self.assertIn("--profile generic", cmd)
+        self.assertIn("tools.edit_format=hashline", cmd)
+
+    def test_install_template_renders_pinned_and_latest_releases(self):
+        pinned = adapter.render_install_script("0.5.0")
+        self.assertIn('version="0.5.0"', pinned)
+        self.assertIn("quack-${target}.tar.gz", pinned)
+        self.assertIn("SHA256SUMS", pinned)
+        latest = adapter.render_install_script()
+        self.assertIn('version=""', latest)
 
     def test_nonpositive_limit_is_rejected(self):
         with patch.dict(os.environ, {"QUACK_EVAL_MAX_STEPS": "0"}):
@@ -187,6 +236,37 @@ class UsageTests(unittest.TestCase):
             spec.loader.exec_module(module)
         self.write([self.call()])
         self.assertEqual(module.extract_usage_details(self.root, "quack")["first_cached"], 40)
+
+    def test_atif_fallback_exports_steps_observations_and_subagent_refs(self):
+        self.write([
+            {"t": "session_start", "ts": "2026-12-22T00:00:00Z", "version": "0.9.0", "model": "harbor/kimi-k3", "profile": "kimi-code", "reasoning_effort": "high"},
+            {"t": "message", "ts": "2026-12-22T00:00:01Z", "message": {"role": "user", "content": "fix it"}},
+            {"t": "request_start", "ts": "2026-12-22T00:00:01Z"},
+            self.call(),
+            {"t": "message", "ts": "2026-12-22T00:00:02Z", "message": {"role": "assistant", "content": "working", "reasoning": "plan", "tool_calls": [{"id": "c1", "name": "task", "arguments": "{\"agent\":\"explore\"}"}]}},
+            {"t": "agent", "ts": "2026-12-22T00:00:02Z", "id": "explore-1", "agent": "explore", "call_id": "c1", "model": "harbor/kimi-k3"},
+            {"t": "message", "ts": "2026-12-22T00:00:03Z", "message": {"role": "tool", "call_id": "c1", "content": "found it"}},
+        ])
+        child = self.log.parent / "agents/explore-1.jsonl"
+        child.parent.mkdir()
+        child.write_text("\n".join(json.dumps(r) for r in [
+            {"t": "session_start", "ts": "2026-12-22T00:00:02Z", "agent": "explore", "model": "harbor/kimi-k3"},
+            {"t": "message", "ts": "2026-12-22T00:00:02Z", "message": {"role": "user", "content": "search"}},
+            {"t": "message", "ts": "2026-12-22T00:00:03Z", "message": {"role": "assistant", "content": "done"}},
+        ]) + "\n")
+        out = adapter.ensure_atif_trajectory(self.root)
+        self.assertIsNotNone(out)
+        doc = json.loads(out.read_text())
+        self.assertEqual(doc["schema_version"], "ATIF-v1.6")
+        self.assertEqual(doc["agent"]["name"], "quack")
+        self.assertEqual(doc["agent"]["extra"]["reasoning_effort"], "high")
+        self.assertEqual(doc["steps"][1]["tool_calls"][0]["tool_call_id"], "c1")
+        obs = doc["steps"][1]["observation"]["results"][0]
+        self.assertEqual(obs["source_call_id"], "c1")
+        self.assertEqual(obs["subagent_trajectory_ref"][0]["trajectory_path"], "trajectory.subagent-explore-1.json")
+        self.assertTrue((self.root / "trajectory.subagent-explore-1.json").is_file())
+        self.assertEqual(doc["final_metrics"]["total_prompt_tokens"], 100)
+        self.assertEqual(doc["final_metrics"]["total_cached_tokens"], 40)
 
 
 if __name__ == "__main__":

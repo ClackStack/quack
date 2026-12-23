@@ -129,10 +129,13 @@ pub async fn run(shell: &ShellKind, script: &str, opts: RunOptions) -> std::io::
         }
     }
 
-    // On exit too: reap anything the shell left running in the background.
-    tree.kill();
+    // Only reap the process group on timeout, cancellation, or abnormal exit so
+    // background daemons intentionally detached by a cleanly exiting command survive.
     if timed_out || cancelled || status.is_none() {
+        tree.kill();
         let _ = child.kill().await;
+    } else {
+        tree.disarm();
     }
 
     Ok(RunResult {
@@ -214,6 +217,10 @@ impl KillOnDrop {
         if let Some(tree) = self.0.take() {
             tree.kill();
         }
+    }
+
+    pub(crate) fn disarm(&mut self) {
+        self.0 = None;
     }
 }
 
@@ -487,6 +494,45 @@ mod tests {
             .expect("runs");
         assert!(r.timed_out);
         assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn clean_exit_preserves_detached_background_daemon() {
+        use nix::sys::signal::{Signal, kill};
+        use nix::unistd::Pid;
+
+        let sh = ShellKind::detect("sh", None);
+        let dir = std::env::temp_dir().join(format!(
+            "quack-shell-daemon-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or_default()
+        ));
+        std::fs::create_dir(&dir).expect("test dir");
+        let mut o = opts(5_000);
+        o.cwd = dir.clone();
+        // Start a detached daemon that writes its PID and touches `alive` after the shell exits.
+        let script = "(echo $$ > pid; sleep 0.25; touch alive; sleep 10) </dev/null >/dev/null 2>&1 & exit 0";
+        let r = run(&sh, script, o).await.expect("runs");
+        assert_eq!(r.exit_code, Some(0));
+        assert!(!r.timed_out);
+        let alive = tokio::time::timeout(Duration::from_secs(2), async {
+            while !dir.join("alive").exists() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .is_ok();
+        if let Ok(pid_str) = std::fs::read_to_string(dir.join("pid"))
+            && let Ok(pid) = pid_str.trim().parse::<i32>()
+        {
+            let _ = kill(Pid::from_raw(pid), Signal::SIGKILL);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(alive, "detached daemon should survive clean shell exit");
     }
 
     /// The job kills the shell and the `ping` it started (CI runs this on Windows).

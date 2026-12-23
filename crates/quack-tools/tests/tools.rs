@@ -32,6 +32,7 @@ fn ctx(root: &std::path::Path) -> ToolCtx {
         bg: Arc::default(),
         web_fetch: None,
         client_bridge: None,
+        interactive: true,
     }
 }
 

@@ -4,6 +4,7 @@
 //! directly (docs/plan/00-architecture.md#engine-protocol).
 
 mod agent;
+pub mod atif;
 mod audit;
 pub mod checks;
 mod compat;

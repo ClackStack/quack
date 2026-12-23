@@ -301,6 +301,8 @@ pub struct ToolCtx {
     pub web_fetch: Option<Arc<dyn crate::web_fetch::WebFetcher>>,
     /// Optional host-client bridge (e.g. ACP editor `fs/*` and `terminal/*` delegation).
     pub client_bridge: Option<Arc<dyn crate::client_bridge::ClientBridge>>,
+    /// Whether a user can answer interactive prompts (`ask_user`). False in headless `quack exec`.
+    pub interactive: bool,
 }
 
 impl ToolCtx {
@@ -422,6 +424,7 @@ pub(crate) fn test_ctx() -> ToolCtx {
         bg: Arc::default(),
         web_fetch: None,
         client_bridge: None,
+        interactive: true,
     }
 }
 

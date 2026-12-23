@@ -325,6 +325,8 @@ pub struct Engine {
     audit: Option<Arc<crate::audit::AuditLog>>,
     /// Optional host-client bridge (e.g. ACP editor `fs/*` and `terminal/*` delegation).
     client_bridge: Option<Arc<dyn quack_tools::ClientBridge>>,
+    /// Whether a user can answer interactive tools such as `ask_user`.
+    interactive: bool,
 }
 
 impl Engine {
@@ -339,12 +341,27 @@ impl Engine {
         Self::spawn_with_bridge(config, resume, None)
     }
 
+    /// Spawn a non-interactive engine for one-shot headless runs (`quack exec`).
+    /// Hides interactive-only tools such as `ask_user` from the model's tool surface.
+    pub fn spawn_headless(config: Arc<Loaded>, resume: Resume) -> EngineHandle {
+        Self::spawn_inner(config, resume, None, false)
+    }
+
     /// Like [`spawn_with`](Self::spawn_with), attaching an optional host-client bridge
     /// (used by ACP to delegate `read`/`write`/`shell` to the editor when enabled).
     pub fn spawn_with_bridge(
         config: Arc<Loaded>,
         resume: Resume,
         client_bridge: Option<Arc<dyn quack_tools::ClientBridge>>,
+    ) -> EngineHandle {
+        Self::spawn_inner(config, resume, client_bridge, true)
+    }
+
+    fn spawn_inner(
+        config: Arc<Loaded>,
+        resume: Resume,
+        client_bridge: Option<Arc<dyn quack_tools::ClientBridge>>,
+        interactive: bool,
     ) -> EngineHandle {
         let (tx, events) = broadcast::channel(EVENT_CAPACITY);
         let (ops, ops_rx) = mpsc::channel(OP_CAPACITY);
@@ -430,6 +447,7 @@ impl Engine {
             secret_allowlist,
             audit,
             client_bridge,
+            interactive,
         };
         let task = tokio::spawn(engine.run(ops_rx, asks_rx));
         EngineHandle {
@@ -481,6 +499,7 @@ impl Engine {
             self.mcp.clone(),
             self.lsp.clone(),
             None,
+            self.interactive,
         ));
         let (done_tx, mut done_rx) = mpsc::channel::<(TurnId, Vec<Message>)>(8);
         let (switch_tx, mut switch_rx) = mpsc::channel::<SwitchDone>(8);

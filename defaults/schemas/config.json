@@ -254,6 +254,11 @@
     "MemorySettings": {
       "additionalProperties": false,
       "properties": {
+        "enabled": {
+          "default": true,
+          "description": "Enable cross-session memory notes and the `memory` tool. In one-shot headless\n`quack exec` runs, memory is disabled unless explicitly enabled here or via `-c`.",
+          "type": "boolean"
+        },
         "index_max_tokens": {
           "default": 1500,
           "description": "Cap on the memory index in the prompt.",
@@ -314,6 +319,11 @@
         "profile": {
           "default": "",
           "description": "A profile id for every model this session, e.g. `qwen-code`. Empty: each model's\nown `profile` (normally `auto`).",
+          "type": "string"
+        },
+        "reasoning_effort": {
+          "default": "",
+          "description": "Reasoning effort override for the active model (e.g. `\"none\"`, `\"low\"`, `\"medium\"`,\n`\"high\"`, `\"xhigh\"`). Empty: use the model's default or remembered selection.\nHonored even when a proxied or unlisted model declares no `reasoning.efforts`.",
           "type": "string"
         },
         "remember_last": {
@@ -508,6 +518,11 @@
     "SessionSettings": {
       "additionalProperties": false,
       "properties": {
+        "checkpoints": {
+          "default": true,
+          "description": "Record per-turn file undo checkpoints and shadow-git shell snapshots for `/undo`,\n`/rewind`, and `/diff`. Set `false` in one-shot headless or benchmark runs to skip\nsnapshot I/O on large workspaces.",
+          "type": "boolean"
+        },
         "path": {
           "default": "",
           "description": "Empty: `<user data>/sessions`.",
@@ -603,6 +618,11 @@
         "edit_format": {
           "$ref": "#/$defs/EditFormat",
           "default": "auto"
+        },
+        "keep_background_on_exit": {
+          "default": false,
+          "description": "Leave `shell` jobs started with `background: true` running when the session exits\ninstead of killing them on shutdown. Useful for headless tasks that start a daemon\nfor an external verifier.",
+          "type": "boolean"
         },
         "read_outline_tokens": {
           "default": 2000,
@@ -827,6 +847,7 @@
     "memory": {
       "$ref": "#/$defs/MemorySettings",
       "default": {
+        "enabled": true,
         "index_max_tokens": 1500,
         "nudge": true,
         "path": "",
@@ -840,6 +861,7 @@
         "default": "",
         "planner": "",
         "profile": "",
+        "reasoning_effort": "",
         "remember_last": true,
         "small": ""
       }
@@ -901,6 +923,7 @@
     "sessions": {
       "$ref": "#/$defs/SessionSettings",
       "default": {
+        "checkpoints": true,
         "path": "",
         "retention_days": 0
       }
@@ -926,6 +949,7 @@
         "acp_client_terminal": false,
         "default_timeout_secs": 120,
         "edit_format": "auto",
+        "keep_background_on_exit": false,
         "read_outline_tokens": 2000,
         "shell": "auto",
         "web_fetch": {

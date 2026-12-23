@@ -32,6 +32,10 @@ pub(crate) struct Global {
     /// Profile for this run, e.g. `qwen-code`; shorthand for -c model.profile=ID.
     #[arg(long, global = true, value_name = "ID")]
     pub profile: Option<String>,
+    /// Reasoning effort for this run, e.g. `low`, `medium`, `high`; shorthand for
+    /// -c model.reasoning_effort=LEVEL.
+    #[arg(long = "reasoning-effort", global = true, value_name = "LEVEL")]
+    pub reasoning_effort: Option<String>,
     /// Shared prompt-cache routing key (overrides QUACK_PROMPT_CACHE_KEY and [context].cache_key).
     #[arg(long = "cache-key", global = true, value_name = "KEY")]
     pub cache_key: Option<String>,
@@ -195,6 +199,9 @@ pub(crate) struct ExecArgs {
     pub prompt: String,
     #[arg(long, value_enum, default_value_t = Format::Text)]
     pub output_format: Format,
+    /// Write the completed session trajectory in ATIF-v1.6 JSON format to FILE.
+    #[arg(long, value_name = "FILE")]
+    pub atif: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]
@@ -458,6 +465,27 @@ mod mode_tests {
     fn short_s_parses_as_resume() {
         let cli = Cli::try_parse_from(["quack", "-s", "0123456789ab"]).expect("-s flag");
         assert_eq!(cli.global.resume.as_deref(), Some("0123456789ab"));
+    }
+
+    #[test]
+    fn reasoning_effort_flag_parses_globally() {
+        let cli = Cli::try_parse_from([
+            "quack",
+            "--reasoning-effort",
+            "high",
+            "exec",
+            "--atif",
+            "/tmp/trajectory.json",
+            "hi",
+        ])
+        .expect("--reasoning-effort and --atif");
+        assert_eq!(cli.global.reasoning_effort.as_deref(), Some("high"));
+        match cli.command {
+            Some(Cmd::Exec(args)) => {
+                assert_eq!(args.atif, Some(PathBuf::from("/tmp/trajectory.json")));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
     }
 
     #[test]

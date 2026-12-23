@@ -145,16 +145,27 @@ impl BgJob {
 }
 
 /// Session-scoped registry of managed background shell jobs. Dropping it kills every
-/// running process tree so no background server outlives its session.
+/// running process tree unless constructed with [`Self::with_keep_on_exit`].
 #[derive(Debug, Default)]
 pub struct BackgroundManager {
     jobs: Mutex<BTreeMap<String, Arc<BgJob>>>,
     next: AtomicU64,
+    keep_on_exit: bool,
 }
 
 impl BackgroundManager {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Construct a manager that optionally leaves running background jobs alive when
+    /// dropped (for headless benchmark/automation runs whose daemons must outlive exit).
+    pub fn with_keep_on_exit(keep_on_exit: bool) -> Self {
+        Self {
+            jobs: Mutex::default(),
+            next: AtomicU64::new(0),
+            keep_on_exit,
+        }
     }
 
     /// Spawn `script` in the background and return its job id (`bg-1`, `bg-2`, …).
@@ -188,7 +199,7 @@ impl BackgroundManager {
             .stdin_null()
             .stdout_piped()
             .stderr_piped()
-            .kill_on_drop(true)
+            .kill_on_drop(!self.keep_on_exit)
             .env("GIT_PAGER", "cat")
             .env("PAGER", "cat")
             .env("GIT_TERMINAL_PROMPT", "0")
@@ -282,7 +293,9 @@ impl BackgroundManager {
                     }
                 }
             }
-            watcher.tree.kill();
+            if cancel.is_cancelled() {
+                watcher.tree.kill();
+            }
             if let Ok(mut s) = watcher.state.lock() {
                 s.running = false;
                 s.finished = true;
@@ -368,7 +381,9 @@ impl BackgroundManager {
 
 impl Drop for BackgroundManager {
     fn drop(&mut self) {
-        self.stop_all();
+        if !self.keep_on_exit {
+            self.stop_all();
+        }
     }
 }
 
@@ -477,5 +492,59 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(2));
         assert!(st.running);
         let _ = mgr.stop(&id);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn keep_on_exit_preserves_running_background_job_on_drop() {
+        use nix::sys::signal::{Signal, kill};
+        use nix::unistd::Pid;
+
+        let dir = std::env::temp_dir().join(format!(
+            "quack-bg-keep-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or_default()
+        ));
+        std::fs::create_dir(&dir).expect("test dir");
+        let sh = ShellKind::detect("sh", None);
+        {
+            let mgr = BackgroundManager::with_keep_on_exit(true);
+            let id = mgr
+                .start(
+                    &sh,
+                    "echo $$ > pid; sleep 0.25; touch survived; sleep 10",
+                    dir.clone(),
+                    None,
+                )
+                .expect("start");
+            let ready = tokio::time::timeout(Duration::from_secs(2), async {
+                while !dir.join("pid").exists() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .is_ok();
+            assert!(ready, "background job started ({id})");
+        }
+        let survived = tokio::time::timeout(Duration::from_secs(2), async {
+            while !dir.join("survived").exists() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .is_ok();
+        if let Ok(pid_str) = std::fs::read_to_string(dir.join("pid"))
+            && let Ok(pid) = pid_str.trim().parse::<i32>()
+        {
+            let _ = kill(Pid::from_raw(pid), Signal::SIGKILL);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            survived,
+            "background job should survive BackgroundManager drop when keep_on_exit is true"
+        );
     }
 }

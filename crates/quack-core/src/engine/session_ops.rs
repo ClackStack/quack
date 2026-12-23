@@ -456,6 +456,9 @@ impl Engine {
     }
 
     pub(super) fn checkpoints(&self) -> Option<Arc<Checkpoints>> {
+        if !self.config.settings.sessions.checkpoints {
+            return None;
+        }
         let dir = self.log.as_ref()?.lock().ok()?.dir().join("checkpoints");
         Some(Arc::new(Checkpoints::open(dir)))
     }
@@ -949,6 +952,7 @@ impl Engine {
                         "cwd": self.session.cwd,
                         "model": model,
                         "profile": self.session.profile,
+                        "reasoning_effort": self.session.reasoning_effort,
                     }),
                 );
                 self.log = Some(log);

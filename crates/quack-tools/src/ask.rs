@@ -253,6 +253,10 @@ impl Tool for AskUser {
         })
     }
 
+    fn available(&self, ctx: &ToolCtx) -> bool {
+        ctx.interactive
+    }
+
     fn run<'a>(&'a self, args: Value, ctx: &'a ToolCtx) -> BoxFuture<'a, ToolOutput> {
         Box::pin(async move {
             let qs = match questions(&args) {

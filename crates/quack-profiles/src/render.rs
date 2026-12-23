@@ -28,6 +28,10 @@ pub struct PromptVars {
     /// in use) and for `write`. The same name when files are only rewritten whole.
     pub edit_tool: String,
     pub write_tool: String,
+    /// Whether interactive question asking (`ask_user`) is offered in this session.
+    pub has_ask_user: bool,
+    /// Whether persistent cross-session `memory` is offered in this session.
+    pub has_memory: bool,
 }
 
 impl Profile {

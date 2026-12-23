@@ -1,0 +1,73 @@
+#!/usr/bin/env bash
+# Self-contained Harbor installer for quack (static musl Linux binary + defaults bundle).
+# Compatible with Harbor's Jinja2 BaseInstalledAgent templates ({{ version }} optional).
+set -euo pipefail
+
+if command -v quack >/dev/null 2>&1 && [ -d /usr/local/share/quack/defaults ]; then
+  quack --version
+  exit 0
+fi
+
+case "$(uname -m)" in
+  x86_64|amd64) target="x86_64-unknown-linux-musl" ;;
+  aarch64|arm64) target="aarch64-unknown-linux-musl" ;;
+  *)
+    echo "Unsupported architecture for quack: $(uname -m)" >&2
+    exit 1
+    ;;
+esac
+
+if ! command -v curl >/dev/null 2>&1 && ! command -v wget >/dev/null 2>&1; then
+  if command -v apt-get >/dev/null 2>&1; then
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get update -qq
+    apt-get install -y -qq curl ca-certificates tar
+  elif command -v apk >/dev/null 2>&1; then
+    apk add --no-cache curl ca-certificates tar
+  elif command -v dnf >/dev/null 2>&1; then
+    dnf install -y -q curl ca-certificates tar
+  elif command -v yum >/dev/null 2>&1; then
+    yum install -y -q curl ca-certificates tar
+  else
+    echo "Neither curl nor wget is available and no supported package manager was found" >&2
+    exit 1
+  fi
+fi
+
+version="{{ version | default('') }}"
+repo="${QUACK_RELEASE_REPO:-ClackStack/quack}"
+archive="quack-${target}.tar.gz"
+
+if [ -n "$version" ] && [ "$version" != "latest" ]; then
+  case "$version" in
+    v*) tag="$version" ;;
+    *) tag="v$version" ;;
+  esac
+  base_url="https://github.com/${repo}/releases/download/${tag}"
+else
+  base_url="https://github.com/${repo}/releases/latest/download"
+fi
+
+tmp="$(mktemp -d)"
+trap 'rm -rf "$tmp"' EXIT
+
+download() {
+  if command -v curl >/dev/null 2>&1; then
+    curl -fsSL "$1" -o "$2"
+  else
+    wget -qO "$2" "$1"
+  fi
+}
+
+download "${base_url}/${archive}" "${tmp}/${archive}"
+if download "${base_url}/SHA256SUMS" "${tmp}/SHA256SUMS" 2>/dev/null; then
+  expected="$(awk -v f="$archive" '$2 == f || $2 == "*" f { print $1; exit }' "${tmp}/SHA256SUMS")"
+  if [ -n "$expected" ] && command -v sha256sum >/dev/null 2>&1; then
+    printf '%s  %s\n' "$expected" "${tmp}/${archive}" | sha256sum -c - >/dev/null
+  fi
+fi
+
+mkdir -p /usr/local/bin /usr/local/share/quack
+tar -xzf "${tmp}/${archive}" --strip-components=1 -C /usr/local
+chmod 755 /usr/local/bin/quack
+/usr/local/bin/quack --version

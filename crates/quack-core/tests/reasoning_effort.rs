@@ -319,3 +319,31 @@ async fn selections_persist_across_starts_and_resets_stick_too() {
     );
     engine.shutdown().await;
 }
+
+#[tokio::test]
+async fn configured_reasoning_effort_applies_even_without_declared_levels() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(sse_text("done"))
+        .mount(&server)
+        .await;
+    let loaded = workspace(tmp.path(), &server.uri(), MODELS, "");
+    std::fs::write(
+        tmp.path().join("user/config.toml"),
+        "[model]\ndefault = \"mock/fixed\"\nreasoning_effort = \"high\"\nremember_last = false\n",
+    )
+    .expect("config");
+    let config = Arc::new(loaded.reload().expect("reload"));
+    let mut engine = Engine::spawn(config);
+    let info = started(&mut engine).await;
+    assert_eq!(info.reasoning_effort.as_deref(), Some("high"));
+    assert!(info.reasoning_efforts.is_empty());
+    turn(&mut engine, "hello").await;
+    assert_eq!(
+        requests(&server).await.last().expect("request")["reasoning_effort"],
+        "high"
+    );
+    engine.shutdown().await;
+}

@@ -50,9 +50,28 @@ pub(crate) fn headless_decision(
     }
 }
 
+/// Outcome of a headless run (`run_with_outcome`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunOutcome {
+    pub exit_code: i32,
+    pub session_id: Option<String>,
+}
+
 /// Run a single prompt to completion. Returns the process exit code.
-pub async fn run(mut engine: EngineHandle, prompt: String, format: OutputFormat) -> i32 {
+pub async fn run(engine: EngineHandle, prompt: String, format: OutputFormat) -> i32 {
+    run_with_outcome(engine, prompt, format).await.exit_code
+}
+
+/// Run a single prompt to completion and return both the exit code and the session id
+/// (when the session was configured before stopping), so callers such as `--atif` can
+/// export the recorded trajectory after the engine shuts down cleanly.
+pub async fn run_with_outcome(
+    mut engine: EngineHandle,
+    prompt: String,
+    format: OutputFormat,
+) -> RunOutcome {
     let mut stderr = io::stderr();
+    let mut session_id = None;
     let result = drive(
         &mut engine.events,
         &engine.ops,
@@ -60,15 +79,20 @@ pub async fn run(mut engine: EngineHandle, prompt: String, format: OutputFormat)
         format,
         &mut io::stdout().lock(),
         &mut stderr,
+        &mut session_id,
     )
     .await;
     engine.shutdown().await;
-    match result {
+    let exit_code = match result {
         Ok(code) => code,
         Err(error) => {
             let _ = writeln!(stderr, "error: headless run failed: {error}");
             exit::AGENT_ERROR
         }
+    };
+    RunOutcome {
+        exit_code,
+        session_id,
     }
 }
 
@@ -79,13 +103,13 @@ async fn drive(
     format: OutputFormat,
     stdout: &mut impl Write,
     stderr: &mut impl Write,
+    session_id: &mut Option<String>,
 ) -> io::Result<i32> {
     // A headless run is one turn, so wait for MCP servers to connect (each within its
     // own startup timeout) and their tools to be there before sending the prompt.
     let mut prompt = Some(prompt);
     let text_mode = format == OutputFormat::Text;
     let mut text = String::new();
-    let mut session_id = None;
     let mut failed = false;
     loop {
         let event = tokio::select! {
@@ -116,7 +140,7 @@ async fn drive(
             ops.send(op).await.map_err(io::Error::other)?;
         }
         match event {
-            Event::SessionConfigured { session } => session_id = Some(session.id.0),
+            Event::SessionConfigured { session } => *session_id = Some(session.id.0),
             Event::AssistantDelta { text: delta } => {
                 if text_mode {
                     write!(stdout, "{delta}")?;
@@ -294,6 +318,7 @@ mod tests {
         .expect("send delta");
         tx.send(complete()).expect("send complete");
         let mut stdout = Vec::new();
+        let mut sid = None;
         let error = drive(
             &mut events,
             &ops,
@@ -301,6 +326,7 @@ mod tests {
             OutputFormat::Json,
             &mut stdout,
             &mut io::sink(),
+            &mut sid,
         )
         .await
         .expect_err("incomplete result must fail");
@@ -316,6 +342,7 @@ mod tests {
         let (_tx, mut events) = broadcast::channel(1);
         let (ops, receiver) = mpsc::channel(1);
         drop(receiver);
+        let mut sid = None;
         let error = tokio::time::timeout(
             std::time::Duration::from_secs(1),
             drive(
@@ -325,6 +352,7 @@ mod tests {
                 OutputFormat::Text,
                 &mut io::sink(),
                 &mut io::sink(),
+                &mut sid,
             ),
         )
         .await
@@ -368,6 +396,7 @@ mod tests {
                 })
                 .expect("send delta");
                 tx.send(complete()).expect("send complete");
+                let mut sid = None;
                 let error = drive(
                     &mut events,
                     &ops,
@@ -375,6 +404,7 @@ mod tests {
                     format,
                     &mut FailingOutput { fail_on_write },
                     &mut io::sink(),
+                    &mut sid,
                 )
                 .await
                 .expect_err("broken output must fail");

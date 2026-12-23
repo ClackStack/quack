@@ -97,8 +97,10 @@ def preflight(binary: Path, defaults: Path) -> dict:
                     'api_key={env="FIREWORKS_API_KEY"}\n'
                     'models=[{id="accounts/fireworks/models/kimi-k3",vision=true,context_window=1000000,'
                     'cost={input=1.0,output=2.0,cached_input=0.5}}]\n')
-                result = subprocess.run(["bash", "-c", adapter.quack_command("kimi-k3")],
-                                        cwd=work, env=env, capture_output=True, text=True, timeout=60)
+                result = subprocess.run(
+                    ["bash", "-c", adapter.quack_command("kimi-k3", profile="generic", edit_format="str_replace")],
+                    cwd=work, env=env, capture_output=True, text=True, timeout=60,
+                )
             if result.returncode:
                 raise RuntimeError(f"Preflight command exited {result.returncode}:\n{result.stdout}\n{result.stderr}")
             verify_session_cwd(root / "logs", work)
@@ -108,11 +110,18 @@ def preflight(binary: Path, defaults: Path) -> dict:
             for evidence in ("read verified", "shell verified", "data:image/png;base64,", "Report from the explore agent"):
                 if evidence not in serialized:
                     raise RuntimeError(f"Missing native tool evidence: {evidence}")
+            atif_file = root / "logs" / "trajectory.json"
+            if not atif_file.is_file():
+                raise RuntimeError("Missing native ATIF trajectory.json")
+            atif = json.loads(atif_file.read_text())
+            if atif.get("schema_version") != "ATIF-v1.6" or atif.get("agent", {}).get("name") != "quack":
+                raise RuntimeError(f"Unexpected ATIF header: {atif.get('schema_version')!r}")
             usage = session_usage(root / "logs")
             if len(requests) != 4 or usage is None or usage["n_agent_steps"] != 4 or usage["n_input_tokens"] != 400:
                 raise RuntimeError(f"Expected four accounted main/child calls: {usage}")
             return {"model_calls": len(requests), "tools": ["read", "write", "shell", "view_image", "task"],
-                    "input_tokens": usage["n_input_tokens"], "cached_tokens": usage["n_cache_tokens"]}
+                    "input_tokens": usage["n_input_tokens"], "cached_tokens": usage["n_cache_tokens"],
+                    "atif_steps": len(atif.get("steps") or [])}
         finally:
             server.shutdown()
             server.server_close()

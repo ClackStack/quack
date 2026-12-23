@@ -308,6 +308,7 @@ mod tests {
             bg: Arc::default(),
             web_fetch: None,
             client_bridge: None,
+            interactive: true,
         }
     }
 

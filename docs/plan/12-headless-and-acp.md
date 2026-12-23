@@ -32,7 +32,9 @@ We'll evaluate making `stream-json` compatible with Claude Code's stream-json fo
 ### Behaviour
 
 - New sessions use the same Plan + Allow defaults as interactive sessions. Pass `--mode edit` to permit changes and test execution. Anything that still needs approval is **denied** in headless mode, with feedback to the model. Explicit ask rules and approval for leaving the sandbox still apply; approvals cannot override Plan restrictions. See the [user guide](../modes.md).
-- `ask_user` and MCP elicitation are unavailable unless `--allow-elicitation` is given, in which case they read from the TTY if one is present.
+- `quack exec` runs a non-interactive engine (`Engine::spawn_headless`): `ask_user` is omitted from the tool surface and prompt guidance, and cross-session `memory` defaults off unless `memory.enabled` is explicitly configured.
+- Pass `--atif <FILE>` on `quack exec` to export the completed session (and any child sub-agent logs) as a Harbor-compatible `ATIF-v1.6` trajectory JSON file.
+- Pass `--reasoning-effort <LEVEL>` (or `QUACK_REASONING_EFFORT` / `[model] reasoning_effort`) to pin reasoning effort even for proxied or unlisted models, `-c sessions.checkpoints=false` to skip undo/shadow-git snapshots on large workspaces, and `-c tools.keep_background_on_exit=true` when background services should survive exit.
 - Exit codes: `0` success, `1` agent error / max steps, `2` config error, `3` provider unreachable, `4` denied by policy, `130` interrupted.
 - If the client loses engine events, the engine stops before the turn ends, or stdout cannot be written or flushed, `quack exec` reports the failure on stderr, waits for normal engine shutdown, and exits `1`. Streaming output may already contain part of the turn; scripts should check the exit status before using it.
 - Sessions are saved like interactive ones (`--no-session` to skip).

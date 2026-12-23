@@ -316,8 +316,8 @@ Settings merge in the following order of precedence (higher layers override lowe
 | **System** | `/etc/quack/` (Linux), `/Library/Application Support/quack/` (macOS), `%ProgramData%\quack\` + `HKLM\SOFTWARE\Policies\quack` (Windows) | Administrative policies and enforced locks |
 | **User** | `~/.config/quack/` (`$XDG_CONFIG_HOME`) or `%APPDATA%\quack\` | User preferences and private configurations |
 | **Project** | `.quack/` at the repository root | Project-specific tools, commands, and rules (active once trusted) |
-| **Environment** | `QUACK_MODEL`, `QUACK_PROMPT_CACHE_KEY`, `QUACK_CONFIG_DIR`, etc. | Runtime environment variables |
-| **CLI Flags** | `-m`, `--profile`, `--mode`, `--approvals`, `--worktree`, `--cache-key`, `-c key=value` | Command-line overrides for the active run |
+| **Environment** | `QUACK_MODEL`, `QUACK_REASONING_EFFORT`, `QUACK_PROMPT_CACHE_KEY`, `QUACK_CONFIG_DIR`, etc. | Runtime environment variables |
+| **CLI Flags** | `-m`, `--profile`, `--reasoning-effort`, `--mode`, `--approvals`, `--worktree`, `--cache-key`, `-c key=value` | Command-line overrides for the active run |
 
 Run `quack config show --origin` to view your effective configuration and see which layer defined each setting.
 
@@ -415,6 +415,7 @@ info  network       llm.internal.example · policy allows only llm.internal.exam
 | `planner` | `""` | Dedicated model for plan mode (falls back to active model) |
 | `remember_last` | `true` | Resume with the most recently used model |
 | `profile` | `""` | Force a specific prompt profile across all models |
+| `reasoning_effort` | `""` | Override reasoning effort (`none`, `low`, `medium`, `high`, `xhigh`, …) even for proxied/unlisted models (also `--reasoning-effort` or `QUACK_REASONING_EFFORT`) |
 
 **`[permissions]`**
 | Key | Default | Description |
@@ -513,6 +514,7 @@ WSL, try the full hostname and check [Microsoft's WSL VPN and DNS tunneling guid
 | `web_fetch.timeout_secs` | `20` | Per-request timeout in seconds |
 | `acp_client_fs` | `false` | Under `quack acp`, route `read`/`write` through the editor (`fs/*`) when advertised |
 | `acp_client_terminal` | `false` | Under `quack acp`, run foreground `shell` commands in the editor's terminal (`terminal/*`) when advertised |
+| `keep_background_on_exit` | `false` | Leave `shell` jobs started with `background: true` running when the session exits (useful for headless tasks that leave daemons running for external verifiers) |
 
 **`[audit]`**
 | Key | Default | Description |
@@ -548,6 +550,7 @@ WSL, try the full hostname and check [Microsoft's WSL VPN and DNS tunneling guid
 | `skills.disabled` | `[]` | Skill names to skip |
 | `skills.index_max_tokens` | `1500` | Maximum token budget for the skill index in the prompt |
 | `commands.compat_paths` | `[]` | Extra Markdown command folders (e.g. `.claude/commands`); relative paths are from the workspace root |
+| `memory.enabled` | `true` | Enable cross-session memory notes and the `memory` tool (default off in one-shot `quack exec` unless explicitly set) |
 | `memory.path` | `""` | Directory for persistent memory files (defaults to user data directory) |
 | `memory.project_scope` | `"data-dir"` | Memory storage scope: `data-dir` or `repo` (`.quack/memory`) |
 | `memory.writes` | `"auto"` | Approval policy for new memory notes: `auto` or `ask` |
@@ -555,6 +558,7 @@ WSL, try the full hostname and check [Microsoft's WSL VPN and DNS tunneling guid
 | `memory.nudge` | `true` | Remind the model to save corrections and lasting preferences |
 | `sessions.path` | `""` | Directory for session transcripts |
 | `sessions.retention_days` | `0` | Automatically prune sessions older than N days on startup (`0` keeps forever) |
+| `sessions.checkpoints` | `true` | Record per-turn file undo checkpoints and shadow-git shell snapshots for `/undo`, `/rewind`, and `/diff` (`false` skips snapshot I/O in headless/benchmark runs) |
 
 ---
 
