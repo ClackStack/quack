@@ -1,7 +1,7 @@
 //! One user turn: stream the model, run its tool calls, loop until it answers
 //! (docs/plan/04-agent-loop-and-tools.md#turn-lifecycle).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::{Arc, Mutex};
 
@@ -61,6 +61,7 @@ pub(crate) struct EgressGuardState {
 /// returns the length of the trailing run of the call and its total count in the turn.
 #[derive(Default)]
 struct RecentCalls {
+    progress: crate::progress::Progress,
     counts: HashMap<(String, u64), usize>,
     last: Option<(String, u64)>,
     trailing: usize,
@@ -183,6 +184,8 @@ pub(crate) struct TurnCtx {
     /// The sub-agent definition id (`explore`), shared across runs of the same agent type
     /// so their `prompt_cache_key` routes to the same warm prefix.
     pub agent_type: Option<String>,
+    /// Per-run skipped work, independent of history pruning. Never include arguments or output.
+    pub unattended: Option<Arc<Mutex<BTreeSet<String>>>>,
     /// Model calls before the turn stops.
     pub max_steps: usize,
     /// Sub-agent setups, built on first use.
@@ -683,6 +686,11 @@ impl TurnCtx {
             }),
         );
         let block = || {
+            if let Some(skipped) = &self.unattended
+                && let Ok(mut notes) = skipped.lock()
+            {
+                notes.insert(format!("Secret Shield blocked {location}"));
+            }
             self.ledger.record(
                 EgressDraft::new(
                     EgressKind::BlockedEgress,
@@ -708,6 +716,7 @@ impl TurnCtx {
                 });
                 Ok(report.redacted)
             }
+            SecretGuardMode::Ask if self.unattended.is_some() => block(),
             SecretGuardMode::Ask => {
                 let answer = self
                     .wait_for_answer(
@@ -1067,8 +1076,17 @@ pub(crate) async fn run(ctx: TurnCtx, mut history: Vec<Message>, prompt: Prompt)
             }
             // A final reply (including a proposed plan) cannot end the turn until every
             // accepted steer is handled. Keep the first reply as a draft if we continue.
+            let reminder = recent.progress.verification.reminder().filter(|_| {
+                no_calls
+                    && !prompt.planning
+                    && ctx.agent.is_none()
+                    && steps < ctx.max_steps
+                    && recent.progress.metrics.reminders == 0
+                    && ctx.setup.surface.name_of("shell").is_some()
+            });
             let steer = if no_calls {
-                ctx.prepare_steer(&mut next_steer_id, true).await
+                ctx.prepare_steer(&mut next_steer_id, reminder.is_none())
+                    .await
             } else {
                 None
             };
@@ -1117,6 +1135,11 @@ pub(crate) async fn run(ctx: TurnCtx, mut history: Vec<Message>, prompt: Prompt)
                     ctx.context_estimate(&history);
                     continue;
                 }
+                if let Some(reason) = reminder {
+                    recent.progress.metrics.reminders += 1;
+                    ctx.push(&mut history, Message::Nudge { content: format!("{reason} Respect the user's instructions and permissions. If allowed and appropriate, run a relevant check; otherwise explain what remains unverified. Do not repeat checks already performed.") });
+                    continue;
+                }
                 if empty {
                     ctx.emit(Event::Warning {
                         message: "the model returned an empty response".into(),
@@ -1141,6 +1164,7 @@ pub(crate) async fn run(ctx: TurnCtx, mut history: Vec<Message>, prompt: Prompt)
                 Some(Message::Assistant { tool_calls, .. }) => std::mem::take(tool_calls),
                 _ => Vec::new(),
             };
+            recent.progress.step = completed_steps as u32;
             let interrupted = run_tool_calls(&ctx, &mut history, &mut recent, calls, at).await;
             if interrupted || ctx.cancel.is_cancelled() {
                 break 'steps StepEnd::Aborted("interrupted".into());
@@ -1152,6 +1176,11 @@ pub(crate) async fn run(ctx: TurnCtx, mut history: Vec<Message>, prompt: Prompt)
     };
 
     ctx.close_steering();
+    if recent.progress.metrics != quack_protocol::ProgressMetrics::default() {
+        ctx.emit(Event::TurnProgress {
+            metrics: recent.progress.metrics,
+        });
+    }
     match end {
         StepEnd::Done => {
             let diff_summary = if ctx.agent.is_none()
@@ -1234,9 +1263,11 @@ async fn run_tool_calls(
                 .collect();
             let outs = futures::future::join_all(batch.iter().map(|c| run_call(ctx, c, at))).await;
             let end = i + together == calls.len();
-            for (n, ((call, (trailing, _)), out)) in batch.iter().zip(repeats).zip(outs).enumerate()
+            for (n, ((call, (trailing, _)), (mut out, executed))) in
+                batch.iter().zip(repeats).zip(outs).enumerate()
             {
-                let target = failure_target(&ctx.setup, call);
+                let target =
+                    observe_result(&ctx.setup, call, executed, &mut recent.progress, &mut out);
                 let target_fails = recent.record_outcome(&call.name, target.as_deref(), out.ok);
                 let ToolOutput {
                     model: mut content,
@@ -1275,8 +1306,8 @@ async fn run_tool_calls(
         let call = &calls[i];
         i += 1;
         let (repeats, same_count) = recent.record(&call.name, &call.arguments);
-        let mut out = run_call(ctx, call, at).await;
-        let target = failure_target(&ctx.setup, call);
+        let (mut out, executed) = run_call(ctx, call, at).await;
+        let target = observe_result(&ctx.setup, call, executed, &mut recent.progress, &mut out);
         let target_fails = recent.record_outcome(&call.name, target.as_deref(), out.ok);
         if repeats >= REPEAT_LIMIT {
             out.model.push_str(&format!(
@@ -1377,7 +1408,9 @@ pub(crate) fn message_tokens(m: &Message, native_compaction: bool) -> u32 {
             session_context,
         } => {
             let body = if native_compaction {
-                sealed_compaction_tokens(&sealed.items)
+                sealed_compaction_tokens(&sealed.items).saturating_add(
+                    crate::context::summary_scratchpad(content).map_or(0, tokens::estimate),
+                )
             } else {
                 tokens::estimate(content).saturating_add(4)
             };
@@ -1646,7 +1679,20 @@ fn history_messages_with(
             content: system.to_owned(),
         });
     }
-    messages.extend_from_slice(history);
+    // Native checkpoints omit the portable summary. Replay its model notes at
+    // user level, never as part of the developer's session instructions.
+    if s.provider.native_compaction()
+        && let [checkpoint @ Message::Compaction { content, .. }, tail @ ..] = history
+        && let Some(line) = crate::context::summary_scratchpad(content)
+    {
+        messages.push(checkpoint.clone());
+        messages.push(Message::Nudge {
+            content: line.to_owned(),
+        });
+        messages.extend_from_slice(tail);
+    } else {
+        messages.extend_from_slice(history);
+    }
     let effective_ctx;
     let ctx_text = match context_override {
         Some(c) => c,
@@ -2061,9 +2107,24 @@ fn edits(s: &Setup, call: &ToolCall) -> bool {
 
 /// Target key for consecutive-failure doom-loop detection: file path(s) for edits, or
 /// the leading command tokens for shell commands.
-fn failure_target(s: &Setup, call: &ToolCall) -> Option<String> {
-    let (name, args) = internal_call(s, call)?;
-    let subject = s.registry.get(&name)?.subject(&args, &s.tool_ctx).ok()?;
+fn observe_result(
+    s: &Setup,
+    call: &ToolCall,
+    executed: Option<Executed>,
+    progress: &mut crate::progress::Progress,
+    out: &mut ToolOutput,
+) -> Option<String> {
+    let subject = if let Some(executed) = executed {
+        progress.observe(&executed.subject, &executed.name, &call.arguments, out);
+        if executed.shell_edited {
+            progress.verification.edit(&mut progress.metrics);
+        }
+        executed.subject
+    } else {
+        // Rejected calls still get retry coaching but are not verification attempts.
+        let (name, args) = internal_call(s, call)?;
+        s.registry.get(&name)?.subject(&args, &s.tool_ctx).ok()?
+    };
     match subject {
         Subject::Edit(p) => Some(quack_tools::paths::display(&s.tool_ctx.root, &p)),
         Subject::Edits(ps) if !ps.is_empty() => {
@@ -2111,13 +2172,17 @@ fn parallel(ctx: &TurnCtx, call: &ToolCall) -> bool {
 }
 
 /// Run one tool call through mapping, permissions and approval.
-async fn run_call(ctx: &TurnCtx, call: &ToolCall, history_index: usize) -> ToolOutput {
+async fn run_call(
+    ctx: &TurnCtx,
+    call: &ToolCall,
+    history_index: usize,
+) -> (ToolOutput, Option<Executed>) {
     let s = &ctx.setup;
     let call_id = CallId(ctx.key(&call.id));
     let plan_version = s.tool_ctx.plan.version();
     let (tool, mut args) = match map_and_find_tool(s, call) {
         Ok(found) => found,
-        Err(e) => return reject(ctx, call, e),
+        Err(e) => return (reject(ctx, call, e), None),
     };
 
     let mut tctx = s.tool_ctx.clone();
@@ -2137,7 +2202,7 @@ async fn run_call(ctx: &TurnCtx, call: &ToolCall, history_index: usize) -> ToolO
     }
     let summary = tool.summary(&args, &tctx);
     begin(ctx, call, &summary);
-    let done = |out: ToolOutput| finish(ctx, call, &summary, out);
+    let done = |out: ToolOutput| (finish(ctx, call, &summary, out), None);
 
     args = match prepare(tool.as_ref(), args, &tctx).await {
         Ok(a) => a,
@@ -2178,7 +2243,7 @@ async fn run_call(ctx: &TurnCtx, call: &ToolCall, history_index: usize) -> ToolO
         .as_ref()
         .filter(|a| a.include_content())
         .map(|_| args.clone());
-    let out = execute(
+    let (out, executed) = execute(
         ctx,
         &tool,
         &call_id,
@@ -2203,7 +2268,14 @@ async fn run_call(ctx: &TurnCtx, call: &ToolCall, history_index: usize) -> ToolO
             summary: Some(&out.summary),
         });
     }
-    done(out)
+    (finish(ctx, call, &summary, out), Some(executed))
+}
+
+/// Retain the post-hook subject until results can be observed in call order.
+struct Executed {
+    subject: Subject,
+    name: String,
+    shell_edited: bool,
 }
 
 struct PermitDenied {
@@ -2296,7 +2368,7 @@ async fn permit(
         (_, deny @ Decision::Deny(_)) => (deny, "rule".to_owned()),
         (Some((Verdict::Ask, id)), _) => (Decision::Ask, format!("hook:{id}")),
         (Some((Verdict::Allow, id)), Decision::Ask)
-            if !matches!(subject, Subject::ShellOutsideSandbox(_)) =>
+            if ctx.unattended.is_none() && !matches!(subject, Subject::ShellOutsideSandbox(_)) =>
         {
             (Decision::Allow, format!("hook:{id}"))
         }
@@ -2314,6 +2386,19 @@ async fn permit(
             ));
         }
         Decision::Ask => {
+            if let Some(skipped) = &ctx.unattended {
+                if let Ok(mut notes) = skipped.lock() {
+                    notes.insert(format!("{} required approval", tool.name()));
+                }
+                return Err(deny(
+                    "Skipped: approval required. Continue without this action; do not retry it."
+                        .into(),
+                    AuditDecision::Deny,
+                    format!("unattended:{decided_by}"),
+                    args,
+                    subject,
+                ));
+            }
             // If the call would fail anyway (e.g. old_string not found), skip asking.
             let request = match tool.preview(&args, tctx) {
                 Ok(r) => r,
@@ -2417,7 +2502,7 @@ async fn execute(
     subject: Subject,
     plan_version: u64,
     history_index: usize,
-) -> ToolOutput {
+) -> (ToolOutput, Executed) {
     let s = &ctx.setup;
     let root = &s.tool_ctx.root;
     let (otx, mut orx) = mpsc::unbounded_channel::<String>();
@@ -2574,6 +2659,7 @@ async fn execute(
             tracing::warn!(error = %e, "could not record the edit for undo");
         }
     }
+    let mut shell_edited = false;
     if let Some((shadow_dir, before_tree)) = shell_snapshot {
         let ws = root.clone();
         let changes = tokio::task::spawn_blocking(move || {
@@ -2582,6 +2668,9 @@ async fn execute(
         .await
         .unwrap_or_default();
         if !changes.is_empty() {
+            shell_edited = changes
+                .iter()
+                .any(|change| crate::verification::code_path(&change.path));
             if let Some(cp) = &ctx.checkpoints {
                 for change in &changes {
                     if let Err(e) = cp.record_snapshot(ctx.turn.0, &call_id.0, change) {
@@ -2717,7 +2806,14 @@ async fn execute(
             out.model.push_str(&text);
         }
     }
-    out
+    (
+        out,
+        Executed {
+            subject,
+            name: tool.name().to_owned(),
+            shell_edited,
+        },
+    )
 }
 
 /// Parse a call's arguments and find the tool behind its name: the surface's mapped

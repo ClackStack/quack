@@ -2,6 +2,7 @@
 //! See docs/plan/08-instructions-skills-commands.md.
 
 pub mod agents_md;
+pub mod architecture;
 pub mod commands;
 pub mod compat;
 pub mod skills;

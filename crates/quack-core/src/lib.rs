@@ -25,6 +25,7 @@ mod models;
 mod net_diff;
 mod nudge;
 mod plan_reply;
+mod progress;
 mod sandbox;
 pub mod secrets;
 mod session;
@@ -33,6 +34,7 @@ mod startup;
 mod stats;
 mod tour;
 mod turn;
+mod verification;
 mod watch;
 
 pub use engine::{Engine, EngineHandle};

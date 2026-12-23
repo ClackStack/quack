@@ -15,6 +15,7 @@ Optional fields, all described in `../schemas/agent.json`:
 |---|---|---|
 | `tools` | every tool of the session | Internal tool names (`read`, `grep`, `shell`, `edit`, ...); `mcp` adds MCP tools. `task` and `ask_user` are never given |
 | `read_only` | `false` | Edits refused and only reading commands run, as in plan mode. Read-only agents run in plan mode, and several started in one reply run in parallel |
+| `unattended` | `false` | Read-only agents only: skip and report actions requiring approval, including Secret Shield prompts. Enabled for `explore` |
 | `model` | the model running the turn | `small` for `[model] small`, or `<provider>/<model>` |
 | `max_steps` | 250 | Model calls before it stops and reports (runaway guard) |
 | `reasoning_effort` | inherit | Optional reasoning effort override (e.g. `"low"` on shipped `explore`) |

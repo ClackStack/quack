@@ -18,8 +18,8 @@ use quack_config::settings::EditFormat;
 use quack_config::{LoadOptions, load_workspace_with};
 use quack_core::{Engine, EngineHandle};
 use quack_protocol::{
-    EngineErrorKind, Event, InputItem, LoadState, Op, PermissionMode, SessionInfo, StatsReport,
-    Subsystem, TurnOverrides,
+    EngineErrorKind, Event, InputItem, LoadState, Op, PermissionMode, ProgressMetrics, SessionInfo,
+    StatsReport, Subsystem, TurnOverrides,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast::error::RecvError;
@@ -245,6 +245,9 @@ pub struct RunResult {
     pub parse_failures: u32,
     /// Edit calls that failed (no match, ambiguous, stale).
     pub edit_failures: u32,
+    /// Totals across planner, implementation and delegated turns.
+    #[serde(flatten)]
+    pub progress: ProgressMetrics,
     pub prompt_tokens: u64,
     pub cached_tokens: u64,
     #[serde(default, skip_serializing_if = "is_zero_u64")]
@@ -288,6 +291,26 @@ pub struct RunResult {
 }
 
 impl RunResult {
+    fn record_progress(&mut self, mut event: &Event) {
+        // Count delegated work without treating child answers or completion as the parent's.
+        while let Event::Agent { inner, .. } = event {
+            event = inner;
+        }
+        let Event::TurnProgress { metrics } = event else {
+            return;
+        };
+        let total = &mut self.progress;
+        total.redundant_reads += metrics.redundant_reads;
+        total.cycles += metrics.cycles;
+        total.repeated_failures += metrics.repeated_failures;
+        total.recoveries += metrics.recoveries;
+        total.recovery_steps += metrics.recovery_steps;
+        total.verification_attempts += metrics.verification_attempts;
+        total.verification_passes += metrics.verification_passes;
+        total.stale_checks += metrics.stale_checks;
+        total.reminders += metrics.reminders;
+    }
+
     /// Whether the run is unsuitable for unattended continuation in a paid pilot.
     pub fn incomplete(&self) -> bool {
         self.skipped.is_some()
@@ -623,7 +646,7 @@ pub enum Failure {
     MissedFiles,
     /// Only the reply's checks failed: a wrong answer.
     WrongAnswer,
-    /// It changed the right files without ever running a command, and the result is wrong.
+    /// It changed the right files without attempting verification, and the result is wrong.
     Untested,
     /// It changed the right files and the result is still wrong.
     WrongFix,
@@ -660,8 +683,8 @@ pub struct Outcome<'a> {
     pub solution: &'a [String],
     /// Only checks on the reply failed.
     pub only_answer_failed: bool,
-    /// The model ran a shell command.
-    pub ran_commands: bool,
+    /// Verification attempts by the model, not the harness's own checks.
+    pub verification_attempts: u32,
 }
 
 /// The label for a failed run (see `Failure`).
@@ -692,7 +715,7 @@ pub fn classify(o: &Outcome<'_>) -> Failure {
     if hit < o.solution.len() {
         return Failure::MissedFiles;
     }
-    if o.ran_commands {
+    if o.verification_attempts > 0 {
         Failure::WrongFix
     } else {
         Failure::Untested
@@ -749,7 +772,7 @@ fn load_run_config(opts: &EvalOptions, dirs: &RunDirs) -> Result<quack_config::L
 /// What the model did during the engine phase of a run.
 struct TurnTrace {
     answer: String,
-    /// Internal tool names, for checks and failure classification.
+    /// Internal tool names for task checks.
     tools: Vec<String>,
     /// The task's deadline interrupted the turn.
     interrupted: bool,
@@ -800,6 +823,7 @@ async fn drive_turn(
             }
             Err(_) => break,
         };
+        result.record_progress(&event);
         match event {
             Event::StartupComplete if !sent => {
                 sent = true;
@@ -1050,7 +1074,6 @@ pub async fn run_task(task: &Task, opts: &EvalOptions, run: u32) -> RunResult {
 
     // Verify on the blocking pool: command checks block on subprocess output.
     let checks = result.error.is_none() || trace.interrupted;
-    let ran_commands = trace.tools.iter().any(|t| t == "shell");
     let verification = {
         let task = task.clone();
         let verify_dirs = RunDirs {
@@ -1094,7 +1117,7 @@ pub async fn run_task(task: &Task, opts: &EvalOptions, run: u32) -> RunResult {
             changed: &result.changed,
             solution: &solution,
             only_answer_failed: verification.only_answer_failed,
-            ran_commands,
+            verification_attempts: result.progress.verification_attempts,
         }));
     }
     cleanup_run(&dirs, opts.keep);
@@ -1284,6 +1307,49 @@ mod tests {
     }
 
     #[test]
+    fn progress_sums_turns_and_nested_agents() {
+        let metrics = ProgressMetrics {
+            redundant_reads: 1,
+            cycles: 2,
+            repeated_failures: 3,
+            recoveries: 4,
+            recovery_steps: 5,
+            verification_attempts: 7,
+            verification_passes: 6,
+            stale_checks: 8,
+            reminders: 9,
+        };
+        let event = Event::TurnProgress { metrics };
+        let wire = serde_json::to_value(&event).expect("progress event");
+        assert_eq!(wire["event"], "turn_progress");
+        assert_eq!(wire["metrics"]["cycles"], 2);
+        let mut run = RunResult::default();
+        run.record_progress(&event);
+        run.record_progress(&event);
+        run.record_progress(&Event::Agent {
+            id: "child".into(),
+            inner: Box::new(Event::Agent {
+                id: "grandchild".into(),
+                inner: Box::new(event),
+            }),
+        });
+        assert_eq!(
+            run.progress,
+            ProgressMetrics {
+                redundant_reads: 3,
+                cycles: 6,
+                repeated_failures: 9,
+                recoveries: 12,
+                recovery_steps: 15,
+                verification_attempts: 21,
+                verification_passes: 18,
+                stale_checks: 24,
+                reminders: 27,
+            }
+        );
+    }
+
+    #[test]
     fn failures_are_labelled_by_what_went_wrong() {
         fn label(changed: &[&str], set: fn(&mut Outcome<'_>)) -> &'static str {
             let changed: Vec<String> = changed.iter().map(|s| (*s).to_owned()).collect();
@@ -1306,7 +1372,7 @@ mod tests {
         assert_eq!(label(&["a.py"], |_| {}), "missed-files");
         assert_eq!(label(&["a.py", "b.py"], |_| {}), "untested");
         assert_eq!(
-            label(&["a.py", "b.py"], |o| o.ran_commands = true),
+            label(&["a.py", "b.py"], |o| o.verification_attempts = 1),
             "wrong-fix"
         );
         // Edit failures it recovered from don't count against a complete change.

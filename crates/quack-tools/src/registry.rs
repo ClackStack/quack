@@ -382,6 +382,7 @@ impl Registry {
             Arc::new(crate::skill::LoadSkill),
             Arc::new(crate::lsp::Lsp),
             Arc::new(crate::todo::Todo),
+            Arc::new(crate::scratchpad::Scratchpad),
             Arc::new(crate::ask::AskUser),
             Arc::new(crate::task::Task),
             Arc::new(crate::web_fetch::WebFetch),

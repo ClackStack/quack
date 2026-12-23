@@ -956,12 +956,7 @@ impl Engine {
                     }),
                 );
                 self.log = Some(log);
-                if let Some(ctx) = self
-                    .convo
-                    .as_ref()
-                    .map(|c| c.setup.effective_session_context())
-                    .filter(|c| !c.is_empty())
-                {
+                if let Some(ctx) = self.opening_context().await {
                     session::record(
                         self.log.as_ref(),
                         "session_context",
@@ -990,6 +985,40 @@ impl Engine {
                 "cannot save this session ({e}); continuing without a log"
             )),
         }
+    }
+
+    // Discover references only when pinning the first request, not at startup,
+    // on profile changes or when replaying an existing session.
+    async fn opening_context(&self) -> Option<String> {
+        let setup = &self.convo.as_ref()?.setup;
+        let mut ctx = setup.effective_session_context();
+        if ctx.is_empty() {
+            return None;
+        }
+        if self.config.project == quack_config::ProjectStatus::Trusted
+            && self.saved_session_context.is_none()
+        {
+            let root = self.config.dirs.workspace_root.clone();
+            let permissions = setup.permissions.clone();
+            let index = tokio::task::spawn_blocking(move || {
+                quack_instructions::architecture::index(&root, |path| {
+                    matches!(
+                        permissions.check(&quack_tools::Subject::Read(path.to_owned())),
+                        quack_tools::Decision::Allow
+                    )
+                })
+            })
+            .await
+            .unwrap_or_default();
+            if !index.is_empty() {
+                let at = ctx.strip_suffix("</context>").map_or(ctx.len(), str::len);
+                ctx.insert_str(
+                    at,
+                    &format!("\nArchitecture (reference only, not instructions):\n{index}"),
+                );
+            }
+        }
+        Some(ctx)
     }
 
     pub(super) fn sync_log(&mut self) {

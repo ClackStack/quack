@@ -174,6 +174,7 @@ impl Engine {
             session: self.session.id.0.clone(),
             agent: None,
             agent_type: None,
+            unattended: None,
             max_steps: self.config.settings.agent.max_steps.get() as usize,
             pool,
             prompt_lock: self.prompt_lock.clone(),

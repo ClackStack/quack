@@ -419,6 +419,44 @@ async fn compact_native(ctx: &TurnCtx, prefix: &[Message]) -> Result<Sealed, Str
     result.map(|(sealed, _)| sealed)
 }
 
+// Reserve the second line, before any free-form text from the summarizer.
+pub(crate) fn summary_scratchpad(content: &str) -> Option<&str> {
+    content
+        .strip_prefix(compact::SUMMARY_MARKER)?
+        .strip_prefix('\n')?
+        .lines()
+        .next()
+        .filter(|line| quack_tools::scratchpad::is_snapshot(line))
+}
+
+fn carried_scratchpad<'a>(prefix: &'a [Message], name: &str) -> Option<&'a str> {
+    // Only accept successful scratchpad results, never matching text in a file read.
+    let mut calls = &[][..];
+    let mut latest = None;
+    for (index, message) in prefix.iter().enumerate() {
+        match message {
+            Message::User { content, .. } | Message::Compaction { content, .. } if index == 0 => {
+                latest = summary_scratchpad(content);
+            }
+            Message::Assistant { tool_calls, .. } => calls = tool_calls,
+            Message::Tool {
+                call_id, content, ..
+            } => {
+                if calls
+                    .iter()
+                    .any(|call| call.id == *call_id && call.name == name)
+                    && let Some(line) = content.lines().next()
+                    && quack_tools::scratchpad::is_snapshot(line)
+                {
+                    latest = Some(line);
+                }
+            }
+            _ => {}
+        }
+    }
+    latest
+}
+
 fn finish_compaction(
     ctx: &TurnCtx,
     history: &mut Vec<Message>,
@@ -428,11 +466,25 @@ fn finish_compaction(
     native: Option<Sealed>,
 ) {
     let request = compact::carried_request(history, cut);
-    let message = compact::summary_message(summary, request, &turn::changed_files(ctx));
-    let summary_tokens = native.as_ref().map_or_else(
-        || tokens::estimate(summary),
-        |sealed| turn::sealed_compaction_tokens(&sealed.items),
-    );
+    let mut message = compact::summary_message(summary, request, &turn::changed_files(ctx));
+    // Kept turns already contain their snapshots. Copying those here would leak
+    // future notes into the past when rewinding a retained turn.
+    let name = ctx
+        .setup
+        .surface
+        .name_of("scratchpad")
+        .unwrap_or("scratchpad");
+    let notes = carried_scratchpad(&history[..cut], name);
+    if let (Some(line), Message::User { content, .. }) = (notes, &mut message) {
+        content.insert_str(compact::SUMMARY_MARKER.len(), &format!("\n{line}"));
+    }
+    let summary_tokens = native
+        .as_ref()
+        .map_or_else(
+            || tokens::estimate(summary),
+            |sealed| turn::sealed_compaction_tokens(&sealed.items),
+        )
+        .saturating_add(notes.map_or(0, tokens::estimate));
     session::record(
         ctx.log.as_ref(),
         "compaction",

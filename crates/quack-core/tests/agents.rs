@@ -316,6 +316,56 @@ async fn read_only_agents_started_together_run_side_by_side() {
 }
 
 #[tokio::test]
+async fn bundled_explore_skips_approvals_and_reports_gaps_without_leaking_secrets() {
+    use serde_json::json;
+
+    let server = MockServer::start().await;
+    for response in [
+        sse_call("t", "task", json!({"agent":"explore", "prompt":"inspect"})),
+        sse_call("a", "read", json!({"path":"private.txt"})),
+        sse_call("b", "read", json!({"path":"secret.txt"})),
+        sse_text("Partial answer."),
+        sse_text("Done."),
+    ] {
+        Mock::given(method("POST"))
+            .respond_with(response)
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+    }
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let mut loaded = common::workspace(tmp.path(), &server.uri(), r#"["tiny"]"#, "");
+    loaded.settings.permissions.ask = vec!["read:private.txt".into()];
+    loaded.settings.network.secret_guard = quack_config::settings::SecretGuardMode::Ask;
+    loaded.settings.network.secret_guard_local = true;
+    let ws = &loaded.dirs.workspace_root;
+    let token = ["ghp_", "SYNTHETICREVOKED00000000000000000000"].concat();
+    std::fs::write(ws.join("private.txt"), "private marker").expect("private");
+    std::fs::write(ws.join("secret.txt"), format!("TOKEN={token}\n")).expect("secret");
+    let mut engine = Engine::spawn(Arc::new(loaded));
+    submit(&engine, "inspect").await;
+    let events = run_approving(&mut engine).await;
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, Event::ApprovalRequest { .. }))
+    );
+    let requests = bodies(&server).await;
+    assert!(
+        requests
+            .iter()
+            .all(|b| !b.contains(&token) && !b.contains("private marker"))
+    );
+    assert!(requests[2].contains("approval required"));
+    assert!(requests[3].contains("Blocked by Secret Shield"));
+    let parent = &requests[4];
+    assert!(parent.contains("Partial answer."));
+    assert!(parent.contains("read required approval"));
+    assert!(parent.contains("Secret Shield blocked tool:read"));
+    engine.shutdown().await;
+}
+
+#[tokio::test]
 async fn a_working_agent_asks_for_approval_through_the_client() {
     let server = MockServer::start().await;
     Mock::given(method("POST"))

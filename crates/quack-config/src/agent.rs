@@ -35,6 +35,9 @@ pub struct AgentFile {
     /// run at the same time.
     #[serde(default)]
     pub read_only: bool,
+    /// Read-only agents only: skip work requiring approval instead of prompting.
+    #[serde(default)]
+    pub unattended: bool,
     /// `small` (the `[model] small` model), `<provider>/<model>`, or empty for the model
     /// running the turn. Falls back to that model when the one named cannot load.
     #[serde(default)]
@@ -60,7 +63,9 @@ mod tests {
     #[test]
     fn two_lines_are_enough() {
         let a: AgentFile = toml::from_str("description = \"d\"\nprompt = \"p\"").expect("parses");
-        assert!(a.enabled && !a.read_only && a.tools.is_empty() && a.model.is_empty());
+        assert!(
+            a.enabled && !a.read_only && !a.unattended && a.tools.is_empty() && a.model.is_empty()
+        );
     }
 
     #[test]
@@ -72,7 +77,9 @@ mod tests {
                 let text = std::fs::read_to_string(&p).expect("read");
                 let agent = toml::from_str::<AgentFile>(&text)
                     .unwrap_or_else(|e| panic!("{}: {e}", p.display()));
-                match p.file_stem().and_then(|s| s.to_str()) {
+                let id = p.file_stem().and_then(|s| s.to_str());
+                assert_eq!(agent.unattended, id == Some("explore"));
+                match id {
                     Some("explore") => assert_eq!(agent.max_steps, Some(250)),
                     Some("general") => assert_eq!(agent.max_steps, Some(500)),
                     _ => {}

@@ -88,7 +88,9 @@ async fn tour_generates_caches_preserves_prefix_and_survives_resume() {
     let server = MockServer::start().await;
     mount_models(&server).await;
 
-    let loaded = common::workspace(dir.path(), &server.uri(), "[\"tiny\"]", "");
+    let mut loaded = common::workspace(dir.path(), &server.uri(), "[\"tiny\"]", "");
+    // No budget for a verification follow-up after the write and final answer.
+    loaded.settings.agent.max_steps = 2u32.try_into().expect("positive step limit");
 
     // Turn 1: create auth.rs, report cached prompt tokens on the final step so we can prove
     // `/tour` does NOT clobber `last_cache_hit` for `/context`.

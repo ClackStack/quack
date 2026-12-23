@@ -23,6 +23,10 @@
 - Nested files are attached to the first successful tool result whose path is in or below their directory: `read`, `write`, `edit`, and also `glob`/`grep`/`list_dir` on that directory. After a resume, files already attached in the history are not attached again.
 - `/init` generates an `AGENTS.md` for the current repo through a normal agent turn with a built-in prompt template (overridable as `commands/init.md`).
 
+## Architecture references
+
+In trusted projects, the first request can pin a reference index of `ARCHITECTURE.md`, `docs/architecture.md` and `docs/architecture/*.md` in session context. It lists paths and up to three headings per file (eight files, 2 KiB total), respects ignore rules and read permissions, and skips symlinks. These are references, not instructions. Resume reuses the saved context.
+
 ## Skills
 
 ### Format

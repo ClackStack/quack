@@ -29,9 +29,12 @@ def main(args):
         if r.get("window"):
             suite += f"@{r['window'] // 1024}k"
         runs[(suite, r["model"], r["profile"], r.get("planner") or "-")] = r
-    print("| suite | model | profile | planner | pass | steps | tool err | parse | edit fail "
-          "| prompt k (cached) | out k | peak k | compact / pruned | cost | time | failures |")
-    print("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|")
+    header = ("| suite | model | profile | planner | pass | steps | tool err | parse | edit fail "
+              "| redundant reads / cycles / repeated failures | recoveries / recovery steps "
+              "| verification passes / attempts | stale checks | reminders "
+              "| prompt k (cached) | out k | peak k | compact / pruned | cost | time | failures |")
+    print(header)
+    print("|" + "---|" * (header.count("|") - 1))
     total = 0.0
     priced_total = ran_total = 0
     for (suite, model, profile, planner), r in sorted(runs.items()):
@@ -39,6 +42,12 @@ def main(args):
 
         def s(key):
             return sum(x.get(key) or 0 for x in rs)
+
+        def progress(*keys):
+            # Don't present unmeasured trials from older reports as zero incidents.
+            if not rs or any(x.get(k) is None for x in rs for k in keys):
+                return "n/a"
+            return " / ".join(str(s(k)) for k in keys)
 
         costs = [x["cost"] for x in rs if x.get("cost") is not None]
         cost = sum(costs)
@@ -55,7 +64,12 @@ def main(args):
                     if r.get("planned_trials", 0) > len(r["results"]) else "")
         print(f"| {suite} | {model} | {profile} | {planner} | {sum(x['passed'] for x in rs)}/{len(rs)}{coverage} "
               f"| {s('steps')} | {s('tool_errors')} | {s('parse_failures')} "
-              f"| {s('edit_failures')} | {s('prompt_tokens') / 1000:.0f} ({cached:.0f}%) "
+              f"| {s('edit_failures')} "
+              f"| {progress('redundant_reads', 'cycles', 'repeated_failures')} "
+              f"| {progress('recoveries', 'recovery_steps')} "
+              f"| {progress('verification_passes', 'verification_attempts')} "
+              f"| {progress('stale_checks')} | {progress('reminders')} "
+              f"| {s('prompt_tokens') / 1000:.0f} ({cached:.0f}%) "
               f"| {s('completion_tokens') / 1000:.1f} "
               f"| {max((x.get('peak_prompt') or 0 for x in rs), default=0) / 1000:.0f} "
               f"| {s('compactions')} / {s('pruned')} | {cost_label} | {s('seconds'):.0f}s "

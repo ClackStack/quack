@@ -108,6 +108,10 @@ Rules run in order of cheapest information loss first. Each produces a `PruneOp`
 
 User messages and the model's final answers are never pruned by rules 1–6.
 
+## Session scratchpad
+
+`scratchpad` replaces the model's session notes (`findings`, `attempts`, `hypotheses`, `remaining`; 4096 JSON bytes, `{}` clears). Text and native compaction carry forward the latest successful snapshot from the compacted history as model notes, not instructions or long-term memory. Notes in retained turns stay there so rewind can remove them.
+
 ## Compaction (summarization)
 
 Compaction runs when pruning alone can't get usage under the threshold.

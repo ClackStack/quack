@@ -579,6 +579,7 @@ async fn codex_shell_takes_an_argument_list() {
             "index",
             "memory",
             "read",
+            "scratchpad",
             "shell",
             "skill",
             "task",

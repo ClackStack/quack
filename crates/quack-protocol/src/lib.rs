@@ -422,6 +422,22 @@ pub enum Op {
     Shutdown,
 }
 
+/// Counters for one turn, excluding sub-agents (each reports its own turn).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProgressMetrics {
+    pub redundant_reads: u32,
+    pub cycles: u32,
+    pub repeated_failures: u32,
+    pub recoveries: u32,
+    /// Total steps to recovery, not an average.
+    pub recovery_steps: u32,
+    pub verification_attempts: u32,
+    pub verification_passes: u32,
+    pub stale_checks: u32,
+    pub reminders: u32,
+}
+
 /// A notification from the engine to its clients.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
@@ -618,6 +634,10 @@ pub enum Event {
     /// this turn; checklist progress alone (`Plan`) does not signal a submission.
     PlanSubmitted {
         turn: TurnId,
+    },
+    /// Sent once before the terminal event for this turn.
+    TurnProgress {
+        metrics: ProgressMetrics,
     },
     TurnComplete {
         turn: TurnId,

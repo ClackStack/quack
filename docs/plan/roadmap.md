@@ -2,6 +2,12 @@
 
 Milestones are ordered by dependency and value. Each has **exit criteria** that must pass on **Linux, macOS and Windows** in CI before moving on. Dates are left out on purpose; scope is what's fixed.
 
+## Turn progress and session context — 2026-12-23
+
+- Repeated tool sequences get feedback. Heuristic verification after edits can trigger one additional reminder per editing turn within the step budget. Eval reports include progress, recovery and verification counters.
+- Session scratchpad notes survive compaction. Trusted projects can supply an architecture index, and unattended `explore` reports skipped approvals.
+- Fireworks `glm-5p3-flash` smoke run (generic prompt, restricted tool set without delegation, 16k window, 2,048 output tokens, 10 steps): `fix-off-by-one` passed in 4 steps with one successful check ($0.00106). `hard/log-parser` hit the step limit after one recovery ($0.00470 observed, incomplete). These are catalog estimates, not a paired comparison; no profile changes.
+
 ## Harbor & Harness Leaderboard compatibility — 2026-12-22
 
 - **CLI & proxy compatibility (`quack-config`, `quack-core`, `quack-cli`):** added `--reasoning-effort` / `QUACK_REASONING_EFFORT` / `[model] reasoning_effort` (honored even for proxied or unlisted models without declared `reasoning.efforts`), added a conservative cross-provider context-window catalog fallback (`Catalogs::context_window_fallback`, window-only, never cost) so proxied models retain proactive compaction, and fixed `startup::build_setup` so `--yolo` omits misleading sandbox caveats from `shell`'s tool description.

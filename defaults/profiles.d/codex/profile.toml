@@ -59,6 +59,9 @@ name = "ask_user"
 maps_to = "ask_user"
 
 [[tools]]
+name = "scratchpad"
+
+[[tools]]
 name = "memory"
 maps_to = "memory"
 

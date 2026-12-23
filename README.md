@@ -223,7 +223,7 @@ configuration and migration from older modes.
   Reopening a conversation shows saved plans as Markdown without opening another review prompt.
 - **Dual-model planning**: Use a large model to architect the plan (`[model] planner = "..."`) while your daily model carries out the implementation steps.
 - **Sub-agents**: Delegate work to isolated sub-agents using the `task` tool:
-  - `explore`: Read-only scout that searches the codebase and returns file paths and line ranges, keeping exploratory reads out of the primary context.
+  - `explore`: Read-only scout that searches the codebase and returns file paths and line ranges, keeping exploratory reads out of the primary context. It skips and reports work that needs approval instead of prompting.
   - `general`: Executes focused, self-contained implementation tasks.
 
   When a new turn starts (including `/compact`), the terminal and desktop sidebars hide the listed sub-agent runs only if they have all finished. The transcript and `/tasks` still show the run details.
@@ -231,6 +231,8 @@ configuration and migration from older modes.
 
 ### Context & Sessions
 
+- **Progress checks**: Quack flags repeated tool sequences with unchanged results. After code edits, it heuristically recognises build, lint and test commands. If the latest edits lack a passing check, it can remind the model once per editing turn to verify or explain the gap, within the remaining step budget.
+- **Session context**: Trusted projects can supply an index of architecture docs. The `scratchpad` tool keeps brief model notes through compaction, separate from long-term memory.
 - **Smart token management**: Prunes superseded file reads, obsolete tool outputs, and failed attempts before performing compaction.
 - **Lossless compaction**: Compaction preserves the original user prompt and files changed to date.
 - **Context analytics**: `/context` visualizes token distribution across prompts, tools, and history; `/stats` graphs cumulative token usage, latency, and session cost.

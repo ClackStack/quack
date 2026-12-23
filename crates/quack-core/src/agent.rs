@@ -345,7 +345,9 @@ async fn start(
         crate::env::rules(&pool.config),
         setup.instruction_dirs.iter().cloned(),
     ));
+    let unattended = (def.read_only && def.unattended).then(Arc::default);
     let ctx = TurnCtx {
+        unattended: unattended.clone(),
         turn: parent.turn,
         setup,
         perms,
@@ -393,13 +395,23 @@ async fn start(
         planning: false,
     };
     let outcome = turn::run(ctx, Vec::new(), prompt).await;
-    let report = report(
+    let mut report = report(
         &outcome.history,
         cancel.is_cancelled(),
         max_steps,
         outcome.steps,
         outcome.step_limited,
     );
+    if let Some(skipped) = unattended
+        && let Ok(notes) = skipped.lock()
+        && !notes.is_empty()
+    {
+        let reasons = notes.iter().cloned().collect::<Vec<_>>().join("; ");
+        report.text = format!(
+            "Skipped during unattended exploration: {reasons}.\n\n{}",
+            report.text
+        );
+    }
     parent.emit(Event::AgentFinished {
         id,
         ok: report.ok,

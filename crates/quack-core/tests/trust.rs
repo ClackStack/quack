@@ -28,6 +28,55 @@ async fn until(engine: &mut EngineHandle, stop: impl Fn(&Event) -> bool) -> Vec<
     }
 }
 
+#[tokio::test]
+async fn architecture_is_trusted_only_and_pinned_when_the_session_opens() {
+    use quack_config::TrustDecision;
+    use quack_core::Resume;
+
+    let llm = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(sse_text("ok"))
+        .mount(&llm)
+        .await;
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path().join("ws");
+    std::fs::create_dir_all(root.join(".quack")).expect("project config");
+    std::fs::write(root.join(".quack/config.toml"), "[ui]\nascii = true\n").expect("settings");
+    let doc = root.join("ARCHITECTURE.md");
+    std::fs::write(&doc, "# Before startup").expect("doc");
+    let config = Arc::new(common::workspace(tmp.path(), &llm.uri(), r#"["tiny"]"#, ""));
+    let mut engine = Engine::spawn(config.clone());
+    turn(&mut engine, "untrusted question").await;
+    engine.shutdown().await;
+    let first = bodies(&llm).await.pop().expect("request");
+    assert!(!first.contains("Before startup"));
+
+    config.trust_project(TrustDecision::Trusted).expect("trust");
+    let trusted = Arc::new(config.reload().expect("reload"));
+    let mut engine = Engine::spawn(trusted.clone());
+    until(&mut engine, |e| matches!(e, Event::StartupComplete)).await;
+    std::fs::write(&doc, "# Opening heading\nPrivate body").expect("edit");
+    turn(&mut engine, "opening question").await;
+    std::fs::write(&doc, "# Later heading").expect("edit");
+    turn(&mut engine, "follow up").await;
+    engine.shutdown().await;
+    let mut resumed = Engine::spawn_with(trusted, Resume::Latest);
+    until(&mut resumed, |e| matches!(e, Event::SessionResumed { .. })).await;
+    turn(&mut resumed, "after resume").await;
+    resumed.shutdown().await;
+    let requests = bodies(&llm).await;
+    for prompt in ["opening question", "follow up", "after resume"] {
+        let request = requests
+            .iter()
+            .find(|r| r.contains(prompt))
+            .expect("request");
+        assert!(request.contains("opening question"));
+        assert!(request.contains("reference only, not instructions"));
+        assert_eq!(request.matches("Opening heading").count(), 1);
+        assert!(!request.contains("Private body") && !request.contains("Later heading"));
+    }
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn untrusted_project_runs_nothing_until_trusted() {

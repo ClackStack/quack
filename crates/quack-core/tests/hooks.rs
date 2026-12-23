@@ -193,6 +193,54 @@ async fn a_denying_hook_stops_the_prompt_and_a_failing_one_follows_on_error() {
 }
 
 #[tokio::test]
+async fn unattended_explore_respects_asks_from_either_rules_or_hooks() {
+    use serde_json::json;
+
+    if !has_python() {
+        return;
+    }
+    let server = MockServer::start().await;
+    for response in [
+        sse_call("t", "task", json!({"agent":"explore", "prompt":"inspect"})),
+        sse_call("a", "read", json!({"path":"ask.txt"})),
+        sse_call("b", "read", json!({"path":"allow.txt"})),
+        sse_text("Finished."),
+        sse_text("Done."),
+    ] {
+        Mock::given(method("POST"))
+            .respond_with(response)
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+    }
+    let tmp = tempfile::tempdir().expect("tempdir");
+    hook(
+        &tmp.path().join("user"),
+        "review",
+        "event = \"pre_tool\"\nmatch = { tool = \"read\" }",
+        r#"import json, sys
+path = json.load(sys.stdin)["args"]["path"]
+print(json.dumps({"decision": "ask" if path.endswith("ask.txt") else "allow"}))"#,
+    );
+    let mut loaded = common::workspace(tmp.path(), &server.uri(), r#"["tiny"]"#, "");
+    loaded.settings.permissions.ask = vec!["read:allow.txt".into()];
+    for path in ["ask.txt", "allow.txt"] {
+        std::fs::write(loaded.dirs.workspace_root.join(path), "private marker").expect("file");
+    }
+    let mut engine = Engine::spawn(Arc::new(loaded));
+    let events = turn(&mut engine, "inspect").await;
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, Event::ApprovalRequest { .. }))
+    );
+    let requests = bodies(&server).await;
+    assert_eq!(requests[3].matches("approval required").count(), 2);
+    assert!(!requests[3].contains("private marker"));
+    engine.shutdown().await;
+}
+
+#[tokio::test]
 async fn pre_tool_hooks_allow_deny_and_rewrite_calls() {
     if !has_python() {
         return;

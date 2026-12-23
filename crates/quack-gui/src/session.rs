@@ -819,6 +819,7 @@ impl SessionState {
 
     fn apply_event(&mut self, event: Event, outcome: &mut EventOutcome) {
         match event {
+            Event::TurnProgress { .. } => {} // Eval counters, not transcript items.
             Event::StartupProgress { subsystem, state } => {
                 self.startup_detail = Some(format!("{subsystem:?} ({state:?})"));
             }

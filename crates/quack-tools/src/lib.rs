@@ -19,6 +19,7 @@ pub mod permissions;
 mod ps_split;
 mod read;
 mod registry;
+pub mod scratchpad;
 mod search;
 mod shell;
 mod shell_split;

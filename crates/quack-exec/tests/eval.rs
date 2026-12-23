@@ -25,6 +25,24 @@ fn task(suite: &Path, id: &str, toml: &str, files: &[(&str, &str)]) {
     }
 }
 
+#[test]
+fn legacy_results_default_progress_and_new_counters_round_trip() {
+    let legacy = json!({
+        "task": "fix", "category": "edit", "passed": false, "failure": "untested",
+        "steps": 2, "tool_calls": 1, "tool_errors": 0, "parse_failures": 0,
+        "edit_failures": 0, "prompt_tokens": 100, "cached_tokens": 0,
+        "completion_tokens": 10, "compactions": 0, "seconds": 1.0
+    });
+    let mut run: quack_exec::eval::RunResult = serde_json::from_value(legacy).expect("legacy run");
+    assert_eq!(run.progress, quack_protocol::ProgressMetrics::default());
+    run.progress.verification_attempts = 2;
+    let saved = serde_json::to_value(&run).expect("save run");
+    assert_eq!(saved["verification_attempts"], 2);
+    assert_eq!(saved["failure"], "untested");
+    let loaded: quack_exec::eval::RunResult = serde_json::from_value(saved).expect("load run");
+    assert_eq!(loaded.progress, run.progress);
+}
+
 #[tokio::test]
 async fn runs_checks_and_reports() {
     let server = MockServer::start().await;

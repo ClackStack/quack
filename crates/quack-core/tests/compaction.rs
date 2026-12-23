@@ -55,6 +55,146 @@ fn responses_reply(text: &str) -> ResponseTemplate {
     ])
 }
 
+async fn script(server: &MockServer, replies: impl IntoIterator<Item = ResponseTemplate>) {
+    for reply in replies {
+        Mock::given(method("POST"))
+            .respond_with(reply)
+            .up_to_n_times(1)
+            .mount(server)
+            .await;
+    }
+}
+
+#[tokio::test]
+async fn scratchpad_follows_compaction_rewind_fork_and_resume() {
+    use serde_json::json;
+    let server = MockServer::start().await;
+    script(
+        &server,
+        [
+            common::sse_call("a", "scratchpad", json!({"findings":"first-note"})),
+            sse("saved"),
+            common::sse_call("b", "scratchpad", json!({"remaining":"later-note"})),
+            sse("updated"),
+            sse("summary without notes"),
+            sse("after rewind"),
+            sse("another turn"),
+            sse("second summary without notes"),
+            sse("after resume"),
+        ],
+    )
+    .await;
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let loaded = Arc::new(workspace(tmp.path(), &server.uri(), r#"["tiny"]"#));
+    let mut engine = Engine::spawn(loaded.clone());
+    turn(&mut engine, "first").await;
+    turn(&mut engine, "second").await;
+    engine.submit(Op::Compact { focus: None }).await;
+    assert!(compacted(&until_done(&mut engine).await));
+    engine
+        .submit(Op::Rewind {
+            back: 1,
+            conversation: true,
+            files: false,
+            force: false,
+        })
+        .await;
+    engine.submit(Op::ForkSession { title: None }).await;
+    turn(&mut engine, "continue fork").await;
+    let fork = bodies(&server).await.pop().expect("fork request");
+    assert!(
+        fork.contains("first-note") && !fork.contains("later-note"),
+        "{fork}"
+    );
+    turn(&mut engine, "continue again").await;
+    engine.submit(Op::Compact { focus: None }).await;
+    assert!(compacted(&until_done(&mut engine).await));
+    engine.shutdown().await;
+    let mut engine = Engine::spawn_with(loaded, Resume::Latest);
+    turn(&mut engine, "after restart").await;
+    engine.shutdown().await;
+    let last = bodies(&server).await.pop().expect("resumed request");
+    assert!(last.contains("second summary without notes"));
+    assert_eq!(last.matches("first-note").count(), 1);
+    assert!(!last.contains("later-note"));
+}
+
+#[tokio::test]
+async fn scratchpad_is_private_to_each_agent() {
+    use serde_json::json;
+    let server = MockServer::start().await;
+    script(
+        &server,
+        [
+            common::sse_call("a", "scratchpad", json!({"attempts":"parent-only"})),
+            common::sse_call("t", "task", json!({"agent":"general", "prompt":"inspect"})),
+            common::sse_call("b", "scratchpad", json!({"hypotheses":"child-only"})),
+            sse("child report"),
+            sse("done"),
+        ],
+    )
+    .await;
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let loaded = workspace(tmp.path(), &server.uri(), r#"["tiny"]"#);
+    let mut engine = Engine::spawn(Arc::new(loaded));
+    engine
+        .submit(Op::SetPermissionMode {
+            mode: PermissionMode::Yolo,
+        })
+        .await;
+    turn(&mut engine, "delegate").await;
+    engine.shutdown().await;
+    let requests = bodies(&server).await;
+    assert!(requests[3].contains("child-only") && !requests[3].contains("parent-only"));
+    assert!(requests[4].contains("parent-only") && !requests[4].contains("child-only"));
+    assert!(requests[4].contains("child report"));
+}
+
+#[tokio::test]
+async fn native_scratchpad_replays_as_user_level_notes_after_resume() {
+    use serde_json::json;
+    if !quack_providers::supports("openai-responses") {
+        return;
+    }
+    let server = MockServer::start().await;
+    let call = json!({"type":"function_call", "call_id":"a", "name":"scratchpad",
+        "arguments": json!({"findings":"native-note"}).to_string()});
+    let done = json!({"type":"response.completed", "response":{}}).to_string();
+    script(&server, [
+        common::sse_raw(&[
+            json!({"type":"response.output_item.added", "output_index":0, "item":call}).to_string(),
+            json!({"type":"response.function_call_arguments.done", "output_index":0, "arguments":call["arguments"]}).to_string(),
+            json!({"type":"response.output_item.done", "output_index":0, "item":call}).to_string(),
+            done.clone(),
+        ]),
+        responses_reply("saved"),
+        responses_reply("second"),
+        common::sse_raw(&[
+            json!({"type":"response.output_item.done", "output_index":0, "item":{
+                "type":"compaction", "encrypted_content":"sealed-window"}}).to_string(),
+            done,
+        ]),
+        responses_reply("done"),
+    ]).await;
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let loaded = responses_workspace(tmp.path(), &server);
+    let mut engine = Engine::spawn(loaded.clone());
+    turn(&mut engine, "first").await;
+    turn(&mut engine, "next").await;
+    engine.submit(Op::Compact { focus: None }).await;
+    assert!(compacted(&until_done(&mut engine).await));
+    engine.shutdown().await;
+    let mut engine = Engine::spawn_with(loaded, Resume::Latest);
+    turn(&mut engine, "continue").await;
+    engine.shutdown().await;
+    let requests = server.received_requests().await.expect("requests");
+    let resumed: serde_json::Value = requests[4].body_json().expect("resumed");
+    let input = &resumed["input"];
+    assert_eq!(input[0]["encrypted_content"], "sealed-window");
+    assert_eq!(input[2]["role"], "user");
+    assert!(input[2]["content"].to_string().contains("native-note"));
+}
+
 #[tokio::test]
 async fn native_compaction_replays_the_window_and_kept_reasoning_after_resume() {
     use serde_json::json;
@@ -211,7 +351,7 @@ async fn native_compaction_falls_back_at_the_threshold_when_the_route_is_unavail
         .window = Some(20_000);
     let mut engine = Engine::spawn(loaded);
     let big = "x".repeat(17_000);
-    turn(&mut engine, &format!("FIRST {big}")).await;
+    turn(&mut engine, &format!("FIRST {}", &big[..15_500])).await;
     turn(&mut engine, &format!("SECOND {big}")).await;
     let events = turn(&mut engine, &format!("THIRD {big}")).await;
     assert!(compacted(&events));
@@ -236,14 +376,21 @@ async fn compacts_at_the_threshold_and_resumes_compacted() {
         .respond_with(sse("SUMMARY-TEXT"))
         .mount(&server)
         .await;
+    // Put the extra padding in the second *reply*: it must fill the summary budget
+    // without pushing the second request over the threshold as tool schemas grow.
+    Mock::given(method("POST"))
+        .and(body_string_contains("SECOND"))
+        .respond_with(sse(&"y".repeat(4_000)))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
     Mock::given(method("POST"))
         .and(path("/v1/chat/completions"))
         .respond_with(sse("ok"))
         .mount(&server)
         .await;
 
-    // Budget 17,000 tokens, threshold 13,600. Each prompt is about 4,900 tokens, so the
-    // third request goes over and the first two turns get summarized.
+    // Budget 17,000 tokens, threshold 13,600. Only the third request goes over.
     let tmp = tempfile::tempdir().expect("tempdir");
     let loaded = Arc::new(workspace(
         tmp.path(),
@@ -253,7 +400,7 @@ async fn compacts_at_the_threshold_and_resumes_compacted() {
     let big = "x".repeat(17_000);
     let mut engine = Engine::spawn(loaded.clone());
     assert!(!compacted(
-        &turn(&mut engine, &format!("FIRST {big}")).await
+        &turn(&mut engine, &format!("FIRST {}", &big[..15_500])).await
     ));
     assert!(!compacted(
         &turn(&mut engine, &format!("SECOND {big}")).await
@@ -393,7 +540,7 @@ async fn three_turns(server: &MockServer, tmp: &std::path::Path) -> Vec<Event> {
     ));
     let big = "x".repeat(17_000);
     let mut engine = Engine::spawn(loaded);
-    turn(&mut engine, &format!("FIRST {big}")).await;
+    turn(&mut engine, &format!("FIRST {}", &big[..15_500])).await;
     turn(&mut engine, &format!("SECOND {big}")).await;
     let third = turn(&mut engine, &format!("THIRD {big}")).await;
     engine.shutdown().await;
@@ -499,7 +646,7 @@ async fn the_summary_lists_the_files_the_session_changed() {
             mode: PermissionMode::Allow,
         })
         .await;
-    turn(&mut engine, &format!("FIRST {big}")).await;
+    turn(&mut engine, &format!("FIRST {}", &big[..15_500])).await;
     assert!(ws.join("notes.txt").exists());
     turn(&mut engine, &format!("SECOND {big}")).await;
     assert!(compacted(&turn(&mut engine, &format!("THIRD {big}")).await));
@@ -544,7 +691,7 @@ async fn a_context_window_setting_caps_the_models_window() {
     let big = "x".repeat(17_000);
     let mut engine = Engine::spawn(loaded);
     assert!(!compacted(
-        &turn(&mut engine, &format!("FIRST {big}")).await
+        &turn(&mut engine, &format!("FIRST {}", &big[..15_500])).await
     ));
     assert!(!compacted(
         &turn(&mut engine, &format!("SECOND {big}")).await
@@ -578,7 +725,7 @@ async fn compact_at_triggers_before_long_context_cliff() {
     let big = "x".repeat(17_000);
     let mut engine = Engine::spawn(loaded);
     assert!(!compacted(
-        &turn(&mut engine, &format!("FIRST {big}")).await
+        &turn(&mut engine, &format!("FIRST {}", &big[..15_500])).await
     ));
     assert!(!compacted(
         &turn(&mut engine, &format!("SECOND {big}")).await

@@ -4244,6 +4244,7 @@ dependencies = [
 name = "quack-instructions"
 version = "0.0.0"
 dependencies = [
+ "ignore",
  "tempfile",
  "toml",
 ]

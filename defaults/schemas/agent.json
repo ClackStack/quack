@@ -58,6 +58,11 @@
         "type": "string"
       },
       "type": "array"
+    },
+    "unattended": {
+      "default": false,
+      "description": "Read-only agents only: skip work requiring approval instead of prompting.",
+      "type": "boolean"
     }
   },
   "required": [
