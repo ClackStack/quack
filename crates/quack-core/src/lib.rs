@@ -7,6 +7,7 @@ mod agent;
 pub mod atif;
 mod audit;
 pub mod checks;
+pub mod commontraces;
 mod compat;
 mod context;
 pub mod doctor;

@@ -321,6 +321,16 @@ pub(crate) struct Replayed {
 
 /// Rebuild model history, the display transcript and the plan from a session's records.
 pub(crate) fn replay(records: &[Record]) -> Replayed {
+    replay_with_messages(records, &mut Vec::new(), |_, _| None::<()>)
+}
+
+/// Collect original messages alongside the display transcript. Unlike model history,
+/// this stream survives pruning and compaction, but follows the same rewinds as `items`.
+pub(crate) fn replay_with_messages<T>(
+    records: &[Record],
+    messages: &mut Vec<T>,
+    project: impl Fn(&Message, &Record) -> Option<T>,
+) -> Replayed {
     let mut history = Vec::new();
     let mut items = Vec::new();
     let mut turns: u32 = 0;
@@ -332,8 +342,8 @@ pub(crate) fn replay(records: &[Record]) -> Replayed {
     let mut planner_start: Option<usize> = None;
     let mut session_context: Option<String> = None;
     let mut saved_tours = std::collections::HashMap::new();
-    // `(history index, items length)` at each user message, to cut the transcript on rewind.
-    let mut marks: Vec<(usize, usize)> = Vec::new();
+    // History index and both transcript lengths at each user message.
+    let mut marks: Vec<(usize, usize, usize)> = Vec::new();
     for r in records {
         match r.kind.as_str() {
             "message" => {
@@ -347,7 +357,7 @@ pub(crate) fn replay(records: &[Record]) -> Replayed {
                 match &m {
                     Message::User { content, .. } => {
                         turns += 1;
-                        marks.push((history.len(), items.len()));
+                        marks.push((history.len(), items.len(), messages.len()));
                         items.push(ReplayItem::User {
                             text: content.clone(),
                         });
@@ -409,6 +419,9 @@ pub(crate) fn replay(records: &[Record]) -> Replayed {
                     }
                     _ => {}
                 }
+                if let Some(message) = project(&m, r) {
+                    messages.push(message);
+                }
                 history.push(m);
             }
             "tool" => {
@@ -461,8 +474,8 @@ pub(crate) fn replay(records: &[Record]) -> Replayed {
                     mcp_usage.on_compaction(cut);
                     planner_start =
                         planner_start.map(|start| if start >= cut { start - cut + 1 } else { 0 });
-                    marks.retain(|(i, _)| *i >= cut);
-                    for (i, _) in &mut marks {
+                    marks.retain(|(i, ..)| *i >= cut);
+                    for (i, ..) in &mut marks {
                         *i = *i - cut + 1;
                     }
                     items.push(ReplayItem::Compacted);
@@ -477,11 +490,12 @@ pub(crate) fn replay(records: &[Record]) -> Replayed {
                 else {
                     continue;
                 };
-                if let Some(&(_, len)) = marks.iter().find(|(i, _)| *i == to) {
+                if let Some(&(_, len, message_len)) = marks.iter().find(|(i, ..)| *i == to) {
                     items.truncate(len);
+                    messages.truncate(message_len);
                 }
-                let dropped = marks.iter().filter(|(i, _)| *i >= to).count();
-                marks.retain(|(i, _)| *i < to);
+                let dropped = marks.iter().filter(|(i, ..)| *i >= to).count();
+                marks.retain(|(i, ..)| *i < to);
                 turns = turns.saturating_sub(u32::try_from(dropped).unwrap_or(u32::MAX));
                 history.truncate(to);
                 loaded_skills.truncate(to);
@@ -496,7 +510,7 @@ pub(crate) fn replay(records: &[Record]) -> Replayed {
                     .and_then(serde_json::Value::as_u64)
                     .and_then(|t| usize::try_from(t).ok())
                 {
-                    marks.retain(|(i, _)| *i < to);
+                    marks.retain(|(i, ..)| *i < to);
                     history.truncate(to);
                     loaded_skills.truncate(to);
                     mcp_usage.truncate(to);

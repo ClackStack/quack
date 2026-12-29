@@ -103,7 +103,9 @@ parallel `quack exec` or CI runs on the same repository.
 | `quack trust [trusted\|settings-only\|ignored]` | Inspect or decide whether the current repo's `.quack/` loads |
 | `quack login [provider]` / `quack logout` | Sign in to or revoke a browser-authenticated provider (`[auth]`, e.g. ChatGPT plan) |
 | `quack mcp ...` | List, add, enable, disable, remove, or OAuth sign in/out of MCP servers (`list`, `add`, `enable`, `disable`, `remove`, `login`, `logout`) |
-| `quack sessions [prune]` | List saved sessions, or prune older ones (`--older-than 30d`, `--all`, `--dry-run`) |
+| `quack sessions` | List saved sessions for this project |
+| `quack sessions export <id> --format commontraces --out <file>` | Save one local trace for CommonTraces review |
+| `quack sessions prune` | Prune older sessions (`--older-than 30d`, `--all`, `--dry-run`) |
 | `quack exec "..."` | Run a single turn headlessly for scripts or CI pipelines (`-p` shorthand) |
 | `quack acp` | Start an Agent Client Protocol server for Zed, JetBrains, Neovim, or VS Code |
 | `quack gui [PATH...]` | Launch `quack-gui` on one or more folders (merging with restored tabs unless `--no-restore`; also `/gui` inside the TUI) |
@@ -278,6 +280,19 @@ Example configuration for Zed (`settings.json`):
 The editor panel receives streaming replies, reasoning steps, tool diffs, sub-agent tool calls, slash command lists, session titles, image attachments, `session/list`, permission approval prompts, and checklist updates directly from quack — plus optional editor-routed `fs/*` and `terminal/*` delegation (`[tools] acp_client_fs` / `acp_client_terminal`).
 
 ---
+
+## Preparing a trace for CommonTraces
+
+Run `quack sessions` in your project and choose one session ID or unique prefix. Use a new file in a private directory outside version control. For example, with the [CommonTraces CLI](https://commontraces.org/) installed:
+
+```sh
+quack sessions export <id> --format commontraces --out ~/trace.json
+commontraces prep ~/trace.json --json
+```
+
+**Neither step uploads the trace.** Quack writes an unredacted OpenAI-style message list. It includes prompts, steering, replies, tool arguments and results, but not separate session context, reasoning, images, child logs or rewound turns. Messages can still contain hook output, private code and secrets.
+
+`prep` cleans locally and may download scanning tools on first use. Read the entire cleaned file (`path`) and any `review` report, including uncertain matches. Remove sensitive material and keep the raw export private. If you decide to contribute, follow the [CommonTraces instructions](https://commontraces.org/skill.md) with only the reviewed, cleaned file. Published traces are public domain, and downloaded copies cannot be recalled.
 
 ## Installation Options
 

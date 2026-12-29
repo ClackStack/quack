@@ -2,6 +2,10 @@
 
 Milestones are ordered by dependency and value. Each has **exit criteria** that must pass on **Linux, macOS and Windows** in CI before moving on. Dates are left out on purpose; scope is what's fixed.
 
+## Local CommonTraces export — 2026-12-28
+
+- `quack sessions export <id> --format commontraces --out <file>` writes one saved session for local review with `commontraces prep`. No automatic discovery, cleaning or upload.
+
 ## Turn progress and session context — 2026-12-23
 
 - Repeated tool sequences get feedback. Heuristic verification after edits can trigger one additional reminder per editing turn within the step budget. Eval reports include progress, recovery and verification counters.

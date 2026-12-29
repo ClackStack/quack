@@ -142,6 +142,9 @@ fn main() -> ExitCode {
         Cmd::Update => block_on(update::run(&loaded)),
         Cmd::Sessions { cmd } => code(match cmd {
             None => commands::sessions(&loaded),
+            Some(SessionsCmd::Export { id, format, out }) => {
+                commands::sessions_export(&loaded, &id, format, &out)
+            }
             Some(SessionsCmd::Prune {
                 older_than,
                 all,

@@ -183,6 +183,28 @@ pub(crate) fn sessions(loaded: &Loaded) -> i32 {
     exit::OK
 }
 
+pub(crate) fn sessions_export(
+    loaded: &Loaded,
+    id: &str,
+    format: crate::cli::SessionFormat,
+    out: &Path,
+) -> i32 {
+    let result = match format {
+        crate::cli::SessionFormat::Commontraces => {
+            quack_core::commontraces::export_session(loaded, id, out)
+        }
+    };
+    if let Err(e) = result {
+        eprintln!("error: {e}");
+        return exit::AGENT_ERROR;
+    }
+    println!("Saved {} locally. Nothing was uploaded.", out.display());
+    eprintln!(
+        "This trace may contain secrets or private code. Run `commontraces prep` and review the cleaned file before sharing."
+    );
+    exit::OK
+}
+
 pub(crate) fn sessions_prune(
     loaded: &Loaded,
     older_than: Option<&str>,

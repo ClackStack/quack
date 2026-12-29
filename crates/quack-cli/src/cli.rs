@@ -125,7 +125,7 @@ pub(crate) enum Cmd {
         #[command(subcommand)]
         cmd: ConfigCmd,
     },
-    /// List or prune saved sessions for this project.
+    /// List, export or prune saved sessions for this project.
     Sessions {
         #[command(subcommand)]
         cmd: Option<SessionsCmd>,
@@ -372,6 +372,16 @@ pub(crate) enum CatalogCmd {
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum SessionsCmd {
+    /// Write a local, unredacted trace for review. Does not upload anything.
+    Export {
+        /// Session ID or unique prefix from `quack sessions`.
+        id: String,
+        #[arg(long, value_enum)]
+        format: SessionFormat,
+        /// New JSON file to create.
+        #[arg(long, value_name = "FILE")]
+        out: PathBuf,
+    },
     /// Delete saved sessions older than a threshold.
     Prune {
         /// Remove sessions not updated within this duration (e.g. `30d`, `2w`, `12h`).
@@ -385,6 +395,11 @@ pub(crate) enum SessionsCmd {
         #[arg(long)]
         dry_run: bool,
     },
+}
+
+#[derive(Debug, Clone, ValueEnum)]
+pub(crate) enum SessionFormat {
+    Commontraces,
 }
 
 #[derive(Debug, Subcommand)]
@@ -410,6 +425,15 @@ pub(crate) enum ConfigCmd {
 #[cfg(test)]
 mod mode_tests {
     use super::*;
+
+    #[test]
+    fn export_requires_a_session_and_output_path() {
+        let args = ["quack", "sessions", "export", "--format", "commontraces"];
+        assert!(Cli::try_parse_from(args).is_err());
+        assert!(Cli::try_parse_from(args.into_iter().chain(["abc"])).is_err());
+        Cli::try_parse_from(args.into_iter().chain(["abc", "--out", "trace.json"]))
+            .expect("local CommonTraces export");
+    }
 
     #[test]
     fn planning_and_automatic_approvals_can_be_selected_together() {
