@@ -430,7 +430,7 @@ info  network       llm.internal.example · policy allows only llm.internal.exam
 | `default` | `""` | Default model in format `<provider>/<model>` or `<provider>/<alias>` |
 | `small` | `""` | Fast model for summaries, titles, and `explore` sub-agent |
 | `planner` | `""` | Dedicated model for plan mode (falls back to active model) |
-| `remember_last` | `true` | Resume with the most recently used model |
+| `remember_last` | `false` | Start new sessions with the most recently used model instead of `default` |
 | `profile` | `""` | Force a specific prompt profile across all models |
 | `reasoning_effort` | `""` | Override reasoning effort (`none`, `low`, `medium`, `high`, `xhigh`, …) even for proxied/unlisted models (also `--reasoning-effort` or `QUACK_REASONING_EFFORT`) |
 

@@ -1,4 +1,5 @@
-//! The model last switched to is the one the next start uses, while it is available.
+//! New sessions default to `[model] default`; opting into `model.remember_last = true`
+//! restores the last switched model on subsequent starts while it is available.
 
 mod common;
 
@@ -39,22 +40,72 @@ async fn switched(engine: &mut EngineHandle) -> String {
     }
 }
 
-fn set_default(root: &std::path::Path, model: &str) {
-    std::fs::write(
-        root.join("user").join("config.toml"),
-        format!("[model]\ndefault = \"{model}\"\n"),
-    )
-    .expect("config");
+fn write_model_config(root: &std::path::Path, model: &str, remember_last: Option<bool>) {
+    let mut text = format!("[model]\ndefault = \"{model}\"\n");
+    if let Some(remember) = remember_last {
+        text.push_str(&format!("remember_last = {remember}\n"));
+    }
+    std::fs::write(root.join("user").join("config.toml"), text).expect("config");
 }
 
 #[tokio::test]
-async fn a_switched_model_is_used_at_the_next_start() {
+async fn new_sessions_default_to_the_configured_default_model() {
     let server = MockServer::start().await;
     let tmp = tempfile::tempdir().expect("tempdir");
     let models = r#"["small", "big"]"#;
     let start = || {
         let loaded = workspace(tmp.path(), &server.uri(), models, "");
-        set_default(tmp.path(), "mock/small");
+        write_model_config(tmp.path(), "mock/big", None);
+        Engine::spawn(Arc::new(loaded.reload().expect("reload")))
+    };
+
+    // Even if `state.toml` holds an older `last_model`, startup uses `model.default`.
+    std::fs::create_dir_all(tmp.path().join("data")).expect("data dir");
+    std::fs::write(
+        tmp.path().join("data").join("state.toml"),
+        "last_model = \"mock/small\"\n",
+    )
+    .expect("state");
+
+    let mut engine = start();
+    assert_eq!(started(&mut engine).await.0, "mock/big");
+
+    // Switching models in a session only affects that session.
+    engine
+        .submit(Op::SetModel {
+            provider: ProviderId("mock".into()),
+            model: ModelId("small".into()),
+        })
+        .await;
+    assert_eq!(switched(&mut engine).await, "mock/small");
+
+    // Opening a new session in-place (`/new`) returns to the default large model.
+    engine.submit(Op::NewSession).await;
+    assert_eq!(switched(&mut engine).await, "mock/big");
+
+    // Switch again and restart: the next launch also defaults to `model.default`.
+    engine
+        .submit(Op::SetModel {
+            provider: ProviderId("mock".into()),
+            model: ModelId("small".into()),
+        })
+        .await;
+    assert_eq!(switched(&mut engine).await, "mock/small");
+    engine.shutdown().await;
+
+    let mut engine = start();
+    assert_eq!(started(&mut engine).await.0, "mock/big");
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_switched_model_is_used_at_the_next_start_when_remember_last_is_enabled() {
+    let server = MockServer::start().await;
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let models = r#"["small", "big"]"#;
+    let start = || {
+        let loaded = workspace(tmp.path(), &server.uri(), models, "");
+        write_model_config(tmp.path(), "mock/small", Some(true));
         // Read again so the default just written is in effect.
         Engine::spawn(Arc::new(loaded.reload().expect("reload")))
     };
@@ -67,6 +118,10 @@ async fn a_switched_model_is_used_at_the_next_start() {
             model: ModelId("big".into()),
         })
         .await;
+    assert_eq!(switched(&mut engine).await, "mock/big");
+
+    // With `remember_last = true`, `/new` also keeps the remembered model.
+    engine.submit(Op::NewSession).await;
     assert_eq!(switched(&mut engine).await, "mock/big");
     engine.shutdown().await;
 

@@ -618,6 +618,16 @@ mod tests {
         assert_eq!(none.remembered_model(), None, "nothing remembered yet");
         crate::save_last_model(&f.root.join("data"), "b/last").expect("save");
 
+        // Off by default: new sessions stay on `model.default`.
+        let default_off = f.load();
+        assert_eq!(default_off.remembered_model(), None);
+        assert_eq!(default_off.settings.model.default, "a/default");
+
+        // Opting in with `remember_last = true` replaces a personal default.
+        f.write(
+            "user/config.toml",
+            "[model]\ndefault = \"a/default\"\nremember_last = true",
+        );
         let l = f.load();
         assert_eq!(l.remembered_model().as_deref(), Some("b/last"));
         assert_eq!(l.settings.model.default, "a/default", "config is untouched");
@@ -626,6 +636,10 @@ mod tests {
         let cli = f.load_opts(|o| o.model = Some("c/cli".into()));
         assert_eq!(cli.remembered_model(), None);
         let mut env = Fixture::new();
+        env.write(
+            "user/config.toml",
+            "[model]\ndefault = \"a/default\"\nremember_last = true",
+        );
         env.vars.insert("QUACK_MODEL".into(), "d/env".into());
         crate::save_last_model(&env.root.join("data"), "b/last").expect("save");
         assert_eq!(env.load().remembered_model(), None);
@@ -652,7 +666,10 @@ mod tests {
             "[model]\ndefault = \"a/default\"\nremember_last = false",
         );
         assert_eq!(f.load().remembered_model(), None);
-        f.write("user/config.toml", "[model]\ndefault = \"a/default\"");
+        f.write(
+            "user/config.toml",
+            "[model]\ndefault = \"a/default\"\nremember_last = true",
+        );
         f.write(
             "system/config.toml",
             "[model]\ndefault = \"s/locked\"\n[policy]\nlocked = [\"model.default\"]",

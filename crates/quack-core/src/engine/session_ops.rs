@@ -346,21 +346,35 @@ impl Engine {
         self.on_reread(Ok(Box::new(loaded)), None, &reload).await;
     }
 
-    /// Replace the conversation with a saved session or an empty one, keeping the model.
+    /// Replace the conversation with a saved session (keeping the model) or an empty
+    /// session (defaulting to the configured default model).
     pub(super) fn switch_session(&mut self, target: Option<SessionId>) {
+        let resumed = target.is_some();
         // Start from the session's own model, not the previous session's planner.
-        self.restore_editor();
+        // For a new session, restore silently so we don't emit an intermediate model
+        // switch or record one in the closing session's log.
+        if resumed {
+            self.restore_editor();
+        } else if let Some(c) = &mut self.convo
+            && let Some(editor) = c.editor.take()
+        {
+            c.setup = editor;
+            c.reset_transient();
+            c.plan_start = None;
+            self.session.model = Some(c.setup.model_ref.clone());
+            self.session.profile = c.setup.profile.id.clone();
+            c.setup.provider.set_ledger(self.ledger.clone());
+        }
         let Some(setup) = self.convo.as_ref().map(|c| c.setup.clone()) else {
             return self.warn("no model is ready; sessions open once one is".into());
         };
         if target.as_ref() == Some(&self.session.id) {
             return self.warn("already in this session".into());
         }
-        let source = if target.is_some() { "resume" } else { "new" };
+        let source = if resumed { "resume" } else { "new" };
         if let Some(end) = self.session_hooks(HookEvent::SessionEnd, "switch") {
             drop(end); // runs on; nothing waits for it
         }
-        let resumed = target.is_some();
         let (history, plan, loaded_skills) = match target {
             Some(id) => {
                 self.sync_log();
@@ -413,28 +427,35 @@ impl Engine {
             c.reset_transient();
         }
         self.pool = None;
-        if let Some(setup) = self.convo.as_ref().map(|c| c.setup.clone()) {
-            self.configure_reasoning(&setup);
-        }
         self.restore_modes();
         self.emit(Event::Plan { checklist: plan });
         self.emit(Event::LoadedSkills {
             skills: skill_names,
         });
         self.emit_mode();
+        if !resumed {
+            self.emit_mcp_usage();
+        }
+        self.start_context = self.session_hooks(HookEvent::SessionStart, source);
+        if !resumed
+            && let Some((provider, model)) = self.new_session_model()
+            && !setup_ops::matches_setup(&setup, &provider, &model)
+        {
+            self.switch_to(Role::NewSession, provider, model);
+            return;
+        }
+        if let Some(setup) = self.convo.as_ref().map(|c| c.setup.clone()) {
+            self.configure_reasoning(&setup);
+        }
         if self.in_plan_mode() {
             self.start_planner();
         }
         self.emit(Event::SessionConfigured {
             session: Box::new(self.session.clone()),
         });
-        if !resumed {
-            self.emit_mcp_usage();
-        }
         if resumed {
             self.stats_report();
         }
-        self.start_context = self.session_hooks(HookEvent::SessionStart, source);
     }
 
     pub(super) fn list_sessions(&self) {

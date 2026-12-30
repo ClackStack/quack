@@ -1,39 +1,60 @@
 //! `quack update`: says whether a new version is out and how to get it for this install.
 //! It changes nothing: quack has no self-updater (docs/plan/14-packaging-and-distribution.md).
 
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 
 use quack_config::Loaded;
 use quack_core::checks::{self, CURRENT};
 use quack_exec::exit;
+
+/// Release endpoint from Cargo metadata, used only to format manual-update instructions when
+/// `updates.url` is unset (no request is made to it).
+const DEFAULT_RELEASES_URL: &str = concat!(env!("CARGO_PKG_REPOSITORY"), "/releases/latest");
 
 pub(crate) async fn run(config: &Loaded) -> i32 {
     let latest = match checks::latest_version(config).await {
         Ok(latest) => latest,
         Err(e) => {
             eprintln!("error: {e}");
+            if config.settings.updates.url.trim().is_empty() {
+                let exe = current_exe();
+                let plucked = quack_config::is_plucked_defaults(config.dirs.defaults.as_deref());
+                eprintln!("{}", manual_update(exe.as_deref(), plucked));
+            }
             return exit::AGENT_ERROR;
         }
     };
-    let url = &config.settings.updates.url;
+    let url = config.settings.updates.url.trim();
     match latest {
         None => println!("quack {CURRENT}; {url} has no release yet."),
         Some(l) if !checks::is_newer(&l, CURRENT) => println!("quack {CURRENT} is up to date."),
         Some(l) => {
             println!("quack {l} is available (you have {CURRENT}).\n");
-            let exe = std::env::current_exe().and_then(std::fs::canonicalize);
+            let exe = current_exe();
             let plucked = quack_config::is_plucked_defaults(config.dirs.defaults.as_deref());
-            println!("{}", how_to_update(exe.ok().as_deref(), url, plucked));
+            println!("{}", how_to_update(exe.as_deref(), url, plucked));
         }
     }
     exit::OK
 }
 
-/// What to do for the way this binary was installed, going by where it lives.
-fn how_to_update(exe: Option<&Path>, url: &str, plucked: bool) -> String {
+fn current_exe() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    Some(std::fs::canonicalize(&exe).unwrap_or(exe))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum UpdateMethod {
+    Command(String),
+    FromSource,
+    PackageManager(String),
+    Url(String),
+}
+
+fn update_method(exe: Option<&Path>, url: &str, plucked: bool) -> UpdateMethod {
     let releases = url.strip_suffix("/latest").unwrap_or(url);
     let Some(exe) = exe else {
-        return format!("Get it from {releases}");
+        return UpdateMethod::Url(releases.to_owned());
     };
     let parts: Vec<&str> = exe
         .components()
@@ -45,31 +66,65 @@ fn how_to_update(exe: Option<&Path>, url: &str, plucked: bool) -> String {
     if let Some(i) = parts.iter().position(|p| *p == "Cellar")
         && let Some(formula) = parts.get(i + 1)
     {
-        return format!("  brew upgrade {formula}");
+        return UpdateMethod::Command(format!("brew upgrade {formula}"));
     }
     if parts.contains(&"target") || parts.contains(&".cargo") {
-        return "This binary was built from source: pull and build again.".to_owned();
+        return UpdateMethod::FromSource;
     }
     if url.strip_suffix("/latest").is_some() {
-        return script_command(url, plucked);
+        return UpdateMethod::Command(script_command(url, plucked));
     }
     if exe.starts_with("/usr/bin") {
-        return format!("Update it with your package manager, or from {releases}");
+        return UpdateMethod::PackageManager(releases.to_owned());
     }
-    format!("Get it from {url}")
+    UpdateMethod::Url(url.to_owned())
+}
+
+/// What to do for the way this binary was installed, going by where it lives.
+fn how_to_update(exe: Option<&Path>, url: &str, plucked: bool) -> String {
+    match update_method(exe, url, plucked) {
+        UpdateMethod::Command(cmd) => format!("  {cmd}"),
+        UpdateMethod::FromSource => {
+            "This binary was built from source: pull and build again.".to_owned()
+        }
+        UpdateMethod::PackageManager(releases) => {
+            format!("Update it with your package manager, or from {releases}")
+        }
+        UpdateMethod::Url(u) => format!("Get it from {u}"),
+    }
+}
+
+/// Manual update instruction printed when no `updates.url` source is configured.
+fn manual_update(exe: Option<&Path>, plucked: bool) -> String {
+    match update_method(exe, DEFAULT_RELEASES_URL, plucked) {
+        UpdateMethod::Command(cmd) => format!("  help: to update manually, run: {cmd}"),
+        UpdateMethod::FromSource => {
+            "  help: to update manually, pull and build from source again".to_owned()
+        }
+        UpdateMethod::PackageManager(releases) => {
+            format!(
+                "  help: to update manually, use your package manager or download from {releases}"
+            )
+        }
+        UpdateMethod::Url(u) => format!("  help: to update manually, download from {u}"),
+    }
 }
 
 fn script_command(url: &str, plucked: bool) -> String {
-    if cfg!(windows) {
+    script_command_for(url, plucked, cfg!(windows))
+}
+
+fn script_command_for(url: &str, plucked: bool, windows: bool) -> String {
+    if windows {
         if plucked {
-            format!("  & ([scriptblock]::Create((irm {url}/download/install.ps1))) -Plucked")
+            format!("& ([scriptblock]::Create((irm {url}/download/install.ps1))) -Plucked")
         } else {
-            format!("  irm {url}/download/install.ps1 | iex")
+            format!("irm {url}/download/install.ps1 | iex")
         }
     } else if plucked {
-        format!("  curl -fsSL {url}/download/install.sh | sh -s -- --plucked")
+        format!("curl -fsSL {url}/download/install.sh | sh -s -- --plucked")
     } else {
-        format!("  curl -fsSL {url}/download/install.sh | sh")
+        format!("curl -fsSL {url}/download/install.sh | sh")
     }
 }
 
@@ -152,5 +207,70 @@ mod tests {
         let empty = tmp.path().join("empty");
         std::fs::create_dir_all(&empty).expect("mkdir");
         assert!(!quack_config::is_plucked_defaults(Some(&empty)));
+    }
+
+    #[test]
+    fn script_commands_cover_unix_and_windows_plucked_modes() {
+        assert_eq!(
+            script_command_for(URL, false, false),
+            format!("curl -fsSL {URL}/download/install.sh | sh")
+        );
+        assert_eq!(
+            script_command_for(URL, true, false),
+            format!("curl -fsSL {URL}/download/install.sh | sh -s -- --plucked")
+        );
+        assert_eq!(
+            script_command_for(URL, false, true),
+            format!("irm {URL}/download/install.ps1 | iex")
+        );
+        assert_eq!(
+            script_command_for(URL, true, true),
+            format!("& ([scriptblock]::Create((irm {URL}/download/install.ps1))) -Plucked")
+        );
+    }
+
+    #[test]
+    fn manual_update_hint_matches_install_kind_and_plucked_state() {
+        let brew = manual_update(
+            Some(Path::new("/opt/homebrew/Cellar/quack/0.5.0/bin/quack")),
+            false,
+        );
+        assert_eq!(brew, "  help: to update manually, run: brew upgrade quack");
+
+        let from_source = manual_update(
+            Some(Path::new("/home/a/src/quack/target/debug/quack")),
+            true,
+        );
+        assert_eq!(
+            from_source,
+            "  help: to update manually, pull and build from source again"
+        );
+
+        let unknown_exe = manual_update(None, false);
+        assert_eq!(
+            unknown_exe,
+            format!(
+                "  help: to update manually, download from {}/releases",
+                env!("CARGO_PKG_REPOSITORY")
+            )
+        );
+
+        let installed = manual_update(Some(Path::new("/usr/bin/quack")), false);
+        assert_eq!(
+            installed,
+            format!(
+                "  help: to update manually, run: {}",
+                script_command(DEFAULT_RELEASES_URL, false)
+            )
+        );
+
+        let installed_plucked = manual_update(Some(Path::new("/usr/bin/quack")), true);
+        assert_eq!(
+            installed_plucked,
+            format!(
+                "  help: to update manually, run: {}",
+                script_command(DEFAULT_RELEASES_URL, true)
+            )
+        );
     }
 }

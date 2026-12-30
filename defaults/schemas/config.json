@@ -327,8 +327,8 @@
           "type": "string"
         },
         "remember_last": {
-          "default": true,
-          "description": "Start with the model last switched to, when it is still available. A project's\n`model.default`, `QUACK_MODEL` and `-m` still win; `default` is the fallback.",
+          "default": false,
+          "description": "Start new sessions with the model last switched to instead of a personal\n`model.default`, when it is still available. Off by default so new sessions use\n`model.default`. A project's `model.default`, `QUACK_MODEL`, `-m` and policy locks\nstill win; `default` is the fallback.",
           "type": "boolean"
         },
         "small": {
@@ -862,7 +862,7 @@
         "planner": "",
         "profile": "",
         "reasoning_effort": "",
-        "remember_last": true,
+        "remember_last": false,
         "small": ""
       }
     },

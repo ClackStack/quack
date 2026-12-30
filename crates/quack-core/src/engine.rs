@@ -187,7 +187,8 @@ impl Conversation {
 }
 
 /// Which slot a model switch fills: the session's model, its saved editor model while a
-/// planner is active in plan mode, or the planner itself.
+/// planner is active in plan mode, the default model for a fresh `/new` session, or the
+/// planner itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Role {
     Session {
@@ -199,6 +200,7 @@ enum Role {
     Editor {
         remember: bool,
     },
+    NewSession,
     Planner,
 }
 
@@ -534,6 +536,12 @@ impl Engine {
                             if seq == self.model_switch_seq {
                                 self.pending_model_switch = None;
                                 self.on_editor_switched(result, remember);
+                            }
+                        }
+                        Role::NewSession => {
+                            if seq == self.model_switch_seq {
+                                self.pending_model_switch = None;
+                                self.on_new_session_switched(result);
                             }
                         }
                         Role::Planner => self.on_planner(result),

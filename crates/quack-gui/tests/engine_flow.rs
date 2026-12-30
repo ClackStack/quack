@@ -359,6 +359,131 @@ async fn changing_default_large_model_updates_active_model_only_for_fresh_tab() 
     registry.close_all().await;
 }
 
+#[tokio::test]
+async fn new_job_and_new_session_default_to_default_large_model_without_thinking_popup() {
+    use quack_protocol::{ModelId, ProviderId};
+
+    let server = MockServer::start().await;
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let loaded = isolated_workspace(
+        tmp.path(),
+        "mock",
+        &format!(
+            "base_url = \"{}/v1\"\n\
+             [[models]]\n\
+             id = \"small\"\n\
+             [[models]]\n\
+             id = \"big\"\n\
+             reasoning = {{ efforts = [\"low\", \"high\"] }}\n",
+            server.uri()
+        ),
+    );
+    std::fs::write(
+        loaded.dirs.user_config.join("config.toml"),
+        "[model]\ndefault = \"mock/big\"\n",
+    )
+    .expect("write user config");
+    let loaded = loaded.reload().expect("reload with default");
+    let ws = loaded.dirs.workspace_root.clone();
+    let loader: Loader = Arc::new(move |_| Ok(loaded.reload().expect("reload")));
+    let registry = Registry::with_parts(loader, tmp.path().join("gui"));
+    let client = registry.connect().await.expect("connect");
+
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let sink: Arc<dyn Sink> = Arc::new(move |m| {
+        let _ = tx.send(m);
+    });
+    let tab = registry
+        .open_for(client, ws.clone(), Resume::New, sink)
+        .await
+        .expect("open workspace");
+    let mut session = SessionState::new(tab, ws.display().to_string());
+    loop {
+        let msg = next_msg(&mut rx).await;
+        let done = matches!(
+            &msg.payload,
+            Payload::Event { event } if matches!(**event, Event::StartupComplete)
+        );
+        session.apply_payload(msg.payload);
+        if done {
+            break;
+        }
+    }
+    assert_eq!(session.current_model.as_deref(), Some("mock/big"));
+
+    // Switch this session to `mock/small`.
+    registry
+        .send_typed_op_for(
+            client,
+            tab,
+            Op::SetModel {
+                provider: ProviderId("mock".into()),
+                model: ModelId("small".into()),
+            },
+        )
+        .await
+        .expect("switch model");
+    loop {
+        let msg = next_msg(&mut rx).await;
+        session.apply_payload(msg.payload);
+        if session.current_model.as_deref() == Some("mock/small") {
+            break;
+        }
+    }
+
+    // Opening a new job (separate tab) starts on `mock/big`, not the last used `mock/small`.
+    let (tx2, mut rx2) = tokio::sync::mpsc::unbounded_channel();
+    let sink2: Arc<dyn Sink> = Arc::new(move |m| {
+        let _ = tx2.send(m);
+    });
+    let tab2 = registry
+        .open_for(client, ws.clone(), Resume::New, sink2)
+        .await
+        .expect("open new job");
+    let mut session2 = SessionState::new(tab2, ws.display().to_string());
+    loop {
+        let msg = next_msg(&mut rx2).await;
+        let done = matches!(
+            &msg.payload,
+            Payload::Event { event } if matches!(**event, Event::StartupComplete)
+        );
+        session2.apply_payload(msg.payload);
+        if done {
+            break;
+        }
+    }
+    assert_eq!(session2.current_model.as_deref(), Some("mock/big"));
+
+    // Starting a new session in-place (`/new`) on tab 1 resets back to `mock/big` without
+    // triggering the manual model-switch thinking picker popup.
+    let previous_id = session.session_id.clone();
+    registry
+        .send_typed_op_for(client, tab, Op::NewSession)
+        .await
+        .expect("new session");
+    let mut popped_thinking = false;
+    loop {
+        let msg = next_msg(&mut rx).await;
+        let configured = matches!(
+            &msg.payload,
+            Payload::Event { event } if matches!(**event, Event::SessionConfigured { .. })
+        );
+        let outcome = session.apply_payload(msg.payload);
+        popped_thinking |= outcome.model_switched_with_efforts;
+        if configured {
+            break;
+        }
+    }
+    assert_ne!(session.session_id, previous_id);
+    assert_eq!(session.current_model.as_deref(), Some("mock/big"));
+    assert!(
+        !popped_thinking,
+        "`/new` resetting to the default model should not open the thinking picker"
+    );
+
+    registry.close_all().await;
+}
+
 #[cfg(feature = "auth-chatgpt")]
 #[tokio::test]
 async fn chatgpt_sol_final_plan_opens_gui_review_and_can_be_accepted() {

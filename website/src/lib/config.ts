@@ -96,7 +96,7 @@ export const reference: Group[] = [
 			['default', '""', 'Model to start with: `<provider>/<model>` or `<provider>/<alias>`'],
 			['small', '""', 'Titles, summaries and the explore sub-agent. Empty: `default`'],
 			['planner', '""', 'Writes the plan in plan mode; your usual model carries it out'],
-			['remember_last', 'true', 'Start with the model you last switched to'],
+			['remember_last', 'false', 'Start new sessions with the model you last switched to instead of `default`'],
 			['profile', '""', 'One profile for every model, e.g. `generic` or `qwen-code`']
 		]
 	},

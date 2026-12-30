@@ -138,7 +138,7 @@ fn catalog_ids(config: &Loaded) -> BTreeSet<String> {
 
 /// The latest published version, or `None` when the source has published none yet.
 pub async fn latest_version(config: &Loaded) -> Result<Option<String>, String> {
-    let url = &config.settings.updates.url;
+    let url = config.settings.updates.url.trim();
     if url.is_empty() {
         return Err("no update source is set · set updates.url".into());
     }

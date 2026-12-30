@@ -99,9 +99,10 @@ pub fn save_reasoning_efforts(
 }
 
 impl Loaded {
-    /// The remembered model to start with instead of `model.default`, if any. Only a
-    /// personal default gives way to it: a project's choice, `QUACK_MODEL`, `-m` and a
-    /// policy lock all win, and `model.remember_last = false` turns it off.
+    /// The remembered model to start with instead of `model.default`, when
+    /// `model.remember_last = true`. Off by default so new sessions use `model.default`.
+    /// Only a personal default gives way to it: a project's choice, `QUACK_MODEL`, `-m`
+    /// and a policy lock all win.
     pub fn remembered_model(&self) -> Option<String> {
         if !self.settings.model.remember_last {
             return None;

@@ -84,7 +84,7 @@ impl Settings {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct ModelSettings {
     /// `<provider-id>/<model-id>` or `<provider-id>/<alias>`. Empty: pick with `/models`.
@@ -95,8 +95,10 @@ pub struct ModelSettings {
     /// to the session's model as one message, instead of the planner's transcript. Empty:
     /// plan with the session's model.
     pub planner: String,
-    /// Start with the model last switched to, when it is still available. A project's
-    /// `model.default`, `QUACK_MODEL` and `-m` still win; `default` is the fallback.
+    /// Start new sessions with the model last switched to instead of a personal
+    /// `model.default`, when it is still available. Off by default so new sessions use
+    /// `model.default`. A project's `model.default`, `QUACK_MODEL`, `-m` and policy locks
+    /// still win; `default` is the fallback.
     pub remember_last: bool,
     /// A profile id for every model this session, e.g. `qwen-code`. Empty: each model's
     /// own `profile` (normally `auto`).
@@ -105,19 +107,6 @@ pub struct ModelSettings {
     /// `"high"`, `"xhigh"`). Empty: use the model's default or remembered selection.
     /// Honored even when a proxied or unlisted model declares no `reasoning.efforts`.
     pub reasoning_effort: String,
-}
-
-impl Default for ModelSettings {
-    fn default() -> Self {
-        Self {
-            default: String::new(),
-            small: String::new(),
-            planner: String::new(),
-            remember_last: true,
-            profile: String::new(),
-            reasoning_effort: String::new(),
-        }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

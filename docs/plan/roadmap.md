@@ -2,6 +2,11 @@
 
 Milestones are ordered by dependency and value. Each has **exit criteria** that must pass on **Linux, macOS and Windows** in CI before moving on. Dates are left out on purpose; scope is what's fixed.
 
+## New sessions default to the default large model — 2026-12-29
+
+- `model.remember_last` now defaults to `false`, so opening a new session (fresh start, desktop **New job**, or `/new`) uses `[model] default` instead of the last model switched to in a previous session. Opting into `model.remember_last = true` preserves the previous sticky-model behavior.
+- Picking a first model when no model is active and `model.default` is unset saves `model.default` in the user layer so hosted-service and custom-server `/setup` flows persist cleanly on subsequent starts.
+
 ## Local CommonTraces export — 2026-12-28
 
 - `quack sessions export <id> --format commontraces --out <file>` writes one saved session for local review with `commontraces prep`. No automatic discovery, cleaning or upload.
@@ -159,7 +164,7 @@ Session titles from `[model] small` failed silently for reasoning models: the re
 
 ## Installer & `quack update` seamless `.deb`/`.rpm` + `--plucked` updates — 2026-11-20
 
-`scripts/install.sh` now supports `--plucked` directly with `.deb` and `.rpm` system packages (both on fresh installs and when updating existing `quack`/`quack-gui` or legacy `quack-plucked`/`quack-gui-plucked` packages), stripping `config.toml` and non-loopback `providers.d/*.toml` from `/usr/share/quack/defaults` after package installation (or before installing `/usr/share/quack/defaults` on GUI-only installs). Re-running `install.sh` or `install.ps1` without `--plucked` automatically preserves an existing plucked installation (pass `--full` / `-Full` to restore hosted defaults). `quack update` now recommends the install script (`curl -fsSL {url}/download/install.sh | sh`, adding `-s -- --plucked` / `-Plucked` when active defaults are plucked) for `/usr/bin` installs when `updates.url` is a `/latest` release endpoint, falling back to package-manager instructions only for custom non-`/latest` endpoints.
+`scripts/install.sh` now supports `--plucked` directly with `.deb` and `.rpm` system packages (both on fresh installs and when updating existing `quack`/`quack-gui` or legacy `quack-plucked`/`quack-gui-plucked` packages), stripping `config.toml` and non-loopback `providers.d/*.toml` from `/usr/share/quack/defaults` after package installation (or before installing `/usr/share/quack/defaults` on GUI-only installs). Re-running `install.sh` or `install.ps1` without `--plucked` automatically preserves an existing plucked installation (pass `--full` / `-Full` to restore hosted defaults). `quack update` now recommends the install script (`curl -fsSL {url}/download/install.sh | sh`, adding `-s -- --plucked` / `-Plucked` when active defaults are plucked) for `/usr/bin` installs when `updates.url` is a `/latest` release endpoint, falling back to package-manager instructions only for custom non-`/latest` endpoints. When no `updates.url` source is set (such as on a plucked install), `quack update` also prints a `help:` line with the manual update instruction, using the plucked installer command when active defaults are plucked.
 
 ## Installer preserves .deb/.rpm on updates — 2026-11-19
 

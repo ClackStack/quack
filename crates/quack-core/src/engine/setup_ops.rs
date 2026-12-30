@@ -193,6 +193,45 @@ impl Engine {
         );
     }
 
+    /// The configured model a new session should start with (`remembered_model` when
+    /// `model.remember_last` is enabled, otherwise `model.default`).
+    pub(super) fn new_session_model(&self) -> Option<(String, String)> {
+        let wanted = self
+            .config
+            .remembered_model()
+            .unwrap_or_else(|| self.config.settings.model.default.clone());
+        let (provider, model) = wanted
+            .trim()
+            .split_once('/')
+            .filter(|(p, m)| !p.is_empty() && !m.is_empty())?;
+        Some((provider.to_owned(), model.to_owned()))
+    }
+
+    /// Save `reference` as `model.default` in the user layer when no default is configured
+    /// yet and the key is not locked by system policy.
+    fn save_default_model_if_unset(&mut self, reference: &str) {
+        if !self.config.settings.model.default.is_empty()
+            || self.config.settings.policy.locks("model.default")
+        {
+            return;
+        }
+        match crate::setup::default_model_if_unset(&self.config, reference) {
+            Ok(Some(path)) => {
+                if let Ok(updated) = self.config.reload() {
+                    self.replace_config(Arc::new(updated));
+                }
+                self.emit(Event::SettingSaved {
+                    key: "model.default".into(),
+                    value: serde_json::Value::from(reference).to_string(),
+                    path: path.display().to_string(),
+                    note: None,
+                });
+            }
+            Ok(None) => {}
+            Err(e) => self.warn(format!("cannot save the default model: {e}")),
+        }
+    }
+
     /// `/setup`: write the provider file, then switch to the model like `/models` does.
     pub(super) fn add_provider(
         &mut self,
@@ -223,16 +262,7 @@ impl Engine {
             note: added.note,
         });
         let reference = format!("{}/{model}", added.id);
-        match crate::setup::default_model_if_unset(&self.config, &reference) {
-            Ok(Some(path)) => self.emit(Event::SettingSaved {
-                key: "model.default".into(),
-                value: serde_json::Value::from(reference).to_string(),
-                path: path.display().to_string(),
-                note: None,
-            }),
-            Ok(None) => {}
-            Err(e) => self.warn(format!("cannot save the default model: {e}")),
-        }
+        self.save_default_model_if_unset(&reference);
         self.switch_to(
             Role::Session {
                 remember: true,
@@ -518,6 +548,9 @@ impl Engine {
         {
             self.warn(format!("cannot remember the model for next time: {e}"));
         }
+        if self.convo.is_none() && remember {
+            self.save_default_model_if_unset(&setup.model_ref);
+        }
         session::record(
             self.log.as_ref(),
             "model_switch",
@@ -603,6 +636,46 @@ impl Engine {
         }
         // Plan mode ended while the new default model was loading; make it active now.
         self.on_switched(Ok(setup), remember, true);
+    }
+
+    /// Finish opening a fresh `/new` session once its default model has been loaded.
+    pub(super) fn on_new_session_switched(&mut self, result: Result<Setup, String>) {
+        match result {
+            Ok(mut setup) => {
+                self.session.model = Some(setup.model_ref.clone());
+                self.session.profile = setup.profile.id.clone();
+                setup.provider.set_ledger(self.ledger.clone());
+                self.merge_secret_allowlist();
+                self.configure_reasoning(&setup);
+                if let Some(c) = &mut self.convo {
+                    setup.tool_ctx.plan = c.setup.tool_ctx.plan.clone();
+                    c.nested = nested(&self.config, &setup, c.history.as_deref().unwrap_or(&[]));
+                    c.setup = Arc::new(setup);
+                    c.reset_transient();
+                }
+            }
+            Err(e) => {
+                let kept = self
+                    .convo
+                    .as_ref()
+                    .map(|c| c.setup.model_ref.as_str())
+                    .unwrap_or("the current model");
+                self.warn(format!(
+                    "could not switch to default model: {e}; keeping {kept}"
+                ));
+                if let Some(setup) = self.convo.as_ref().map(|c| c.setup.clone()) {
+                    self.session.model = Some(setup.model_ref.clone());
+                    self.session.profile = setup.profile.id.clone();
+                    self.configure_reasoning(&setup);
+                }
+            }
+        }
+        if self.in_plan_mode() {
+            self.start_planner();
+        }
+        self.emit(Event::SessionConfigured {
+            session: Box::new(self.session.clone()),
+        });
     }
 
     pub(super) fn list_models(&self) {
@@ -1103,7 +1176,7 @@ impl Engine {
 }
 
 /// Whether `setup` already refers to `provider/model` (by raw id or alias).
-fn matches_setup(setup: &Setup, provider: &str, model: &str) -> bool {
+pub(super) fn matches_setup(setup: &Setup, provider: &str, model: &str) -> bool {
     setup.provider.id == provider
         && (setup.model.id == model || setup.model.alias.as_deref() == Some(model))
 }
