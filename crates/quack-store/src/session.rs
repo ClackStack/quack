@@ -509,7 +509,18 @@ pub struct SessionLog {
     project: ProjectSessions,
     pub entry: IndexEntry,
     file: BufWriter<File>,
-    writer_lock: std::sync::Arc<File>,
+    writer_lock: std::sync::Arc<WriterLock>,
+}
+
+#[derive(Debug)]
+struct WriterLock(File);
+
+impl Drop for WriterLock {
+    fn drop(&mut self) {
+        // A concurrent fork can retain a duplicate descriptor until exec. Release
+        // the lock as soon as the last session or child log closes instead.
+        let _ = self.0.unlock();
+    }
 }
 
 const WRITER_LOCK: &str = "writer.lock";
@@ -552,7 +563,7 @@ impl SessionLog {
             project,
             entry,
             file,
-            writer_lock: std::sync::Arc::new(writer),
+            writer_lock: std::sync::Arc::new(WriterLock(writer)),
         })
     }
 
@@ -720,7 +731,20 @@ mod tests {
             ps.reopen(entry.clone()).expect_err("one writer").kind(),
             std::io::ErrorKind::WouldBlock,
         );
+        let child = first.child("worker").expect("child log");
+        // Model a descriptor inherited by a concurrent fork before exec.
+        #[cfg(target_os = "linux")]
+        let _inherited = first
+            .writer_lock
+            .0
+            .try_clone()
+            .expect("duplicate descriptor");
         drop(first);
+        assert_eq!(
+            ps.reopen(entry.clone()).expect_err("child writer").kind(),
+            std::io::ErrorKind::WouldBlock,
+        );
+        drop(child);
         ps.reopen(entry).expect("writer released on close");
     }
 

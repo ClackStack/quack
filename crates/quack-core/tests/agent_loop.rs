@@ -131,11 +131,15 @@ async fn save_one_session(loaded: Loaded, server: &MockServer) -> String {
     session_id
 }
 
-async fn next(rx: &mut tokio::sync::broadcast::Receiver<Event>) -> Event {
-    tokio::time::timeout(Duration::from_secs(10), rx.recv())
-        .await
-        .expect("event within 10s")
-        .expect("channel open")
+#[track_caller]
+fn next(rx: &mut tokio::sync::broadcast::Receiver<Event>) -> impl Future<Output = Event> {
+    let caller = std::panic::Location::caller();
+    async move {
+        tokio::time::timeout(Duration::from_secs(10), rx.recv())
+            .await
+            .unwrap_or_else(|_| panic!("no event within 10s at {caller}"))
+            .expect("channel open")
+    }
 }
 
 #[tokio::test]
@@ -427,8 +431,11 @@ async fn new_list_resume_title_and_save_setting() {
         })
         .await;
     let items = loop {
-        if let Event::SessionResumed { items, .. } = next(&mut engine.events).await {
-            break items;
+        match next(&mut engine.events).await {
+            Event::SessionResumed { items, .. } => break items,
+            Event::SessionResumeFailed { reason } => panic!("unexpected resume failure: {reason}"),
+            Event::Error { error } => panic!("engine error: {}", error.message),
+            _ => {}
         }
     };
     assert!(
@@ -655,8 +662,11 @@ async fn the_plan_follows_its_session() {
         })
         .await;
     let checklist = loop {
-        if let Event::Plan { checklist } = next(&mut engine.events).await {
-            break checklist;
+        match next(&mut engine.events).await {
+            Event::Plan { checklist } => break checklist,
+            Event::SessionResumeFailed { reason } => panic!("unexpected resume failure: {reason}"),
+            Event::Error { error } => panic!("engine error: {}", error.message),
+            _ => {}
         }
     };
     assert_eq!(checklist, "[~] fix the parser");
