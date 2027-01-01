@@ -10,7 +10,7 @@
 		{ term: 'Repairs messy tool calls', note: 'Qwen3-XML, GLM, DeepSeek, Kimi and more', href: '#grinder-missed_tool_call', part: 'beak', clear: 0.62 },
 		{ term: 'Keeps prompt caches warm', note: 'the system prompt never changes', href: '#grinder-cache_miss', part: 'eye', clear: 1.7 },
 		{ term: 'Checks every edit', note: 'tree-sitter, then your language server', href: '#grinder-syntax_break', part: 'body', clear: 1.5 },
-		{ term: 'Contacts only what you set up', note: 'tested in a loopback-only network', href: '#grinder-silent_egress', part: 'water', clear: 0.62 }
+		{ term: 'Zero silent egress', note: '--plucked hits 0 external hosts; full egress documented', href: '#privacy', part: 'water', clear: 0.62 }
 	];
 
 	let plate: HTMLElement | undefined = $state();
@@ -69,7 +69,10 @@
 				<span class="font-mono font-extrabold text-base"><span class="text-duck-ink">_(o)</span><span class="text-beak-ink">&gt;</span></span>
 				<span class="font-display text-lg font-extrabold">quack</span>
 			</a>
-			<div class="flex items-center gap-5">
+			<div class="flex items-center gap-3 sm:gap-5">
+				<a href="#privacy" class="no-underline text-ink hover:text-sky-ink">
+					Privacy<span class="hidden sm:inline">{' '}&amp; egress</span>
+				</a>
 				<a href="https://github.com/ClackStack/quack" class="flex items-center gap-1 no-underline text-ink hover:text-sky-ink" rel="noreferrer">
 					GitHub <ArrowUpRight class="w-4 h-4" aria-hidden="true" />
 				</a>
@@ -97,11 +100,15 @@
 					Any model.<br />Any provider.<br /><span class="bg-duck text-on-tint px-1.5 -mx-1.5 box-decoration-clone">No leaks.</span>
 				</p>
 				<p class="mt-6 text-lg leading-relaxed text-ink-2 max-w-[46ch]">
-					A terminal coding agent that gets the best out of whatever model you point it at: llama.cpp on
-					your desk, vLLM in your lab, an open-model API, or Claude and GPT.
+					An open-source (Apache-2.0) terminal and desktop coding agent that gets the best out of any model:
+					llama.cpp on your desk, vLLM in your lab, open-model APIs, or Claude and GPT.
 				</p>
 				<p class="mt-4 text-lg leading-relaxed text-ink max-w-[46ch]">
-					It would be worth using if it phoned home. <strong>It doesn't.</strong>
+					Other AI harnesses have been caught silently uploading Git repos, raw diffs, and hardware
+					fingerprints behind broken toggles. <strong>quack has no telemetry stack to leak</strong> — run
+					<code class="font-semibold whitespace-nowrap">--plucked</code> for zero external egress, or inspect the full
+					bundle’s minimal egress.
+					<a href="#privacy" class="text-sky-ink font-semibold underline whitespace-nowrap">Read the egress manifest</a>
 				</p>
 			</div>
 
@@ -133,8 +140,9 @@
 			<p class="mt-3 text-sm text-ink-2">
 				Installs both <code class="font-semibold text-ink">quack-gui</code> (desktop) and
 				<code class="font-semibold text-ink">quack</code> (terminal) on one shared config and session store, or
-				pick just one above. See the
-				<a href="#desktop" class="text-sky-ink font-semibold underline underline-offset-2">desktop app preview</a>.
+				pick just one above. Toggle <strong class="text-ink">Plucked</strong> for zero external egress, or see the
+				<a href="#privacy" class="text-sky-ink font-semibold underline underline-offset-2">full vs. plucked breakdown</a>
+				and <a href="#desktop" class="text-sky-ink font-semibold underline underline-offset-2">desktop app preview</a>.
 			</p>
 		</div>
 	</div></div>

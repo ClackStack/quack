@@ -3,7 +3,7 @@
 	// caption (PlateCaption), as in a field guide.
 	import type { Snippet } from 'svelte';
 
-	let { title, children }: { title: string; children?: Snippet } = $props();
+	let { title, wide = false, children }: { title: string; wide?: boolean; children?: Snippet } = $props();
 </script>
 
 <header class="mb-10 md:mb-14">
@@ -11,7 +11,7 @@
 		{title}
 	</h2>
 	{#if children}
-		<div class="mt-5 text-lg sm:text-xl text-ink-2 leading-relaxed max-w-[65ch]">
+		<div class="mt-5 text-lg sm:text-xl text-ink-2 leading-relaxed {wide ? '' : 'max-w-[65ch]'}">
 			{@render children()}
 		</div>
 	{/if}

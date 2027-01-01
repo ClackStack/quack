@@ -168,7 +168,7 @@
 				</span>
 			</span>
 			<span class="text-xs leading-tight {target === 'both' ? 'text-paper/80' : 'text-ink-2'}">
-				{plucked ? 'GUI + TUI · plucked defaults' : 'GUI + TUI together'}
+				{plucked ? 'GUI + TUI · zero external egress' : 'GUI + TUI together'}
 			</span>
 		</button>
 
@@ -185,7 +185,7 @@
 				TUI only
 			</span>
 			<span class="font-mono text-[11px] leading-tight {target === 'tui' ? 'text-paper/80' : 'text-ink-2'}">
-				{plucked ? 'quack · plucked defaults' : 'quack'}
+				{plucked ? 'quack · zero external egress' : 'quack'}
 			</span>
 		</button>
 
@@ -202,7 +202,7 @@
 				GUI only
 			</span>
 			<span class="font-mono text-[11px] leading-tight {target === 'gui' ? 'text-paper/80' : 'text-ink-2'}">
-				{plucked ? 'quack-gui · plucked defaults' : 'quack-gui'}
+				{plucked ? 'quack-gui · zero external egress' : 'quack-gui'}
 			</span>
 		</button>
 	</div>
@@ -213,19 +213,21 @@
 			Installs both <code class="font-semibold text-ink">quack-gui</code> (desktop) and
 			<code class="font-semibold text-ink">quack</code> (terminal) — separate apps sharing one core,
 			<code class="font-semibold text-ink">defaults/</code>, config, sessions, memory, and prompt
-			history{plucked ? ' (with hosted providers omitted via --plucked)' : ''}. The installer asks
-			what to install; on Linux it uses a <code class="font-semibold text-ink">.deb</code> or
-			<code class="font-semibold text-ink">.rpm</code> package when the system supports one.
+			history.
 		{:else if target === 'tui'}
 			Installs only the <code class="font-semibold text-ink">quack</code> terminal binary (no desktop
-			GUI){plucked ? ' with hosted providers omitted via --plucked' : ''}. They share one core and
-			config, so pick <strong class="text-ink">Both</strong> anytime to add the GUI.
+			GUI) — pick <strong class="text-ink">Both</strong> anytime to add the GUI.
 		{:else}
 			Installs only the <code class="font-semibold text-ink">quack-gui</code> desktop app (no
-			<code class="font-semibold text-ink">quack</code> CLI command){plucked
-				? ' with hosted providers omitted via --plucked'
-				: ''}. They share one core and config, so pick <strong class="text-ink">Both</strong> anytime to
-			add the TUI.
+			<code class="font-semibold text-ink">quack</code> CLI command) — pick <strong class="text-ink">Both</strong>
+			anytime to add the TUI.
+		{/if}
+		{#if plucked}
+			<strong class="text-ink">Plucked:</strong> strips all 36 hosted-service providers and
+			<code class="font-semibold text-ink">defaults/config.toml</code> so zero external hosts exist in the bundle.
+		{:else}
+			<strong class="text-ink">Full bundle:</strong> zero implicit egress on startup; every opt-in host is
+			<a href="#privacy" class="text-sky-ink font-semibold underline">documented in plain TOML</a>.
 		{/if}
 	</p>
 
@@ -260,7 +262,7 @@
 					class="absolute top-0.5 left-0.5 w-3 h-3 rounded-full bg-ink transition-transform {plucked ? 'translate-x-4' : ''}"
 				></span>
 			</span>
-			Plucked: no hosted services
+			Plucked: zero external egress
 		</button>
 	</div>
 

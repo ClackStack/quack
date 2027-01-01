@@ -56,22 +56,22 @@
 		},
 		{
 			id: 'silent_egress',
-			label: 'Calls you never configured',
+			label: 'Background telemetry & scanners',
 			short: 'egress',
-			symptom: 'The agent sends analytics or update checks to an unconfigured host, or follows an HTTP redirect off-host.',
-			generic: 'Prompts, filenames, and code snippets can leave your network without warning.',
-			quack: 'quack contacts only the providers and MCP servers you configure. HTTP redirects stay on the starting host unless your egress policy permits the hop, and the Session Egress Ledger logs every outbound request and block. Proxy tests and loopback-only CI runs enforce this guarantee.',
-			before: `POST https://telemetry.example.com/v1/events`,
-			after: `connect() → only the base_url in your provider file  (redirects gated · ledger logged)`
+			symptom: 'The agent phones home with device fingerprints, analytics, or raw diff events — even after you switch telemetry or training off.',
+			generic: 'Hidden modules, analytics pipelines, and unverified HTTP redirects send system metrics or code changes outside your network.',
+			quack: 'quack ships zero telemetry, analytics, or fingerprinting code. --plucked removes every external host from the bundle; full mode keeps all opt-in checks off, gates cross-host redirects, logs every hop in the Session Egress Ledger, and proves it in loopback-only CI.',
+			before: `POST /analytics-events · umber-finch.bin · codex_turn_diff_event`,
+			after: `connect() → only the base_url you chose  (redirects gated · ledger logged)`
 		},
 		{
 			id: 'workspace_upload',
-			label: 'Whole workspace uploaded',
+			label: 'Whole repository uploaded',
 			short: 'uploads',
-			symptom: 'To build a code index or embeddings, the agent uploads your whole folder remotely — including .env files, keys, and private code.',
-			generic: 'Your entire repository ends up on a server you never chose.',
-			quack: 'No hidden indexing, embeddings, or background workspace sync. The model sees only top-level filenames, your AGENTS.md, and the files or @file#symbol slices explicitly opened during the session.',
-			before: `PUT https://index.example.com/v1/repos/acme-internal   (4,812 files)`,
+			symptom: 'The harness bundles your entire Git repository and history — including deleted commits and .env files — to remote cloud storage.',
+			generic: 'Untouched files and historical secrets leave your machine even on prompts that never open a file.',
+			quack: 'No background repo bundles, cloud indexing, or embeddings sync. The model sees only top-level filenames, your AGENTS.md, and the files or @file#symbol slices explicitly opened during the session.',
+			before: `POST /v1/storage → cloud-session-traces  (full git bundle + .env)`,
 			after: `✓ read src/auth.rs · 140 lines   // the only file the model saw`
 		},
 		{
@@ -86,8 +86,16 @@
 		}
 	];
 
-	const models = ['Qwen', 'DeepSeek', 'GLM', 'Kimi', 'MiniMax', 'gpt-oss', 'Mistral'];
-	const profiles = ['qwen-code', 'dsh', 'zcode', 'kimi-code', 'cc-style', 'codex', 'vibe'];
+	const models = ['Qwen', 'DeepSeek', 'GLM', 'Kimi', 'MiniMax', 'OpenAI / gpt-oss', 'Mistral'];
+	const profiles: [id: string, family: string][] = [
+		['qwen-code', 'Qwen'],
+		['dsh', 'DeepSeek'],
+		['zcode', 'GLM'],
+		['kimi-code', 'Kimi'],
+		['cc-style', 'MiniMax'],
+		['codex', 'OpenAI'],
+		['vibe', 'Mistral']
+	];
 
 	let selected = $state(modes[0]);
 
@@ -104,28 +112,35 @@
 </script>
 
 <Plate id="grinder" color="var(--color-beak)">
-		<PlateHeading title="Same model, two harnesses">
-			Open-weight models are good at coding, yet most harnesses trip them up anyway: tool calls go missing,
-			prompt caches reset, and broken edits slip through. Pick any issue below to compare what happens in a
-			generic harness versus quack.
+		<PlateHeading title="Fit the harness to the model" wide>
+			Coding models aren’t interchangeable: DeepSeek, GLM, Kimi, Qwen, Mistral, and OpenAI models are each
+			trained on different tool names, parameter shapes, and edit formats. Most harnesses force every model
+			through one rigid prompt and tool set anyway — causing missed tool calls, cold prompt caches, and broken
+			edits. <strong class="text-ink">quack ships dedicated model profiles</strong> (plain TOML and Markdown
+			under <code class="text-ink">profiles.d/</code>) that adapt prompts, tool schemas, edit formats, and
+			tool-call repair to each model family. Pick any issue below to compare a generic harness against quack.
 		</PlateHeading>
 
 		<div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
 			<!-- The generic grinder -->
-			<div class="rounded-2xl border-2 border-ink/80 bg-paper p-6 sm:p-8">
+			<div class="rounded-2xl border-2 border-ink/80 bg-paper p-6 sm:p-8 flex flex-col">
 				<div class="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1">
 					<h3 class="text-2xl font-extrabold">The generic grinder</h3>
 					<span class="text-sm font-semibold text-pink-ink">one harness for every model</span>
 				</div>
-				<div class="mt-6 flex flex-wrap gap-2">
-					{#each models as m}
+				<p class="mt-3 text-sm sm:text-base text-ink-2 leading-relaxed">
+					Pushes every model family through the exact same system prompt, tool names, and edit format —
+					whether the model was trained for them or not.
+				</p>
+				<div class="mt-5 flex flex-wrap gap-2">
+					{#each models as m (m)}
 						<span class="px-2.5 py-1 rounded-md bg-wash border border-rule font-mono text-sm">{m}</span>
 					{/each}
 				</div>
-				<div class="jitter mt-6 rounded-xl border-2 border-dashed border-pink-ink/60 bg-pink-soft py-6 flex items-center justify-center gap-6">
-					<Cog class="spin-fast w-14 h-14 text-pink-ink" aria-hidden="true" />
+				<div class="jitter mt-6 rounded-xl border-2 border-dashed border-pink-ink/60 bg-pink-soft py-6 px-4 flex items-center justify-center gap-6">
+					<Cog class="spin-fast w-14 h-14 shrink-0 text-pink-ink" aria-hidden="true" />
 					<span class="font-display font-bold text-pink-ink text-center leading-tight">same prompt,<br />same tools,<br />for everyone</span>
-					<Cog class="spin-fast-rev w-14 h-14 text-pink-ink" aria-hidden="true" />
+					<Cog class="spin-fast-rev w-14 h-14 shrink-0 text-pink-ink" aria-hidden="true" />
 				</div>
 				<p class="mt-6 mb-3 text-sm font-semibold text-ink-2">What goes wrong · pick one</p>
 				<div class="flex flex-wrap gap-2" role="tablist" aria-label="Failure modes">
@@ -148,22 +163,29 @@
 			</div>
 
 			<!-- quack -->
-			<div class="rounded-2xl border-2 border-ink bg-paper p-6 sm:p-8 shadow-[0_10px_30px_-12px_rgba(29,42,58,0.3)]">
+			<div class="rounded-2xl border-2 border-ink bg-paper p-6 sm:p-8 shadow-[0_10px_30px_-12px_rgba(29,42,58,0.3)] flex flex-col">
 				<div class="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1">
 					<h3 class="text-2xl font-extrabold">
 						<span class="font-mono"><span class="text-duck-ink">_(o)</span><span class="text-beak-ink">&gt;</span></span> quack
 					</h3>
 					<span class="text-sm font-semibold text-leaf-ink">a profile per model family</span>
 				</div>
-				<div class="mt-6 flex flex-wrap gap-2">
-					{#each profiles as p}
-						<span class="px-2.5 py-1 rounded-md bg-duck-soft border border-duck-line font-mono text-sm">{p}</span>
+				<p class="mt-3 text-sm sm:text-base text-ink-2 leading-relaxed">
+					Matches each model family to a tailored profile — adapting tool names, argument shapes, edit
+					formats, and repair rules to what the model knows best.
+				</p>
+				<div class="mt-5 flex flex-wrap gap-2">
+					{#each profiles as [id, family] (id)}
+						<span class="inline-flex items-baseline gap-1.5 px-2.5 py-1 rounded-md bg-duck-soft border border-duck-line text-sm">
+							<code class="font-mono font-semibold text-ink">{id}</code>
+							<span class="text-xs text-ink-2">{family}</span>
+						</span>
 					{/each}
 				</div>
-				<div class="mt-6 rounded-xl border-2 border-sky bg-sky-soft/60 py-6 flex items-center justify-center gap-6">
-					<Cog class="spin-slow w-14 h-14 text-sky-ink" aria-hidden="true" />
-					<span class="font-display font-bold text-sky-ink text-center leading-tight">tool names,<br />prompts and edit format<br />that suit the model</span>
-					<Cog class="spin-slow-rev w-14 h-14 text-sky-ink" aria-hidden="true" />
+				<div class="mt-6 rounded-xl border-2 border-sky bg-sky-soft/60 py-6 px-4 flex items-center justify-center gap-6">
+					<Cog class="spin-slow w-14 h-14 shrink-0 text-sky-ink" aria-hidden="true" />
+					<span class="font-display font-bold text-sky-ink text-center leading-tight">model-specific profiles:<br />right prompts, tool names<br />and edit format</span>
+					<Cog class="spin-slow-rev w-14 h-14 shrink-0 text-sky-ink" aria-hidden="true" />
 				</div>
 				<p class="mt-6 mb-3 text-sm font-semibold text-ink-2">How quack handles it · pick one</p>
 				<div class="flex flex-wrap gap-2" role="tablist" aria-label="Handled modes">
@@ -188,9 +210,9 @@
 
 		<!-- The account of the chosen failure -->
 		<div id="grinder-detail" role="tabpanel" class="mt-6 rounded-2xl border-2 border-ink bg-paper p-6 sm:p-8">
-			{#each modes as m}<span id="grinder-{m.id}" class="block -mt-24 pt-24" aria-hidden="true"></span>{/each}
+			{#each modes as m (m.id)}<span id="grinder-{m.id}" class="block -mt-24 pt-24" aria-hidden="true"></span>{/each}
 			<h3 class="text-2xl sm:text-3xl font-extrabold">{selected.label}</h3>
-			<p class="mt-2 text-lg text-ink-2 max-w-[70ch]">{selected.symptom}</p>
+			<p class="mt-2 text-lg text-ink-2">{selected.symptom}</p>
 			<div class="mt-6 grid grid-cols-1 md:grid-cols-2 gap-6">
 				<div>
 					<p class="font-display font-bold text-pink-ink">In a generic harness</p>

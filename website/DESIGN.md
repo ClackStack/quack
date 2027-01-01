@@ -209,7 +209,7 @@ The TUI's own inks on white paper, with navy ink for text and a dark terminal fo
 
 ### Secondary
 - **Leaf** (`leaf`) and **Deep Leaf** (`leaf-ink`): the field-marks tab; in the grinder, quack's side ("a profile per model family", the "handled" chips).
-- **Pink** (`pink`) and **Deep Pink** (`pink-ink`): the measured tab; in the grinder, the generic harness's side (its jittering gears, the failure chips). **Pink Blush** (`pink-soft`) fills the generic harness's dashed machine.
+- **Pink** (`pink`) and **Deep Pink** (`pink-ink`): documented harness incidents in the privacy plate, and in the grinder, the generic harness's side (its jittering gears, the failure chips). **Pink Blush** (`pink-soft`) fills the generic harness's dashed machine and incident tags.
 
 ### Neutral
 - **Paper** (`paper`): plate and hero background.
@@ -309,13 +309,13 @@ Corners are soft and graded by scale: plates 24px, cards and the grinder detail 
 ## Components
 
 ### Plate
-The page unit. Paper, 24px corners, 1px Hairline frame, a tab-colour notch top right, then its children; no foot caption. Tab colours follow the plate order: quack duck, grinder beak, in the wild sky, desktop app duck, field marks leaf, measured pink, teams duck, config sky, install beak.
+The page unit. Paper, 24px corners, 1px Hairline frame, a tab-colour notch top right, then its children; no foot caption. Tab colours follow the plate order: quack duck, privacy leaf, grinder beak, in the wild sky, desktop app duck, field marks leaf, teams duck, config sky, install beak.
 
 ### Specimen and field marks (signature)
 The welcome duck from quack-tui, frame for frame (16 steps of 128ms; reduced motion holds step 0), in bold mono with an orange beak and sky waves. Its parts carry `data-part` anchors. On lg and up, four field marks sit two above and two below it, and an SVG overlay measures each mark's orange dot to its duck part and draws a 2px orange line ending in a 3.5px dot, short of the glyph by its height times the mark's `clear` factor (at least 16px). The beak and water use 0.62; the eye (1.7) and body (1.5) sit among other glyphs, the cap and the bill, so their lines stop further out. Lines draw once on load (0.9s, cubic-bezier(0.16, 1, 0.3, 1), staggered 120ms). Each mark is a Title Mark term plus a Slate Ink note, linking to its account in the grinder.
 
 ### Install box
-Pill tabs above (Linux & macOS, Windows, From source; selected: Field Ink with paper text; others Slate Ink, wash on hover) and, to their right, the **Plucked: no hosted services** switch (36 by 20px, 2px ink track, beak fill when on). Then a 2px Field Ink box with 12px corners: a Duck Cream mono command field with a burnt-orange `$` (`>` for PowerShell), and a Duck Yellow Copy button behind a 2px ink divider that turns to "Copied" for 2s and nudges down 1px when pressed. Plucked switches the command to `sh -s -- --plucked`, `-Plucked` or `--from-source --plucked`. URLs break after each `/`; other words never break.
+Pill tabs above (Linux & macOS, Windows, From source; selected: Field Ink with paper text; others Slate Ink, wash on hover) and, to their right, the **Plucked: zero external egress** switch (36 by 20px, 2px ink track, beak fill when on). Then a 2px Field Ink box with 12px corners: a Duck Cream mono command field with a burnt-orange `$` (`>` for PowerShell), and a Duck Yellow Copy button behind a 2px ink divider that turns to "Copied" for 2s and nudges down 1px when pressed. Plucked switches the command to `sh -s -- --plucked`, `-Plucked` or `--from-source --plucked`. URLs break after each `/`; other words never break.
 
 On load the box detects the visitor's platform (client hints, then the user agent): Windows selects the PowerShell tab, and under the box a Caption line offers the release archive for that OS with a download icon, plus "other platforms". When the CPU is known (client hints; Linux user agents) one archive is offered; otherwise both (macOS lists Apple silicon first). Phones and unknown platforms get no archive line.
 
