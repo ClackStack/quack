@@ -684,6 +684,10 @@ impl App {
                 self.modal = Some(modal::stats(None, self.info.ui.ascii, &self.theme));
                 self.ops.push(Op::GetStats);
             }
+            "egress" => {
+                self.modal = Some(modal::egress(None, &self.theme));
+                self.ops.push(Op::ListEgress);
+            }
             "compact" => self.ops.push(Op::Compact {
                 focus: Some(args.to_owned()).filter(|a| !a.is_empty()),
             }),

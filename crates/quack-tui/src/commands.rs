@@ -316,6 +316,13 @@ pub(crate) const COMMANDS: &[Command] = &[
         None,
     ),
     c(
+        "egress",
+        &["network", "net"],
+        "",
+        "Outbound network ledger: provider requests, fetched pages, and blocks",
+        None,
+    ),
+    c(
         "reload",
         &[],
         "",

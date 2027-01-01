@@ -321,6 +321,25 @@ pub(super) fn draw_approval(f: &mut Frame<'_>, app: &App, above: Rect) {
                 })
                 .collect(),
         ),
+        ApprovalRequest::Tool { name, arguments } if name == "web_fetch" => {
+            let host = quack_config::url_host(arguments);
+            let mut lines = Vec::new();
+            if !host.is_empty() {
+                lines.push(Line::from(vec![
+                    Span::styled("host  ", t.dim),
+                    Span::styled(host.to_owned(), t.accent.add_modifier(Modifier::BOLD)),
+                ]));
+            }
+            lines.push(Line::from(vec![
+                Span::styled("url   ", t.dim),
+                Span::raw(arguments.clone()),
+            ]));
+            lines.push(Line::styled(
+                "Downloads readable text from this page (private/loopback IPs blocked unless allow_private = true).",
+                t.dim,
+            ));
+            (" Allow fetching web page? ".to_owned(), lines)
+        }
         ApprovalRequest::Tool { name, arguments } => (
             format!(" Allow {name}? "),
             vec![Line::styled(arguments.clone(), t.dim)],

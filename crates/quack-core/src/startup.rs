@@ -172,6 +172,7 @@ impl quack_tools::WebFetcher for CoreWebFetcher {
                 final_url: outcome.final_url,
                 status: outcome.status,
                 content_type: outcome.content_type,
+                title: outcome.title,
                 body: outcome.body,
                 truncated: outcome.truncated,
             })
@@ -1159,6 +1160,7 @@ pub(crate) fn shape(
         .to_owned();
     vars.has_ask_user = surface.name_of("ask_user").is_some();
     vars.has_memory = surface.name_of("memory").is_some();
+    vars.has_web_fetch = surface.name_of("web_fetch").is_some();
     Shaped {
         edit_format: ctx.edit_format,
         system: profile.render_system(&vars),

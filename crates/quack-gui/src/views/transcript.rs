@@ -860,6 +860,10 @@ fn render_tool_card<'a>(
     .width(Fill)
     .align_y(Alignment::Start);
 
+    if name == "web_fetch" {
+        header_row = header_row.push(badge("WEB", t.sky_soft, t.sky, t.sky_ink, true));
+    }
+
     if let Some(run) = linked_agent {
         let cid = call_id.to_owned();
         header_row = header_row.push(badge(&run.agent, t.sky_soft, t.sky, t.sky_ink, true));
@@ -918,6 +922,41 @@ fn render_tool_card<'a>(
 
     // Linked sub-agent latest-step preview strip when collapsed.
     if !open && let Some(run) = linked_agent {
+        let fetched: Vec<&str> = run
+            .steps
+            .iter()
+            .filter(|s| s.ok == Some(true))
+            .filter_map(|s| s.summary.strip_prefix("web_fetch "))
+            .collect();
+        if !fetched.is_empty() {
+            let preview = if fetched.len() == 1 {
+                format!("Fetched page: {}", fetched[0])
+            } else {
+                format!(
+                    "Fetched {} pages: {} (+{} more)",
+                    fetched.len(),
+                    fetched[0],
+                    fetched.len() - 1
+                )
+            };
+            card_col = card_col.push(
+                container(
+                    text(compact_snippet(&preview, 140))
+                        .font(fonts::MONO)
+                        .size(12.5)
+                        .color(t.sky_ink)
+                        .width(Fill)
+                        .wrapping(text::Wrapping::WordOrGlyph),
+                )
+                .width(Fill)
+                .padding(Padding {
+                    top: 0.0,
+                    right: 12.0,
+                    bottom: 4.0,
+                    left: 27.0,
+                }),
+            );
+        }
         let step_preview = run
             .steps
             .last()
@@ -951,7 +990,37 @@ fn render_tool_card<'a>(
         }
     }
 
-    // Structured collapsed preview for `todo`, `ask_user`, or finished output tail.
+    // In-flight web_fetch preview strip so active page fetches are obvious immediately.
+    if !open && linked_agent.is_none() && name == "web_fetch" && ok.is_none() {
+        let host = action
+            .split_once(' ')
+            .map(|(_, u)| quack_config::url_host(u))
+            .unwrap_or_default();
+        let fetching = if host.is_empty() {
+            "Fetching web page…".to_owned()
+        } else {
+            format!("Fetching web page from {host}…")
+        };
+        card_col = card_col.push(
+            container(
+                text(fetching)
+                    .font(fonts::MONO)
+                    .size(12.5)
+                    .color(t.sky_ink)
+                    .width(Fill)
+                    .wrapping(text::Wrapping::WordOrGlyph),
+            )
+            .width(Fill)
+            .padding(Padding {
+                top: 0.0,
+                right: 12.0,
+                bottom: 7.0,
+                left: 27.0,
+            }),
+        );
+    }
+
+    // Structured collapsed preview for `todo`, `ask_user`, `web_fetch`, or finished output tail.
     let body_text = detail.filter(|d| !d.is_empty()).unwrap_or(output);
     if !open && linked_agent.is_none() && ok.is_some() && !body_text.is_empty() {
         if name == "todo" {
@@ -964,6 +1033,8 @@ fn render_tool_card<'a>(
             if !pairs.is_empty() {
                 card_col = card_col.push(render_qa_pairs(&pairs, 3, t));
             }
+        } else if name == "web_fetch" && ok == Some(true) {
+            card_col = card_col.push(render_web_fetch_preview(body_text, t));
         } else if parse_diff(body_text).is_empty()
             && let Some(tail) = body_text
                 .lines()
@@ -1195,6 +1266,64 @@ fn render_qa_pairs<'a>(
         );
     }
     container(col).padding([4, 10]).width(Fill).into()
+}
+
+fn render_web_fetch_preview<'a>(detail: &str, t: Tokens) -> Element<'a, Message> {
+    let mut fetched = None;
+    let mut title = None;
+    let mut redirected_from = None;
+    let mut status = None;
+    for line in detail.lines() {
+        if line.is_empty() {
+            break;
+        }
+        if let Some(v) = line.strip_prefix("Fetched: ") {
+            fetched = Some(v.trim());
+        } else if let Some(v) = line.strip_prefix("Title: ") {
+            title = Some(v.trim());
+        } else if let Some(v) = line.strip_prefix("Redirected-From: ") {
+            redirected_from = Some(v.trim());
+        } else if let Some(v) = line.strip_prefix("Status: ") {
+            status = Some(v.trim());
+        }
+    }
+    let summary = match (title, status, fetched) {
+        (Some(page_title), Some(st), _) => format!("Fetched page \"{page_title}\" · {st}"),
+        (None, Some(st), Some(url)) => format!("Fetched page {url} · {st}"),
+        (Some(page_title), None, _) => format!("Fetched page \"{page_title}\""),
+        (None, None, Some(url)) => format!("Fetched page {url}"),
+        (None, Some(st), None) => format!("Fetched page · {st}"),
+        (None, None, None) => "Fetched web page".to_owned(),
+    };
+    let mut col = column![
+        text(compact_snippet(&summary, 150))
+            .font(fonts::MONO)
+            .size(12.5)
+            .color(t.sky_ink)
+            .width(Fill)
+            .wrapping(text::Wrapping::WordOrGlyph),
+    ]
+    .spacing(3)
+    .width(Fill);
+    if let (Some(_), Some(final_url)) = (redirected_from, fetched) {
+        col = col.push(
+            text(compact_snippet(&format!("Redirected → {final_url}"), 150))
+                .font(fonts::MONO)
+                .size(12.5)
+                .color(t.warn)
+                .width(Fill)
+                .wrapping(text::Wrapping::WordOrGlyph),
+        );
+    }
+    container(col)
+        .width(Fill)
+        .padding(Padding {
+            top: 0.0,
+            right: 12.0,
+            bottom: 7.0,
+            left: 27.0,
+        })
+        .into()
 }
 
 fn render_agent_inline_trace<'a>(run: &'a AgentRun, t: Tokens) -> Element<'a, Message> {

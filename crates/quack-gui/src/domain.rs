@@ -1136,6 +1136,13 @@ fn approval_detail(request: &ApprovalRequest) -> String {
             format!("{prefix}{}", compact_snippet(command, 88))
         }
         ApprovalRequest::Edit { path, .. } => format!("Edit {path}"),
+        ApprovalRequest::Tool { name, arguments } if name == "web_fetch" => {
+            if arguments.is_empty() {
+                "Fetch web page".to_owned()
+            } else {
+                format!("Fetch web page: {}", compact_snippet(arguments, 72))
+            }
+        }
         ApprovalRequest::Tool { name, arguments } => {
             if arguments.is_empty() {
                 format!("Tool {name}")
@@ -1351,5 +1358,17 @@ mod tests {
         let arr = vec!["bundle-a".to_owned(), "bundle-b".to_owned()];
         let formatted = format_toml_string_array(&arr);
         assert_eq!(parse_toml_string_array(&formatted), arr);
+    }
+
+    #[test]
+    fn approval_detail_uses_explicit_web_fetch_copy() {
+        let req = ApprovalRequest::Tool {
+            name: "web_fetch".into(),
+            arguments: "https://docs.rs/tokio".into(),
+        };
+        assert_eq!(
+            approval_detail(&req),
+            "Fetch web page: https://docs.rs/tokio"
+        );
     }
 }

@@ -42,6 +42,9 @@ pub fn approval_plate<'a>(
         ApprovalRequest::Shell { .. } => "quack asks to run a command".to_owned(),
         ApprovalRequest::Edit { .. } => "quack asks to change a file".to_owned(),
         ApprovalRequest::EgressSecrets { .. } => "Secret Shield paused the send".to_owned(),
+        ApprovalRequest::Tool { name, .. } if name == "web_fetch" => {
+            "quack asks to fetch a web page".to_owned()
+        }
         ApprovalRequest::Tool { name, .. } => format!("quack asks to use {name}"),
     };
 
@@ -314,6 +317,49 @@ pub fn approval_plate<'a>(
                     .font(fonts::PROSE)
                     .size(14.5)
                     .color(t.ink_2),
+            );
+        }
+
+        ApprovalRequest::Tool { name, arguments } if name == "web_fetch" => {
+            let host = quack_config::url_host(arguments);
+            let mut banner = column![
+                row![
+                    text("Web page fetch").font(fonts::UI_BOLD).size(12.5),
+                    text(if host.is_empty() {
+                        "Outbound HTTP request".to_owned()
+                    } else {
+                        format!("Host: {host}")
+                    })
+                    .font(fonts::UI_SEMIBOLD)
+                    .size(14),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            ]
+            .spacing(4);
+            banner = banner.push(
+                text("• Downloads readable text from this URL (private/loopback IPs are blocked unless allow_private = true).")
+                    .font(fonts::UI)
+                    .size(13.5),
+            );
+            body = body.push(
+                container(banner)
+                    .padding([9, 12])
+                    .width(Fill)
+                    .style(theme::notice_box(NoticeTone::Sky)),
+            );
+            body = body.push(
+                container(
+                    text(arguments)
+                        .font(fonts::MONO)
+                        .size(14)
+                        .color(t.term_text)
+                        .width(Fill)
+                        .wrapping(text::Wrapping::WordOrGlyph),
+                )
+                .padding([10, 12])
+                .width(Fill)
+                .style(theme::terminal_box),
             );
         }
 

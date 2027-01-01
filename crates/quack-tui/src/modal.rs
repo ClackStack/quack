@@ -33,7 +33,7 @@ mod providers;
 pub(crate) use extensions::{
     bundles, compat, custom_commands, hook_payload, hooks, instructions, lsp, mcp, profiles, skills,
 };
-pub(crate) use inspectors::{context, doctor, stats, tool_probe};
+pub(crate) use inspectors::{context, doctor, egress, stats, tool_probe};
 pub(crate) use pickers::{
     ModelRoles, TrustPrompt, config, help, memory, model_defaults, models, permissions, rewind,
     sessions, tasks, theme, thinking, trust,

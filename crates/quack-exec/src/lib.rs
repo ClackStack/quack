@@ -10,11 +10,12 @@
 pub mod eval;
 pub mod output;
 
+use std::collections::HashSet;
 use std::io::{self, Write};
 
 use quack_core::EngineHandle;
 use quack_protocol::{
-    ApprovalDecision, DiffScope, Event, InputItem, LoadState, Op, ReviewStatus, Subsystem,
+    ApprovalDecision, CallId, DiffScope, Event, InputItem, LoadState, Op, ReviewStatus, Subsystem,
     TurnOverrides, Usage,
 };
 use tokio::sync::{broadcast, mpsc};
@@ -129,6 +130,7 @@ async fn drive(
     let mut pending_review = self_review;
     let mut reviewing = false;
     let mut total_usage = Usage::default();
+    let mut web_fetches: HashSet<CallId> = HashSet::new();
     loop {
         let event = tokio::select! {
             biased;
@@ -170,6 +172,9 @@ async fn drive(
                 text = rewritten;
             }
             Event::ToolCallBegin { call } => {
+                if call.name == "web_fetch" {
+                    web_fetches.insert(call.call_id);
+                }
                 if !text.is_empty() && !text.ends_with('\n') {
                     text.push('\n');
                     if text_mode {
@@ -180,11 +185,29 @@ async fn drive(
                     let _ = writeln!(stderr, "› {}", call.summary);
                 }
             }
-            Event::ToolCallEnd { result, .. } => {
+            Event::ToolCallEnd { call_id, result } => {
+                let was_fetch = web_fetches.remove(&call_id);
                 if text_mode && !result.ok {
                     let _ = writeln!(stderr, "  ✗ {}", result.summary);
+                } else if text_mode && was_fetch {
+                    let _ = writeln!(stderr, "  ✓ {}", result.summary);
                 }
             }
+            Event::Agent { inner, .. } => match inner.as_ref() {
+                Event::ToolCallBegin { call } if call.name == "web_fetch" => {
+                    web_fetches.insert(call.call_id.clone());
+                    if text_mode {
+                        let _ = writeln!(stderr, "  › (sub-agent) {}", call.summary);
+                    }
+                }
+                Event::ToolCallEnd { call_id, result }
+                    if web_fetches.remove(call_id) && text_mode =>
+                {
+                    let mark = if result.ok { "✓" } else { "✗" };
+                    let _ = writeln!(stderr, "    {mark} {}", result.summary);
+                }
+                _ => {}
+            },
             Event::ApprovalRequest {
                 call_id, request, ..
             } => {
@@ -515,5 +538,91 @@ mod tests {
                 assert_eq!(error.kind(), expected, "{format:?}");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn text_mode_prints_web_fetch_completion_and_subagent_fetches() {
+        use quack_protocol::{ToolCallInfo, ToolResultSummary};
+
+        let (tx, mut events) = broadcast::channel(16);
+        let (ops, _receiver) = mpsc::channel(1);
+        let main_call = CallId("wf-main".into());
+        let sub_call = CallId("wf-sub".into());
+
+        tx.send(Event::ToolCallBegin {
+            call: ToolCallInfo {
+                call_id: main_call.clone(),
+                name: "web_fetch".into(),
+                summary: "web_fetch https://docs.rs/tokio".into(),
+            },
+        })
+        .expect("send begin");
+        tx.send(Event::ToolCallEnd {
+            call_id: main_call,
+            result: ToolResultSummary {
+                ok: true,
+                summary: "fetched · 200 · \"tokio - Rust\" · text/html · 8.4k chars".into(),
+                detail: None,
+            },
+        })
+        .expect("send end");
+        tx.send(Event::Agent {
+            id: "agent-1".into(),
+            inner: Box::new(Event::ToolCallBegin {
+                call: ToolCallInfo {
+                    call_id: sub_call.clone(),
+                    name: "web_fetch".into(),
+                    summary: "web_fetch https://example.com/guide".into(),
+                },
+            }),
+        })
+        .expect("send sub begin");
+        tx.send(Event::Agent {
+            id: "agent-1".into(),
+            inner: Box::new(Event::ToolCallEnd {
+                call_id: sub_call,
+                result: ToolResultSummary {
+                    ok: true,
+                    summary: "fetched · 200 · text/plain · 120 chars".into(),
+                    detail: None,
+                },
+            }),
+        })
+        .expect("send sub end");
+        tx.send(complete()).expect("send complete");
+
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let mut sid = None;
+        let code = drive(
+            &mut events,
+            &ops,
+            String::new(),
+            OutputFormat::Text,
+            false,
+            &mut stdout,
+            &mut stderr,
+            &mut sid,
+        )
+        .await
+        .expect("drive succeeds");
+        assert_eq!(code, exit::OK);
+        let err_text = String::from_utf8(stderr).expect("utf8");
+        assert!(
+            err_text.contains("› web_fetch https://docs.rs/tokio"),
+            "{err_text}"
+        );
+        assert!(
+            err_text.contains("✓ fetched · 200 · \"tokio - Rust\" · text/html · 8.4k chars"),
+            "{err_text}"
+        );
+        assert!(
+            err_text.contains("› (sub-agent) web_fetch https://example.com/guide"),
+            "{err_text}"
+        );
+        assert!(
+            err_text.contains("✓ fetched · 200 · text/plain · 120 chars"),
+            "{err_text}"
+        );
     }
 }

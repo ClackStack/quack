@@ -2284,6 +2284,7 @@ fn observe_result(
         let (name, args) = internal_call(s, call)?;
         s.registry.get(&name)?.subject(&args, &s.tool_ctx).ok()?
     };
+    progress.observe_shell_web_fetch(&subject, s.surface.name_of("web_fetch"), out);
     match subject {
         Subject::Edit(p) => Some(quack_tools::paths::display(&s.tool_ctx.root, &p)),
         Subject::Edits(ps) if !ps.is_empty() => {

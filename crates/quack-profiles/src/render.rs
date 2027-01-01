@@ -32,6 +32,8 @@ pub struct PromptVars {
     pub has_ask_user: bool,
     /// Whether persistent cross-session `memory` is offered in this session.
     pub has_memory: bool,
+    /// Whether opt-in HTTP page fetching (`web_fetch`) is offered in this session.
+    pub has_web_fetch: bool,
 }
 
 impl Profile {

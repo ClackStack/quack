@@ -31,6 +31,7 @@ pub struct WebFetchOutcome {
     pub final_url: String,
     pub status: u16,
     pub content_type: String,
+    pub title: Option<String>,
     pub body: String,
     pub truncated: bool,
 }
@@ -250,16 +251,17 @@ pub async fn fetch(
         }
 
         let raw_text = String::from_utf8_lossy(&bytes);
-        let text = if is_html(&content_type, &raw_text) {
-            html_to_text(&raw_text)
+        let (title, text) = if is_html(&content_type, &raw_text) {
+            (extract_html_title(&raw_text), html_to_text(&raw_text))
         } else {
-            raw_text.into_owned()
+            (None, raw_text.into_owned())
         };
         let (body, char_truncated) = truncate_chars(&text, max_chars);
         return Ok(WebFetchOutcome {
             final_url: url.into(),
             status: status.as_u16(),
             content_type,
+            title,
             body,
             truncated: byte_truncated || char_truncated,
         });
@@ -330,6 +332,41 @@ fn is_html(content_type: &str, body: &str) -> bool {
     start.starts_with("<!DOCTYPE html")
         || start.starts_with("<!doctype html")
         || start.starts_with("<html")
+}
+
+/// Extract the `<title>...</title>` text from HTML, decoded and whitespace-collapsed.
+fn extract_html_title(html: &str) -> Option<String> {
+    let bytes = html.as_bytes();
+    let mut i = 0;
+    while let Some(pos) = find_ascii_ci(&html[i..], "<title") {
+        let start = i + pos;
+        let after = start + "<title".len();
+        let next = bytes.get(after).copied();
+        if !matches!(next, Some(b'>' | b' ' | b'\t' | b'\n' | b'\r' | b'/')) {
+            i = after;
+            continue;
+        }
+        let open_end = html[after..].find('>')? + after + 1;
+        // Skip self-closing `<title/>`.
+        if html[after..open_end - 1].trim_end().ends_with('/') {
+            i = open_end;
+            continue;
+        }
+        let close_rel = find_ascii_ci(&html[open_end..], "</title>")?;
+        let raw = &html[open_end..open_end + close_rel];
+        let decoded = decode_entities(raw);
+        let collapsed: String = decoded.split_whitespace().collect::<Vec<_>>().join(" ");
+        if collapsed.is_empty() {
+            return None;
+        }
+        let (capped, truncated) = truncate_chars(&collapsed, 160);
+        return Some(if truncated {
+            format!("{capped}…")
+        } else {
+            capped
+        });
+    }
+    None
 }
 
 /// Lightweight, dependency-free HTML-to-readable-text extractor: strips `<script>`/`<style>`
@@ -505,7 +542,7 @@ mod tests {
                 ResponseTemplate::new(200)
                     .insert_header("content-type", "text/html")
                     .set_body_string(
-                        "<html><head><style>body{color:red}</style></head>\
+                        "<html><head><title>  Docs &amp; Guide  </title><style>body{color:red}</style></head>\
                          <body><h1>Title</h1><script>evil()</script><p>Hello &amp; welcome</p></body></html>",
                     ),
             )
@@ -545,6 +582,7 @@ mod tests {
         .await
         .expect("allowed private fetch");
         assert_eq!(ok.status, 200);
+        assert_eq!(ok.title.as_deref(), Some("Docs & Guide"));
         assert!(ok.body.contains("Title"));
         assert!(ok.body.contains("Hello & welcome"));
         assert!(!ok.body.contains("evil()"));
@@ -593,5 +631,22 @@ mod tests {
             .await
             .is_err()
         );
+    }
+
+    #[test]
+    fn extract_html_title_handles_attributes_entities_and_non_title_tags() {
+        assert_eq!(
+            extract_html_title(
+                "<titlebar>No</titlebar><TITLE lang=\"en\">  Hello &amp; <b>World</b>  </TITLE>"
+            )
+            .as_deref(),
+            Some("Hello & <b>World</b>")
+        );
+        assert_eq!(
+            extract_html_title("<title/> <title>Real</title>").as_deref(),
+            Some("Real")
+        );
+        assert_eq!(extract_html_title("<title>   </title>"), None);
+        assert_eq!(extract_html_title("plain text"), None);
     }
 }

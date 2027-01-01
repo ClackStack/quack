@@ -530,6 +530,12 @@ impl App {
                     modal::stats(Some(&report), app.info.ui.ascii, &app.theme)
                 });
             }
+            Event::EgressLedger { entries, stats } => {
+                self.refresh_modal("Egress", |app| {
+                    modal::egress(Some((&entries, &stats)), &app.theme)
+                        .keep_place(app.modal.as_ref())
+                });
+            }
             Event::SessionList { sessions } => {
                 self.refresh_modal("Sessions", |app| {
                     modal::sessions(Some(&sessions), &app.theme)

@@ -371,6 +371,18 @@ pub(super) fn activity(app: &App) -> String {
     match app.transcript.last() {
         Some(Entry::Reasoning(_)) => "thinking".into(),
         Some(Entry::Assistant(_)) => "writing".into(),
+        Some(Entry::Tool(t)) if t.ok.is_none() && t.name == "web_fetch" => {
+            let host = t
+                .summary
+                .split_once(' ')
+                .map(|(_, u)| quack_config::url_host(u))
+                .unwrap_or_default();
+            if host.is_empty() {
+                "fetching page".into()
+            } else {
+                format!("fetching {host}")
+            }
+        }
         Some(Entry::Tool(t)) if t.ok.is_none() => format!("running {}", t.name),
         _ => "working".into(),
     }

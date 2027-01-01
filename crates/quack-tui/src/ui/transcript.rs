@@ -395,12 +395,16 @@ pub(super) fn tool_rows(app: &App, tool: &ToolEntry, width: usize, rows: &mut Ve
         Some((v, r)) => (v.to_owned(), format!(" {r}")),
         None => (summary.clone(), String::new()),
     };
+    let is_web_fetch = tool.name == "web_fetch";
     let mut head = vec![
         Span::styled(format!(" {icon} "), style),
         Span::styled(verb, t.tool(&tool.name).add_modifier(Modifier::BOLD)),
         Span::raw(rest),
     ];
-    if !tool.result.is_empty() && !tool.summary.contains(&tool.result) {
+    if !tool.result.is_empty()
+        && !tool.summary.contains(&tool.result)
+        && !(is_web_fetch && tool.ok == Some(true))
+    {
         let room = width.saturating_sub(summary.width() + 3 + time.width());
         let result_style = if tool.ok == Some(false) {
             t.error
@@ -414,6 +418,11 @@ pub(super) fn tool_rows(app: &App, tool: &ToolEntry, width: usize, rows: &mut Ve
     }
     head.push(Span::styled(time, t.dim));
     rows.push(Line::from(head));
+
+    if is_web_fetch {
+        web_fetch_rows(app, tool, width, rows);
+        return;
+    }
 
     if tool.name == "todo" && tool.ok == Some(true) {
         for (state, text) in crate::app::parse_plan(&tool.detail) {
@@ -506,6 +515,82 @@ pub(super) fn tool_rows(app: &App, tool: &ToolEntry, width: usize, rows: &mut Ve
     }
 }
 
+/// Explicit transcript rows under a `web_fetch` call so outbound page fetches never
+/// blend into local file reads.
+fn web_fetch_rows(app: &App, tool: &ToolEntry, width: usize, rows: &mut Vec<Line<'static>>) {
+    let t = &app.theme;
+    let body_w = width.saturating_sub(5);
+    if tool.ok.is_none() {
+        let host = tool
+            .summary
+            .split_once(' ')
+            .map(|(_, u)| quack_config::url_host(u))
+            .unwrap_or_default();
+        let label = if host.is_empty() {
+            "fetching web page…".to_owned()
+        } else {
+            format!("fetching web page from {host}…")
+        };
+        rows.push(Line::from(vec![
+            Span::raw("     "),
+            Span::styled(truncate(&label, body_w), t.accent),
+        ]));
+        return;
+    }
+    if tool.ok != Some(true) {
+        return;
+    }
+
+    let (fetched, title, redirected_from, status) = parse_web_fetch_detail(&tool.detail);
+    let prefix = "fetched page ";
+    let desc = match (title, status, fetched) {
+        (Some(title), Some(status), _) => format!("\"{title}\" · {status}"),
+        (None, Some(status), Some(url)) => format!("{url} · {status}"),
+        (None, Some(status), None) => status.to_owned(),
+        (Some(title), None, _) => format!("\"{title}\""),
+        (None, None, Some(url)) => url.to_owned(),
+        (None, None, None) => tool.result.clone(),
+    };
+    let rest_w = body_w.saturating_sub(prefix.width());
+    rows.push(Line::from(vec![
+        Span::raw("     "),
+        Span::styled(prefix, t.ok),
+        Span::styled(truncate(&desc, rest_w), t.dim),
+    ]));
+    if let (Some(_), Some(final_url)) = (redirected_from, fetched) {
+        let arrow = if app.info.ui.ascii { "->" } else { "→" };
+        let redir = format!("redirected {arrow} {final_url}");
+        rows.push(Line::from(vec![
+            Span::raw("     "),
+            Span::styled(truncate(&redir, body_w), t.warn),
+        ]));
+    }
+}
+
+fn parse_web_fetch_detail(
+    detail: &str,
+) -> (Option<&str>, Option<&str>, Option<&str>, Option<&str>) {
+    let mut fetched = None;
+    let mut title = None;
+    let mut redirected_from = None;
+    let mut status = None;
+    for line in detail.lines() {
+        if line.is_empty() {
+            break;
+        }
+        if let Some(v) = line.strip_prefix("Fetched: ") {
+            fetched = Some(v.trim());
+        } else if let Some(v) = line.strip_prefix("Title: ") {
+            title = Some(v.trim());
+        } else if let Some(v) = line.strip_prefix("Redirected-From: ") {
+            redirected_from = Some(v.trim());
+        } else if let Some(v) = line.strip_prefix("Status: ") {
+            status = Some(v.trim());
+        }
+    }
+    (fetched, title, redirected_from, status)
+}
+
 /// Under a `task` call: what its sub-agent is doing, then the start of its report.
 pub(super) fn agent_rows(
     app: &App,
@@ -543,6 +628,31 @@ pub(super) fn agent_rows(
             }
         }
         return;
+    }
+    let fetched_pages: Vec<String> = run
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            AgentItem::Tool(c) if c.name == "web_fetch" && c.ok == Some(true) => {
+                let (fetched, title, _, _) = parse_web_fetch_detail(&c.detail);
+                let url = fetched
+                    .unwrap_or_else(|| c.summary.strip_prefix("web_fetch ").unwrap_or(&c.summary));
+                Some(match title {
+                    Some(t) if !t.is_empty() => format!("fetched page \"{t}\" ({url})"),
+                    _ => format!("fetched page {url}"),
+                })
+            }
+            _ => None,
+        })
+        .collect();
+    const MAX_AGENT_FETCHES: usize = 3;
+    for page in fetched_pages.iter().take(MAX_AGENT_FETCHES) {
+        row(rows, page, t.ok);
+    }
+    if fetched_pages.len() > MAX_AGENT_FETCHES {
+        let extra = fetched_pages.len() - MAX_AGENT_FETCHES;
+        let noun = if extra == 1 { "page" } else { "pages" };
+        row(rows, &format!("… {extra} more {noun} fetched"), t.dim);
     }
     let report: Vec<&str> = tool
         .detail

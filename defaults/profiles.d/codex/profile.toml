@@ -68,3 +68,7 @@ maps_to = "memory"
 [[tools]]
 name = "skill"
 maps_to = "skill"
+
+[[tools]]
+name = "web_fetch"
+maps_to = "web_fetch"

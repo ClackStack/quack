@@ -216,6 +216,7 @@ All configuration UIs share one modal widget, so they look and behave the same:
 | `/keys` | | Opens `/help` on the `Keys` tab (built 2026-11-08) |
 | `/doctor` | | Runs `quack doctor` checks, shown as a modal report |
 | `/stats` | | Session usage: tokens sent and received, cache hits, cost (when priced), where the time went (model, tools, approvals, between turns), latency and speed, per-tool calls and failures. Drawn with ratatui charts: figure tiles, bars, meters, per-request sparklines (the engine keeps the last 200 requests) and a line of the running cost |
+| `/egress` | `/network`, `/net` | Session outbound network ledger (`Ledger` and `Fetches` tabs): summary tiles plus every provider request, MCP HTTP call, `web_fetch` page, redirect hop, and block recorded in `EgressLedger` |
 | `/reload` | | Read config, providers, MCP servers, instructions and skills again, keeping the conversation ([01](01-configuration.md#hot-reload)) |
 | `/trust` | `[trusted\|settings-only\|ignored]` | Decide whether this repo's `.quack/` loads; opens on its own when a decision is needed ([01](01-configuration.md#as-implemented-2026-10-18)) |
 | `/copy` | | Copy the last response (or pick a code block) to the clipboard. Implemented as `/copy [code]` through both OSC 52 (works over SSH) and the local OS clipboard helper (`wl-copy`, `xclip`/`xsel`, `pbcopy`, PowerShell `Set-Clipboard`, plus `tmux load-buffer -w` fallback inside tmux) so terminals without OSC 52 such as GNOME Terminal work out of the box |

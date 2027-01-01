@@ -161,11 +161,13 @@ async fn every_shipped_profile_loads_cleanly() {
             .rfind(|b| b.to_string().contains(&format!("hello {profile}")))
             .expect("request");
         let offered = tools(&body);
-        // Skills, language servers, vision, and tree-sitter outlines are capability-gated.
+        // Skills, language servers, vision, web_fetch, and tree-sitter outlines are capability-gated.
         let index_supported = quack_tools::outline::supported(Path::new("a.rs"));
         for t in file.tools.iter().filter(|t| {
-            !matches!(t.maps_to.as_deref(), Some("skill" | "lsp" | "view_image"))
-                && (t.maps_to.as_deref() != Some("index") || index_supported)
+            !matches!(
+                t.maps_to.as_deref(),
+                Some("skill" | "lsp" | "view_image" | "web_fetch")
+            ) && (t.maps_to.as_deref() != Some("index") || index_supported)
         }) {
             assert!(
                 offered.contains_key(&t.name),
@@ -181,10 +183,63 @@ async fn every_shipped_profile_loads_cleanly() {
                 );
             }
         }
+        assert!(
+            !offered.contains_key("web_fetch"),
+            "{profile}: web_fetch must stay hidden when disabled"
+        );
         let system = body["messages"][0]["content"].as_str().expect("system");
         assert!(
             !system.contains("{{") && !system.contains("{%"),
             "{profile}"
+        );
+        assert!(
+            !system.contains("web_fetch"),
+            "{profile}: system prompt must not mention web_fetch when disabled"
+        );
+    }
+}
+
+#[tokio::test]
+async fn every_shipped_profile_exposes_web_fetch_when_enabled() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(sse(
+            json!({"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}),
+        ))
+        .mount(&server)
+        .await;
+    for profile in shipped() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut cfg = configure(tmp.path(), &server.uri(), &profile);
+        cfg.settings.tools.web_fetch.enabled = true;
+        cfg.settings.network.offline = false;
+        let mut engine = Engine::spawn(Arc::new(cfg));
+        loop {
+            if matches!(next(&mut engine).await, Event::StartupComplete) {
+                break;
+            }
+        }
+        turn(&mut engine, &format!("web {profile}")).await;
+        engine.shutdown().await;
+
+        let body: Value = server
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|r| serde_json::from_slice::<Value>(&r.body).ok())
+            .rfind(|b| b.to_string().contains(&format!("web {profile}")))
+            .expect("request");
+        let offered = tools(&body);
+        assert!(
+            offered.contains_key("web_fetch"),
+            "{profile}: `web_fetch` must be exposed when tools.web_fetch.enabled = true (got {:?})",
+            offered.keys().collect::<Vec<_>>()
+        );
+        let system = body["messages"][0]["content"].as_str().expect("system");
+        assert!(
+            system.contains("web_fetch"),
+            "{profile}: system prompt should steer to web_fetch when enabled"
         );
     }
 }

@@ -940,3 +940,216 @@ pub(crate) fn tool_probe(report: Option<&quack_protocol::ToolProbeReport>, theme
         }],
     )
 }
+
+fn format_bytes(bytes: u64) -> String {
+    if bytes < 1_024 {
+        format!("{bytes} B")
+    } else if bytes < 1_024 * 1_024 {
+        format!("{:.1} KiB", bytes as f64 / 1_024.0)
+    } else {
+        format!("{:.1} MiB", bytes as f64 / (1_024.0 * 1_024.0))
+    }
+}
+
+fn egress_kind_label(kind: quack_protocol::EgressKind) -> &'static str {
+    use quack_protocol::EgressKind;
+    match kind {
+        EgressKind::Inference => "inference",
+        EgressKind::Models => "models",
+        EgressKind::McpHttp => "mcp",
+        EgressKind::Auth => "auth",
+        EgressKind::Fetch => "fetch",
+        EgressKind::BlockedRedirect => "blocked redirect",
+        EgressKind::BlockedEgress => "blocked",
+    }
+}
+
+fn egress_item(entry: &quack_protocol::EgressEntry, theme: &Theme) -> ModalItem {
+    use quack_protocol::EgressKind;
+
+    let kind_label = egress_kind_label(entry.kind);
+    let blocked = entry.blocked_reason.is_some();
+    let badge_style = if blocked {
+        theme.error
+    } else if entry.kind == EgressKind::Fetch {
+        theme.magenta
+    } else if entry.local {
+        theme.ok
+    } else {
+        theme.accent
+    };
+    let target = format!("{}{}", entry.host, entry.path);
+    let status = entry
+        .status
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| "—".to_owned());
+    let locality = if entry.local { "local" } else { "remote" };
+
+    let mut detail = vec![
+        Line::styled(target.clone(), theme.accent),
+        Line::raw(""),
+        Line::from(vec![
+            Span::styled(format!(" {kind_label} "), theme.pill(badge_style)),
+            Span::raw("  "),
+            Span::styled(locality, theme.dim),
+            Span::raw("  "),
+            Span::styled(
+                format!("HTTP {status}"),
+                if blocked { theme.error } else { theme.dim },
+            ),
+        ]),
+        Line::raw(""),
+        field(theme, "host", entry.host.clone()),
+        field(
+            theme,
+            "path",
+            if entry.path.is_empty() {
+                "/".to_owned()
+            } else {
+                entry.path.clone()
+            },
+        ),
+        field(theme, "protocol", entry.protocol.clone()),
+        field(theme, "sent", format_bytes(entry.bytes_sent)),
+        field(theme, "received", format_bytes(entry.bytes_received)),
+    ];
+    if entry.redactions > 0 {
+        detail.push(field(
+            theme,
+            "redacted",
+            format!("{} secret(s)", entry.redactions),
+        ));
+    }
+    if let Some(reason) = &entry.blocked_reason {
+        detail.push(Line::raw(""));
+        detail.push(Line::styled(format!("Blocked: {reason}"), theme.error));
+    }
+
+    let hint = if blocked {
+        kind_label.to_owned()
+    } else {
+        format!("{kind_label} {status}")
+    };
+
+    ModalItem {
+        label: target,
+        hint,
+        detail,
+        action: None,
+        run: false,
+        alt: None,
+        charts: Vec::new(),
+    }
+}
+
+/// The `/egress` modal: every outbound request, fetched page, redirect, and block recorded
+/// in this session's `EgressLedger`. `data` is `None` until the engine answers.
+pub(crate) fn egress(
+    data: Option<(&[quack_protocol::EgressEntry], &quack_protocol::EgressStats)>,
+    theme: &Theme,
+) -> Modal {
+    use quack_protocol::EgressKind;
+
+    let Some((entries, stats)) = data else {
+        return Modal::new(
+            "Egress",
+            vec![ModalTab {
+                title: "Ledger".into(),
+                items: vec![placeholder(
+                    "reading ledger…",
+                    "Loading this session's outbound network ledger.",
+                    theme,
+                )],
+            }],
+        );
+    };
+
+    let mut summary = Detail::default();
+    summary
+        .line(Line::styled("Session Egress Ledger", theme.accent))
+        .line(Line::styled(
+            "Every provider request, MCP HTTP call, web fetch, redirect hop, and block recorded this session.",
+            theme.dim,
+        ))
+        .gap()
+        .chart(Visual::Tiles(vec![
+            (
+                stats.total_requests.to_string(),
+                "requests".into(),
+                theme.user,
+            ),
+            (
+                stats.remote_requests.to_string(),
+                "remote".into(),
+                theme.accent,
+            ),
+            (stats.local_requests.to_string(), "local".into(), theme.ok),
+            (
+                stats.blocked_count.to_string(),
+                "blocked".into(),
+                if stats.blocked_count > 0 {
+                    theme.error
+                } else {
+                    theme.dim
+                },
+            ),
+        ]))
+        .line(field(theme, "sent", format_bytes(stats.total_bytes_sent)))
+        .line(field(
+            theme,
+            "received",
+            format_bytes(stats.total_bytes_received),
+        ));
+    if stats.redacted_count > 0 {
+        summary.line(field(
+            theme,
+            "redacted",
+            format!("{} secret(s)", stats.redacted_count),
+        ));
+    }
+    let fetch_count = entries
+        .iter()
+        .filter(|e| e.kind == EgressKind::Fetch || e.protocol == "web_fetch")
+        .count();
+    summary.line(field(theme, "fetches", fetch_count.to_string()));
+
+    let mut ledger_items = vec![summary.item(
+        "Summary",
+        format!(
+            "{} req · {} blocked",
+            stats.total_requests, stats.blocked_count
+        ),
+    )];
+    ledger_items.extend(entries.iter().rev().map(|e| egress_item(e, theme)));
+
+    let fetch_items: Vec<ModalItem> = entries
+        .iter()
+        .rev()
+        .filter(|e| e.kind == EgressKind::Fetch || e.protocol == "web_fetch")
+        .map(|e| egress_item(e, theme))
+        .collect();
+    let fetch_items = if fetch_items.is_empty() {
+        vec![placeholder(
+            "no pages fetched yet",
+            "No web fetches have run in this session. Enable `[tools.web_fetch] enabled = true` \
+             (or toggle `tools.web_fetch.enabled` in `/config`) to let the model fetch public pages.",
+            theme,
+        )]
+    } else {
+        fetch_items
+    };
+
+    Modal::new(
+        "Egress",
+        vec![
+            ModalTab {
+                title: "Ledger".into(),
+                items: ledger_items,
+            },
+            ModalTab {
+                title: "Fetches".into(),
+                items: fetch_items,
+            },
+        ],
+    )
+}

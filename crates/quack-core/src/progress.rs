@@ -20,6 +20,7 @@ pub(crate) struct Progress {
     last_cycle: Option<(usize, usize)>,
     cycle_doses: u32,
     shell_patch_doses: u32,
+    shell_fetch_doses: u32,
 }
 
 fn fingerprint(value: impl Hash) -> u64 {
@@ -124,6 +125,36 @@ impl Progress {
         }
     }
 
+    /// When `web_fetch` is available on the session's tool surface and the model runs a
+    /// read-only HTTP fetch command (`curl`, `wget`, `iwr`, …) in the shell, nudge once per
+    /// turn to use `web_fetch` instead.
+    pub fn observe_shell_web_fetch(
+        &mut self,
+        subject: &Subject,
+        web_fetch_tool: Option<&str>,
+        out: &mut ToolOutput,
+    ) {
+        if !self.guards.enabled || self.shell_fetch_doses >= 1 {
+            return;
+        }
+        let Some(web_fetch_tool) = web_fetch_tool else {
+            return;
+        };
+        let (Subject::Shell(cmd) | Subject::ShellOutsideSandbox(cmd)) = subject else {
+            return;
+        };
+        if !looks_like_shell_web_fetch(cmd) {
+            return;
+        }
+        self.shell_fetch_doses += 1;
+        out.model.push_str(&format!(
+            "\n\nNote: `{web_fetch_tool}` is available for reading HTTP/HTTPS pages. \
+             Prefer `{web_fetch_tool}` over shell commands like `curl`/`wget` when fetching web \
+             pages (it works inside the sandbox and plan mode, extracts readable text, and \
+             records fetches cleanly)."
+        ));
+    }
+
     fn reset_cycle(&mut self) {
         self.window.clear();
         self.last_cycle = None;
@@ -150,6 +181,87 @@ impl Progress {
         self.last_cycle = Some((p, count + 1));
         count.is_multiple_of(p).then_some((p, count / p + 1))
     }
+}
+
+/// Whether `cmd` invokes a shell HTTP fetch utility (`curl`, `wget`, `iwr`, …) to read an
+/// `http://` or `https://` URL (skipping explicit POST/PUT/PATCH/DELETE/upload mutations).
+fn looks_like_shell_web_fetch(cmd: &str) -> bool {
+    let lower = cmd.to_ascii_lowercase();
+    if !lower.contains("http://") && !lower.contains("https://") {
+        return false;
+    }
+    for segment in cmd.split([';', '|', '&', '\n']) {
+        let mut tokens = segment.split_whitespace().peekable();
+        // Skip leading env assignments like `FOO=bar` or `env`.
+        while let Some(tok) = tokens.peek() {
+            if *tok == "env" || (tok.contains('=') && !tok.starts_with('-')) {
+                tokens.next();
+            } else {
+                break;
+            }
+        }
+        let Some(first) = tokens.next() else {
+            continue;
+        };
+        let prog = first
+            .trim_matches(['"', '\''])
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or(first)
+            .to_ascii_lowercase();
+        let prog = prog.strip_suffix(".exe").unwrap_or(&prog);
+        if !matches!(
+            prog,
+            "curl" | "wget" | "iwr" | "invoke-webrequest" | "irm" | "invoke-restmethod"
+        ) {
+            continue;
+        }
+        let rest: Vec<&str> = tokens.map(|t| t.trim_matches(['"', '\''])).collect();
+        if !rest.iter().any(|t| {
+            let l = t.to_ascii_lowercase();
+            l.contains("http://") || l.contains("https://")
+        }) {
+            continue;
+        }
+        let mut is_mutation = false;
+        let mut i = 0;
+        while i < rest.len() {
+            let tok = rest[i];
+            let low = tok.to_ascii_lowercase();
+            if matches!(tok, "-d" | "-F" | "-T")
+                || matches!(
+                    low.as_str(),
+                    "--data"
+                        | "--data-raw"
+                        | "--data-binary"
+                        | "--data-urlencode"
+                        | "--json"
+                        | "--form"
+                        | "--upload-file"
+                        | "--post-data"
+                        | "--post-file"
+                )
+                || low.starts_with("--data=")
+                || low.starts_with("--json=")
+                || low.starts_with("--post-data=")
+            {
+                is_mutation = true;
+                break;
+            }
+            if (tok == "-X" || matches!(low.as_str(), "--request" | "-method"))
+                && let Some(method) = rest.get(i + 1)
+                && !matches!(method.to_ascii_lowercase().as_str(), "get" | "head")
+            {
+                is_mutation = true;
+                break;
+            }
+            i += 1;
+        }
+        if !is_mutation {
+            return true;
+        }
+    }
+    false
 }
 
 #[cfg(test)]
@@ -218,5 +330,59 @@ mod tests {
         );
         assert!(!second.model.contains("Prefer `edit`"));
         assert_eq!(progress.metrics.shell_patches, 2);
+    }
+
+    #[test]
+    fn shell_web_fetch_nudge_fires_once_for_reads_and_skips_mutations() {
+        assert!(looks_like_shell_web_fetch(
+            "curl -fsSL https://docs.rs/tokio"
+        ));
+        assert!(looks_like_shell_web_fetch(
+            "FOO=1 /usr/bin/wget https://example.com/a | head"
+        ));
+        assert!(looks_like_shell_web_fetch(
+            "Invoke-WebRequest https://example.com"
+        ));
+        assert!(!looks_like_shell_web_fetch(
+            "curl -X POST https://api.example.com/items"
+        ));
+        assert!(!looks_like_shell_web_fetch(
+            "curl -d '{\"a\":1}' https://api.example.com/items"
+        ));
+        assert!(!looks_like_shell_web_fetch(
+            "curl -F file=@a.txt https://api.example.com/upload"
+        ));
+        assert!(!looks_like_shell_web_fetch(
+            "git clone https://github.com/org/repo.git"
+        ));
+        assert!(!looks_like_shell_web_fetch("curl --version"));
+
+        let mut progress = Progress::default();
+        let subj = Subject::Shell("curl -sL https://docs.rs/tokio".into());
+        let mut first = ToolOutput::error("curl: (6) Could not resolve host: docs.rs");
+        progress.observe_shell_web_fetch(&subj, Some("web_fetch"), &mut first);
+        assert!(
+            first
+                .model
+                .contains("Prefer `web_fetch` over shell commands"),
+            "{}",
+            first.model
+        );
+
+        let mut second = ToolOutput::ok("body", "exit code 0");
+        progress.observe_shell_web_fetch(&subj, Some("web_fetch"), &mut second);
+        assert!(
+            !second.model.contains("Prefer `web_fetch`"),
+            "capped at one dose per turn"
+        );
+
+        // Disabled guards suppress the nudge.
+        let mut disabled = Progress::new(Guards {
+            enabled: false,
+            ..Guards::default()
+        });
+        let mut third = ToolOutput::ok("body", "exit code 0");
+        disabled.observe_shell_web_fetch(&subj, Some("web_fetch"), &mut third);
+        assert!(!third.model.contains("Prefer `web_fetch`"));
     }
 }

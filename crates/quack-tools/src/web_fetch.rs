@@ -19,6 +19,7 @@ pub struct WebFetchResponse {
     pub final_url: String,
     pub status: u16,
     pub content_type: String,
+    pub title: Option<String>,
     pub body: String,
     pub truncated: bool,
 }
@@ -117,20 +118,95 @@ impl Tool for WebFetch {
                 .map_or(DEFAULT_MAX_CHARS, |n| n.clamp(256, HARD_MAX_CHARS));
             match fetcher.fetch(&url, max_chars, ctx.cancel.clone()).await {
                 Ok(resp) => {
-                    let mut header = format!(
-                        "URL: {}\nStatus: {}\nContent-Type: {}",
-                        resp.final_url, resp.status, resp.content_type
-                    );
+                    let redirected = resp.final_url != url;
+                    let media_type = short_media_type(&resp.content_type);
+                    let char_count = compact_chars(resp.body.chars().count());
+                    let title = resp
+                        .title
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|t| !t.is_empty());
+
+                    let mut header = format!("URL: {}", resp.final_url);
+                    if let Some(t) = title {
+                        header.push_str(&format!("\nTitle: {t}"));
+                    }
+                    header.push_str(&format!(
+                        "\nStatus: {}\nContent-Type: {}",
+                        resp.status, resp.content_type
+                    ));
                     if resp.truncated {
                         header.push_str("\n[Output truncated]");
                     }
                     let model = format!("{header}\n\n{}", resp.body);
-                    let summary = format!("{} · {} chars", resp.status, resp.body.len());
-                    ToolOutput::ok(model, summary)
+
+                    let mut summary = format!("fetched · {}", resp.status);
+                    if let Some(t) = title {
+                        summary.push_str(&format!(" · \"{}\"", clip_chars(t, 60)));
+                    }
+                    if !media_type.is_empty() {
+                        summary.push_str(&format!(" · {media_type}"));
+                    }
+                    summary.push_str(&format!(" · {char_count} chars"));
+                    if resp.truncated {
+                        summary.push_str(" · truncated");
+                    }
+                    if redirected {
+                        summary.push_str(&format!(" · redirected → {}", resp.final_url));
+                    }
+
+                    let mut detail = format!("Fetched: {}\n", resp.final_url);
+                    if let Some(t) = title {
+                        detail.push_str(&format!("Title: {t}\n"));
+                    }
+                    if redirected {
+                        detail.push_str(&format!("Redirected-From: {url}\n"));
+                    }
+                    detail.push_str(&format!(
+                        "Status: {} · {} · {} chars{}",
+                        resp.status,
+                        if media_type.is_empty() {
+                            "unknown"
+                        } else {
+                            media_type
+                        },
+                        char_count,
+                        if resp.truncated { " · truncated" } else { "" },
+                    ));
+                    let excerpt = clip_chars(resp.body.trim(), 2_000);
+                    if !excerpt.is_empty() {
+                        detail.push_str("\n\n");
+                        detail.push_str(&excerpt);
+                    }
+                    ToolOutput::ok(model, summary).with_detail(detail)
                 }
                 Err(e) => ToolOutput::error(e),
             }
         })
+    }
+}
+
+fn short_media_type(content_type: &str) -> &str {
+    content_type.split(';').next().unwrap_or_default().trim()
+}
+
+fn compact_chars(n: usize) -> String {
+    if n < 1_000 {
+        n.to_string()
+    } else if n < 100_000 {
+        let s = format!("{:.1}", n as f64 / 1_000.0);
+        format!("{}k", s.trim_end_matches('0').trim_end_matches('.'))
+    } else {
+        format!("{}k", (n + 500) / 1_000)
+    }
+}
+
+fn clip_chars(s: &str, max: usize) -> String {
+    let mut iter = s.char_indices();
+    if let Some((idx, _)) = iter.nth(max) {
+        format!("{}…", s[..idx].trim_end())
+    } else {
+        s.to_owned()
     }
 }
 
@@ -154,7 +230,8 @@ mod tests {
                 Ok(WebFetchResponse {
                     final_url: url,
                     status: 200,
-                    content_type: "text/plain".into(),
+                    content_type: "text/plain; charset=utf-8".into(),
+                    title: None,
                     body: "hello world".into(),
                     truncated: false,
                 })
@@ -179,5 +256,69 @@ mod tests {
             .await;
         assert!(out.ok, "{out:?}");
         assert!(out.model.contains("hello world"));
+        assert!(
+            out.summary
+                .contains("fetched · 200 · text/plain · 11 chars"),
+            "{out:?}"
+        );
+        let detail = out.detail.expect("detail populated");
+        assert!(
+            detail.contains("Fetched: https://example.com/docs"),
+            "{detail}"
+        );
+        assert!(detail.contains("hello world"), "{detail}");
+    }
+
+    #[derive(Debug)]
+    struct RedirectFetcher;
+
+    impl WebFetcher for RedirectFetcher {
+        fn fetch<'a>(
+            &'a self,
+            _url: &'a str,
+            _max_chars: usize,
+            _cancel: CancellationToken,
+        ) -> BoxFuture<'a, Result<WebFetchResponse, String>> {
+            Box::pin(async move {
+                Ok(WebFetchResponse {
+                    final_url: "https://docs.rs/tokio/1.44.0/tokio/".into(),
+                    status: 200,
+                    content_type: "text/html; charset=utf-8".into(),
+                    title: Some("tokio - Rust".into()),
+                    body: "a".repeat(8_400),
+                    truncated: true,
+                })
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn rich_summary_and_detail_report_title_redirect_and_truncation() {
+        let mut ctx = test_ctx();
+        ctx.web_fetch = Some(std::sync::Arc::new(RedirectFetcher));
+        let out = WebFetch
+            .run(json!({"url": "https://docs.rs/tokio/latest/tokio/"}), &ctx)
+            .await;
+        assert!(out.ok, "{out:?}");
+        assert!(out.model.contains("Title: tokio - Rust"), "{}", out.model);
+        assert!(
+            out.summary.contains("fetched · 200 · \"tokio - Rust\" · text/html · 8.4k chars · truncated · redirected → https://docs.rs/tokio/1.44.0/tokio/"),
+            "{}",
+            out.summary
+        );
+        let detail = out.detail.expect("detail populated");
+        assert!(
+            detail.contains("Fetched: https://docs.rs/tokio/1.44.0/tokio/"),
+            "{detail}"
+        );
+        assert!(detail.contains("Title: tokio - Rust"), "{detail}");
+        assert!(
+            detail.contains("Redirected-From: https://docs.rs/tokio/latest/tokio/"),
+            "{detail}"
+        );
+        assert!(
+            detail.contains("Status: 200 · text/html · 8.4k chars · truncated"),
+            "{detail}"
+        );
     }
 }

@@ -153,7 +153,7 @@ impl Theme {
         match name {
             "read" | "ls" | "glob" | "grep" | "find" | "lsp" | "index" => self.accent,
             "edit" | "write" | "edit_hashline" | "patch" | "apply_patch" => self.warn,
-            "shell" | "bash" | "$" | "run" => self.magenta,
+            "shell" | "bash" | "$" | "run" | "web_fetch" | "fetch" => self.magenta,
             "plan" | "todo" | "ask" | "ask_user" => self.ok,
             _ => self.accent,
         }

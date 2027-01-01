@@ -3581,4 +3581,212 @@ mod tests {
             "status bar flash should expire:\n{status_row}"
         );
     }
+
+    #[test]
+    fn web_fetch_shows_explicit_transcript_status_approval_and_subagent_fetches() {
+        use quack_protocol::{ApprovalRequest, CallId, ToolCallInfo, ToolResultSummary, TurnId};
+
+        let mut app = App::new(test_info());
+        started(&mut app);
+        app.on_engine(Event::TurnStarted { turn: TurnId(1) });
+        let call_id = CallId("wf-1".into());
+        app.on_engine(Event::ToolCallBegin {
+            call: ToolCallInfo {
+                call_id: call_id.clone(),
+                name: "web_fetch".into(),
+                summary: "web_fetch https://docs.rs/tokio/latest/tokio/".into(),
+            },
+        });
+        let running = render(&app, 100, 24);
+        assert!(
+            running.contains("fetching web page from docs.rs…"),
+            "in-flight transcript should state what is being fetched:\n{running}"
+        );
+        let status_row = running.lines().last().unwrap_or_default();
+        assert!(
+            status_row.contains("fetching docs.rs"),
+            "status bar should show fetching host:\n{status_row}"
+        );
+
+        app.on_engine(Event::ApprovalRequest {
+            call_id: call_id.clone(),
+            request: ApprovalRequest::Tool {
+                name: "web_fetch".into(),
+                arguments: "https://docs.rs/tokio/latest/tokio/".into(),
+            },
+            always: vec!["web_fetch:docs.rs".into()],
+        });
+        let approval = render(&app, 100, 24);
+        assert!(
+            approval.contains("Allow fetching web page?"),
+            "approval should use explicit web-fetch wording:\n{approval}"
+        );
+        assert!(
+            approval.contains("host  docs.rs"),
+            "approval should highlight host:\n{approval}"
+        );
+        app.approval = None;
+
+        app.on_engine(Event::ToolCallEnd {
+            call_id,
+            result: ToolResultSummary {
+                ok: true,
+                summary: "fetched · 200 · \"tokio - Rust\" · text/html · 8.4k chars".into(),
+                detail: Some(
+                    "Fetched: https://docs.rs/tokio/1.44.0/tokio/\n\
+                     Title: tokio - Rust\n\
+                     Redirected-From: https://docs.rs/tokio/latest/tokio/\n\
+                     Status: 200 · text/html · 8.4k chars\n\n\
+                     A runtime for writing reliable async apps."
+                        .into(),
+                ),
+            },
+        });
+        let done = render(&app, 100, 24);
+        assert!(
+            done.contains("fetched page \"tokio - Rust\" · 200 · text/html · 8.4k chars"),
+            "completed web_fetch should explicitly state fetched page and title:\n{done}"
+        );
+        assert!(
+            done.contains("redirected → https://docs.rs/tokio/1.44.0/tokio/"),
+            "redirected fetch should call out the final URL:\n{done}"
+        );
+
+        // Sub-agent fetches remain visible after the sub-agent finishes.
+        let task_call = CallId("task-1".into());
+        let agent_id = "agent-1".to_owned();
+        app.on_engine(Event::ToolCallBegin {
+            call: ToolCallInfo {
+                call_id: task_call.clone(),
+                name: "task".into(),
+                summary: "explore: look up async book".into(),
+            },
+        });
+        app.on_engine(Event::AgentStarted {
+            id: agent_id.clone(),
+            agent: "explore".into(),
+            description: "look up async book".into(),
+            call_id: task_call.clone(),
+            model: "mock/small".into(),
+        });
+        let sub_call = CallId("sub-wf".into());
+        app.on_engine(Event::Agent {
+            id: agent_id.clone(),
+            inner: Box::new(Event::ToolCallBegin {
+                call: ToolCallInfo {
+                    call_id: sub_call.clone(),
+                    name: "web_fetch".into(),
+                    summary: "web_fetch https://rust-lang.github.io/async-book/".into(),
+                },
+            }),
+        });
+        app.on_engine(Event::Agent {
+            id: agent_id.clone(),
+            inner: Box::new(Event::ToolCallEnd {
+                call_id: sub_call,
+                result: ToolResultSummary {
+                    ok: true,
+                    summary: "fetched · 200 · \"Async Rust\" · text/html · 4.2k chars".into(),
+                    detail: Some(
+                        "Fetched: https://rust-lang.github.io/async-book/\n\
+                         Title: Async Rust\n\
+                         Status: 200 · text/html · 4.2k chars"
+                            .into(),
+                    ),
+                },
+            }),
+        });
+        app.on_engine(Event::AgentFinished {
+            id: agent_id,
+            ok: true,
+            summary: "found async guidance".into(),
+        });
+        app.on_engine(Event::ToolCallEnd {
+            call_id: task_call,
+            result: ToolResultSummary {
+                ok: true,
+                summary: "1 step".into(),
+                detail: Some("Async tasks require Send futures.".into()),
+            },
+        });
+        let sub_done = render(&app, 110, 30);
+        assert!(
+            sub_done
+                .contains("fetched page \"Async Rust\" (https://rust-lang.github.io/async-book/)"),
+            "sub-agent fetches should be surfaced under completed task:\n{sub_done}"
+        );
+    }
+
+    #[test]
+    fn egress_modal_lists_ledger_and_fetched_pages() {
+        use crossterm::event::{Event as TerminalEvent, KeyCode, KeyEvent, KeyModifiers};
+        use quack_protocol::{EgressEntry, EgressKind, EgressStats, Op};
+
+        let mut app = App::new(test_info());
+        started(&mut app);
+        app.execute("/egress");
+        assert_eq!(app.take_ops(), vec![Op::ListEgress]);
+        assert!(render(&app, 100, 26).contains("reading ledger…"));
+
+        app.on_engine(Event::EgressLedger {
+            entries: vec![
+                EgressEntry {
+                    seq: 1,
+                    timestamp_ms: 100,
+                    kind: EgressKind::Inference,
+                    host: "api.example.test".into(),
+                    path: "/v1/chat/completions".into(),
+                    protocol: "openai-chat".into(),
+                    local: false,
+                    bytes_sent: 1024,
+                    bytes_received: 512,
+                    status: Some(200),
+                    redactions: 0,
+                    blocked_reason: None,
+                },
+                EgressEntry {
+                    seq: 2,
+                    timestamp_ms: 200,
+                    kind: EgressKind::Fetch,
+                    host: "docs.rs".into(),
+                    path: "/tokio/latest/tokio/".into(),
+                    protocol: "web_fetch".into(),
+                    local: false,
+                    bytes_sent: 0,
+                    bytes_received: 8_192,
+                    status: Some(200),
+                    redactions: 0,
+                    blocked_reason: None,
+                },
+            ],
+            stats: EgressStats {
+                total_requests: 2,
+                total_bytes_sent: 1024,
+                total_bytes_received: 8_704,
+                local_requests: 0,
+                remote_requests: 2,
+                blocked_count: 0,
+                redacted_count: 0,
+            },
+        });
+
+        let ledger = render(&app, 100, 26);
+        assert!(ledger.contains("Session Egress Ledger"), "{ledger}");
+        assert!(ledger.contains("fetches   1"), "{ledger}");
+        assert!(ledger.contains("docs.rs/tokio/latest"), "{ledger}");
+        assert!(ledger.contains("api.example.test/v1"), "{ledger}");
+
+        // Tab switches to the Fetches tab, showing only web fetches (with full URL in detail).
+        app.on_terminal(TerminalEvent::Key(KeyEvent::new(
+            KeyCode::Tab,
+            KeyModifiers::NONE,
+        )));
+        let fetches = render(&app, 100, 26);
+        assert!(fetches.contains("docs.rs/tokio/latest/tokio/"), "{fetches}");
+        assert!(fetches.contains("received  8.0 KiB"), "{fetches}");
+        assert!(
+            !fetches.contains("api.example.test"),
+            "Fetches tab should filter out non-fetch requests:\n{fetches}"
+        );
+    }
 }
