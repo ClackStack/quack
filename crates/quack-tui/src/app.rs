@@ -35,6 +35,8 @@ const DUCK_ANIM_STEPS: u64 = 16;
 const WHEEL_ROWS: usize = 3;
 /// Frames (16 ms each) the status bar says a selection was copied.
 const COPIED_FRAMES: u64 = 125;
+/// Frames (16 ms each) the status bar shows a brief confirmation (e.g. a saved setting).
+const STATUS_NOTICE_FRAMES: u64 = 190;
 
 mod events;
 mod keys;
@@ -107,6 +109,8 @@ pub struct App {
     pub(crate) selection: Option<Selection>,
     /// The frame a selection was copied on, and how many chars it had.
     copied: Option<(u64, usize)>,
+    /// Brief confirmation shown on the status bar (e.g. after saving a setting).
+    status_notice: Option<(u64, String)>,
     /// How reasoning shows right now: `ui.show_reasoning`, flipped by Ctrl-T.
     pub(crate) show_reasoning: ShowReasoning,
     pub(crate) popup_selected: usize,
@@ -323,6 +327,7 @@ impl App {
             popup_epoch: 0,
             selection: None,
             copied: None,
+            status_notice: None,
             show_reasoning: info.ui.show_reasoning,
             popup_selected: 0,
             popup_dismissed: false,
@@ -464,6 +469,14 @@ impl App {
         self.copied
             .filter(|(at, _)| self.frame.wrapping_sub(*at) < COPIED_FRAMES)
             .map(|(_, n)| n)
+    }
+
+    /// Brief status-bar confirmation message, while still active.
+    pub(crate) fn status_notice(&self) -> Option<&str> {
+        self.status_notice
+            .as_ref()
+            .filter(|(at, _)| self.frame.wrapping_sub(*at) < STATUS_NOTICE_FRAMES)
+            .map(|(_, text)| text.as_str())
     }
 
     /// The terminal window's title: the duck from the reply marker, then the session title
@@ -697,6 +710,10 @@ impl App {
         if self
             .copied
             .is_some_and(|(at, _)| self.frame.wrapping_sub(at) == COPIED_FRAMES)
+            || self
+                .status_notice
+                .as_ref()
+                .is_some_and(|(at, _)| self.frame.wrapping_sub(*at) == STATUS_NOTICE_FRAMES)
         {
             self.dirty = true;
         }

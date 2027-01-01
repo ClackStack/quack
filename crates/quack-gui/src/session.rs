@@ -426,6 +426,7 @@ pub struct EventOutcome {
     pub attention: Option<&'static str>,
     pub model_speed_sample: Option<f32>,
     pub mcp_saved: Option<String>,
+    pub setting_saved: Option<String>,
     pub error: Option<String>,
     pub open_url: Option<String>,
     pub refresh_inspectors: bool,
@@ -1655,6 +1656,54 @@ impl SessionState {
             Event::TourUpdated { report } => {
                 self.tour = Some(*report);
             }
+            Event::ReviewUpdated { report } => {
+                use quack_protocol::{ReviewStatus, ReviewVerdict};
+                match &report.status {
+                    ReviewStatus::Running => {}
+                    ReviewStatus::Error { message } => {
+                        self.push_system_note(NoticeTone::Warn, format!("Review: {message}"));
+                    }
+                    ReviewStatus::Ready => {
+                        let mut lines = vec![format!(
+                            "Fresh-session review ({}) · {}: {}",
+                            report.scope.label(),
+                            report.verdict.label(),
+                            report.summary.trim()
+                        )];
+                        for (idx, f) in report.findings.iter().enumerate() {
+                            let loc = match (f.file.as_str(), f.start_line, f.end_line) {
+                                ("", _, _) => String::new(),
+                                (file, Some(a), Some(b)) if b > a => format!(" ({file}:{a}-{b})"),
+                                (file, Some(a), _) => format!(" ({file}:{a})"),
+                                (file, None, _) => format!(" ({file})"),
+                            };
+                            lines.push(format!(
+                                "{}. [{}] {}{loc}: {}",
+                                idx + 1,
+                                f.severity.label(),
+                                f.title.trim(),
+                                f.detail.trim()
+                            ));
+                        }
+                        if report.repair_started {
+                            lines.push("Starting one bounded repair pass…".into());
+                        } else if report.verdict == ReviewVerdict::Defects
+                            && !report.findings.is_empty()
+                        {
+                            lines.push(
+                                "Run /review fix (or /review session fix) for one bounded repair pass."
+                                    .into(),
+                            );
+                        }
+                        let tone = if report.verdict == ReviewVerdict::Defects {
+                            NoticeTone::Warn
+                        } else {
+                            NoticeTone::Info
+                        };
+                        self.push_system_note(tone, lines.join("\n"));
+                    }
+                }
+            }
             Event::FilesRestored {
                 restored,
                 conflicts,
@@ -1705,10 +1754,33 @@ impl SessionState {
                 path,
                 note,
             } => {
-                let msg = match note {
-                    Some(n) => format!("Saved {key} = {value} ({path}) · {n}"),
-                    None => format!("Saved {key} = {value} ({path})"),
+                let prev = self
+                    .info
+                    .as_ref()
+                    .and_then(|i| i.settings.iter().find(|r| r.key == key))
+                    .map(|r| r.value.as_str());
+                let change = if value.trim() == "null" {
+                    match prev {
+                        Some(old) if !old.starts_with("unset") => {
+                            format!("Reset {key} (was {old})")
+                        }
+                        _ => format!("Reset {key}"),
+                    }
+                } else {
+                    match prev {
+                        Some(old) if old != value => format!("Saved {key}: {old} → {value}"),
+                        _ => format!("Saved {key} = {value}"),
+                    }
                 };
+                let msg = match &note {
+                    Some(n) => format!("{change} ({path}) · {n}"),
+                    None => format!("{change} ({path})"),
+                };
+                let toast = match &note {
+                    Some(n) => format!("{change} · {n}"),
+                    None => change,
+                };
+                outcome.setting_saved = Some(toast);
                 self.push_system_note(NoticeTone::Success, msg);
             }
             Event::Notice { message } => {
@@ -2566,5 +2638,48 @@ mod tests {
         assert!(session.items.iter().any(
             |item| matches!(item, TranscriptItem::Steer { text, .. } if text == "switch to v2")
         ));
+    }
+
+    #[test]
+    fn setting_saved_emits_toast_with_old_and_new_values() {
+        let mut session = SessionState::new(1, "/repo".into());
+        let mut info = AppInfo::from_config(
+            &quack_config::load_with(
+                &|k| (k == "QUACK_DEFAULTS_DIR").then(|| std::ffi::OsString::from("none")),
+                &quack_config::LoadOptions {
+                    cwd: std::path::PathBuf::from("/repo"),
+                    ..Default::default()
+                },
+            )
+            .expect("load default config"),
+        );
+        info.settings.retain(|r| r.key == "tools.web_fetch.enabled");
+        session.info = Some(info);
+
+        let out = session.apply_payload(Payload::Event {
+            event: Box::new(Event::SettingSaved {
+                key: "tools.web_fetch.enabled".into(),
+                value: "true".into(),
+                path: "/u/config.toml".into(),
+                note: None,
+            }),
+        });
+        assert_eq!(
+            out.setting_saved.as_deref(),
+            Some("Saved tools.web_fetch.enabled: false → true")
+        );
+
+        let reset = session.apply_payload(Payload::Event {
+            event: Box::new(Event::SettingSaved {
+                key: "tools.web_fetch.enabled".into(),
+                value: "null".into(),
+                path: "/u/config.toml".into(),
+                note: Some("overridden by env".into()),
+            }),
+        });
+        assert_eq!(
+            reset.setting_saved.as_deref(),
+            Some("Reset tools.web_fetch.enabled (was false) · overridden by env")
+        );
     }
 }

@@ -25,6 +25,10 @@ const FALLBACK_BUDGET: u32 = 32_000;
 /// skip compaction. Avoids paying a full prefix-cache reset (and unsealing thinking) for
 /// a small reclaim that would trip `threshold` again on the very next step.
 const PRUNE_HEADROOM_RATIO: f64 = 0.15;
+/// Proactive ceiling on active images in history before dropping older tool images, well
+/// below provider per-request image limits (50–100) and HTTP body limits (32 MiB).
+const MAX_ACTIVE_IMAGES: usize = 20;
+const MAX_IMAGE_PAYLOAD_BYTES: usize = 12 * 1024 * 1024;
 
 /// Whether `fit` should prune superseded reads/writes eagerly before reaching `threshold`.
 ///
@@ -44,12 +48,51 @@ fn eager_prune(s: &Setup) -> bool {
 fn reclaimable_bytes(history: &[Message], ops: &[prune::PruneOp]) -> usize {
     ops.iter()
         .filter_map(|op| match history.get(op.index) {
-            Some(Message::Tool { content, .. }) => {
-                Some(content.len().saturating_sub(op.content.len()))
-            }
+            Some(Message::Tool {
+                content, images, ..
+            }) => Some(
+                content
+                    .len()
+                    .saturating_sub(op.content.len())
+                    .saturating_add(images.len().saturating_mul(prune::IMAGE_TOKEN_CHARS)),
+            ),
             _ => None,
         })
         .sum()
+}
+
+/// Active image count and total base64 payload bytes across `history`.
+fn active_images(history: &[Message]) -> (usize, usize) {
+    let mut count = 0usize;
+    let mut bytes = 0usize;
+    for m in history {
+        let imgs = match m {
+            Message::User { images, .. } | Message::Tool { images, .. } => images.as_slice(),
+            _ => &[],
+        };
+        count += imgs.len();
+        bytes += imgs.iter().map(|i| i.data.len()).sum::<usize>();
+    }
+    (count, bytes)
+}
+
+/// Drop old tool images when active images approach API count or payload-size ceilings,
+/// even if the text token threshold has not been crossed yet.
+fn prune_excess_images(ctx: &TurnCtx, history: &mut [Message]) {
+    let (count, bytes) = active_images(history);
+    if count <= MAX_ACTIVE_IMAGES && bytes <= MAX_IMAGE_PAYLOAD_BYTES {
+        return;
+    }
+    let protect_from = history.len().saturating_sub(PROTECT_MESSAGES);
+    let ops = prune::old_images(history, protect_from);
+    apply_prune_ops(
+        &ctx.setup,
+        history,
+        ops,
+        ctx.log.as_ref(),
+        &ctx.tx,
+        Some(&ctx.stats),
+    );
 }
 
 /// Fit each request to the window. Keeps the prefix append-only until `threshold` unless
@@ -59,6 +102,7 @@ fn reclaimable_bytes(history: &[Message], ops: &[prune::PruneOp]) -> usize {
 /// directly so the session pays one cache reset instead of thrashing every turn. Returns
 /// the post-fit raw estimate so the caller does not have to recompute it.
 pub(crate) async fn fit(ctx: &TurnCtx, history: &mut Vec<Message>) -> u32 {
+    prune_excess_images(ctx, history);
     let s = &ctx.setup;
     let Some(threshold) = threshold(s) else {
         return raw_estimate(s, history);
@@ -299,6 +343,42 @@ pub(crate) async fn compact_now(
     let scale = |h: &[Message]| turn::scale(s, turn::history_tokens(h, native));
     let cut = compact::cut_point(history, keep_turns, keep, scale)
         .ok_or("nothing to compact yet: the conversation is only the current turn")?;
+    compact_at_cut(ctx, history, cut, budget, focus, reason).await
+}
+
+/// Model-initiated subtask-boundary compaction (via `scratchpad` `context_action = "compact"`):
+/// compacts everything before the latest step (`keep_recent = 2` keeps the triggering
+/// assistant+tool exchange intact). Returns `Ok(false)` when there is nothing earlier to compact.
+pub(crate) async fn compact_checkpoint(
+    ctx: &TurnCtx,
+    history: &mut Vec<Message>,
+    keep_recent: usize,
+) -> Result<bool, String> {
+    let Some(cut) = compact::checkpoint_cut_point(history, keep_recent) else {
+        return Ok(false);
+    };
+    let budget = compaction_budget(&ctx.setup);
+    compact_at_cut(
+        ctx,
+        history,
+        cut,
+        budget,
+        None,
+        "model requested context compaction via scratchpad",
+    )
+    .await?;
+    Ok(true)
+}
+
+async fn compact_at_cut(
+    ctx: &TurnCtx,
+    history: &mut Vec<Message>,
+    cut: usize,
+    budget: u32,
+    focus: Option<&str>,
+    reason: &str,
+) -> Result<(), String> {
+    let s = &ctx.setup;
     let hooked = ctx
         .hooks(
             quack_config::hooks::HookEvent::PreCompact,

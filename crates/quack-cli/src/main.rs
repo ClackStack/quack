@@ -106,6 +106,7 @@ fn main() -> ExitCode {
             prompt,
             output_format: cli::Format::Text,
             atif: None,
+            self_review: false,
         }),
         (None, None) => Cmd::Tui,
     };
@@ -241,13 +242,19 @@ fn main() -> ExitCode {
             }
             let config = Arc::new(loaded);
             let atif_path = args.atif;
+            let self_review = args.self_review;
             block_on(async move {
                 let engine = Engine::spawn_headless(Arc::clone(&config), resume);
                 if plan {
                     engine.submit(plan_op()).await;
                 }
-                let outcome =
-                    quack_exec::run_with_outcome(engine, prompt, args.output_format.into()).await;
+                let outcome = quack_exec::run_with_options(
+                    engine,
+                    prompt,
+                    args.output_format.into(),
+                    self_review,
+                )
+                .await;
                 if let Some(path) = atif_path
                     && let Some(sid) = outcome.session_id.as_deref()
                     && let Err(e) = quack_core::atif::export_session(&config, sid, &path)

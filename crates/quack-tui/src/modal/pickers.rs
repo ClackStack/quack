@@ -764,7 +764,7 @@ pub(crate) fn config(
         ],
     );
     modal.copy_tab = Some(1);
-    modal.with_scope(scope)
+    modal.with_scope(scope).with_keep_open_on_run()
 }
 
 /// The `/memory` modal. `notes` is `None` while the engine reads them. From 80% of the

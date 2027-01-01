@@ -1,17 +1,25 @@
 //! Turn-local observations. Keep only bounded fingerprints, not files or commands.
-use crate::verification::{self, Verification};
+
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::path::PathBuf;
+
+use quack_config::Guards;
 use quack_protocol::ProgressMetrics;
 use quack_tools::{Subject, ToolOutput};
-use std::hash::{DefaultHasher, Hash, Hasher};
+
+use crate::verification::{self, Verification};
 
 #[derive(Default)]
 pub(crate) struct Progress {
+    pub guards: Guards,
     pub metrics: ProgressMetrics,
     pub verification: Verification,
     pub step: u32,
     failures: Vec<(u64, u32)>,
     window: Vec<u64>,
     last_cycle: Option<(usize, usize)>,
+    cycle_doses: u32,
+    shell_patch_doses: u32,
 }
 
 fn fingerprint(value: impl Hash) -> u64 {
@@ -21,12 +29,21 @@ fn fingerprint(value: impl Hash) -> u64 {
 }
 
 impl Progress {
+    pub fn new(guards: Guards) -> Self {
+        Self {
+            guards,
+            ..Self::default()
+        }
+    }
+
     pub fn observe(&mut self, subject: &Subject, name: &str, args: &str, out: &mut ToolOutput) {
         let read = matches!(name, "read" | "grep" | "glob" | "index" | "list_dir");
         let key = match subject {
             Subject::Edit(_) | Subject::Edits(_) => {
-                if out.ok && subject.edited().iter().any(|p| verification::code_path(p)) {
-                    self.verification.edit(&mut self.metrics);
+                if out.ok {
+                    let inline_test = verification::contains_test_code(args);
+                    self.verification
+                        .edit_paths(subject.edited(), inline_test, &mut self.metrics);
                 }
                 fingerprint(subject.edited())
             }
@@ -62,13 +79,47 @@ impl Progress {
         }
         if let Some((period, count)) = self.cycle(mark) {
             self.metrics.cycles += 1;
-            let advice = if count == 1 {
-                "Try a different source of evidence or hypothesis."
-            } else {
-                "Stop repeating this sequence. Explain the blocker if you cannot make progress."
-            };
+            if self.cycle_doses < self.guards.effective_cycle_doses() {
+                self.cycle_doses += 1;
+                let advice = if count == 1 {
+                    "Try a different source of evidence or hypothesis."
+                } else {
+                    "Stop repeating this sequence. Explain the blocker if you cannot make progress."
+                };
+                out.model.push_str(&format!(
+                    "\n\nNote: the last {period} operations repeated with unchanged results. {advice}"
+                ));
+            }
+        }
+    }
+
+    /// Record workspace code edits performed directly by a shell command and, when a
+    /// dedicated edit tool is offered, inject at most `shell_patch_max_doses` reminders.
+    pub fn observe_shell_edits(
+        &mut self,
+        paths: &[PathBuf],
+        edit_tool: Option<&str>,
+        write_tool: Option<&str>,
+        out: &mut ToolOutput,
+    ) {
+        if paths.is_empty() {
+            return;
+        }
+        self.verification
+            .edit_paths(paths, false, &mut self.metrics);
+        let Some(edit_tool) = edit_tool else {
+            return;
+        };
+        self.metrics.shell_patches += 1;
+        if self.shell_patch_doses < self.guards.effective_shell_patch_doses() {
+            self.shell_patch_doses += 1;
+            let write_note = write_tool
+                .map(|w| format!(" (or `{w}` for new files)"))
+                .unwrap_or_default();
             out.model.push_str(&format!(
-                "\n\nNote: the last {period} operations repeated with unchanged results. {advice}"
+                "\n\nNote: this shell command modified workspace code files directly. \
+                 Prefer `{edit_tool}`{write_note} for file changes so read-before-edit checks, \
+                 syntax diagnostics, and diff review stay accurate."
             ));
         }
     }
@@ -104,6 +155,7 @@ impl Progress {
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
     fn cycles_ignore_rotations_and_changed_output() {
         let mut progress = Progress::default();
@@ -122,5 +174,49 @@ mod tests {
         progress.observe(&Subject::Read("a".into()), "read", "1", &mut out);
         assert_eq!(progress.metrics.redundant_reads, 6);
         assert_eq!(progress.metrics.cycles, 2);
+    }
+
+    #[test]
+    fn guard_dose_caps_bound_cycle_and_shell_patch_notes() {
+        let guards = Guards {
+            cycle_max_doses: 1,
+            shell_patch_max_doses: 1,
+            ..Guards::default()
+        };
+        let mut progress = Progress::new(guards);
+        let mut notes = 0;
+        for key in [1, 2, 1, 2, 1, 2] {
+            let mut out = ToolOutput::ok(format!("file {key}"), "read");
+            progress.observe(
+                &Subject::Read("a".into()),
+                "read",
+                &key.to_string(),
+                &mut out,
+            );
+            if out.model.contains("repeated with unchanged results") {
+                notes += 1;
+            }
+        }
+        assert_eq!(progress.metrics.cycles, 2);
+        assert_eq!(notes, 1);
+
+        let mut first = ToolOutput::ok("exit code 0", "exit code 0");
+        progress.observe_shell_edits(
+            &[PathBuf::from("src/lib.rs")],
+            Some("edit"),
+            Some("write"),
+            &mut first,
+        );
+        assert!(first.model.contains("Prefer `edit` (or `write`"));
+
+        let mut second = ToolOutput::ok("exit code 0", "exit code 0");
+        progress.observe_shell_edits(
+            &[PathBuf::from("src/lib.rs")],
+            Some("edit"),
+            Some("write"),
+            &mut second,
+        );
+        assert!(!second.model.contains("Prefer `edit`"));
+        assert_eq!(progress.metrics.shell_patches, 2);
     }
 }

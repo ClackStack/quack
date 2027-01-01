@@ -94,6 +94,24 @@ pub fn cut_point(
         .or_else(|| turns.last().copied().filter(|&t| t >= min_cut))
 }
 
+/// Cut point for an explicit model-initiated subtask checkpoint: summarizes everything up
+/// to the last safe message boundary at or before `history.len() - keep_recent`, even
+/// inside a single turn whose token count is still well below the auto-compaction ceiling.
+pub fn checkpoint_cut_point(history: &[Message], keep_recent: usize) -> Option<usize> {
+    let min_cut = if history.first().is_some_and(is_summary) {
+        2
+    } else {
+        1
+    };
+    let max_cut = history.len().saturating_sub(keep_recent);
+    if max_cut < min_cut {
+        return None;
+    }
+    crate::boundaries(history)
+        .filter(|&i| i >= min_cut && i <= max_cut)
+        .last()
+}
+
 pub fn is_summary(m: &Message) -> bool {
     matches!(m, Message::Compaction { .. })
         || matches!(m, Message::User { content, .. } if content.starts_with(SUMMARY_MARKER))

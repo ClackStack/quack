@@ -61,6 +61,7 @@ impl Profile {
                 defaults: Default::default(),
                 tools: Vec::new(),
                 exclusive: false,
+                guards: Default::default(),
             },
             dir: None,
             system_template: "{{ instructions }}".into(),

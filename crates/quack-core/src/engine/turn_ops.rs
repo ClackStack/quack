@@ -68,6 +68,7 @@ impl Engine {
         if let Some(running) = &self.running {
             running.cancel.cancel();
         }
+        self.cancel_review();
         self.queued.clear();
     }
 
@@ -127,7 +128,7 @@ impl Engine {
         }
     }
 
-    fn effective_client_bridge(&self) -> Option<Arc<dyn quack_tools::ClientBridge>> {
+    pub(super) fn effective_client_bridge(&self) -> Option<Arc<dyn quack_tools::ClientBridge>> {
         let inner = self.client_bridge.as_ref()?.clone();
         let tools = &self.config.settings.tools;
         if !tools.acp_client_fs && !tools.acp_client_terminal {

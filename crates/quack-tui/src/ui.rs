@@ -3477,4 +3477,108 @@ mod tests {
             }]
         );
     }
+
+    #[test]
+    fn config_toggle_stays_open_with_confirmation_and_flashes_status_bar() {
+        use crossterm::event::{Event as TerminalEvent, KeyCode, KeyEvent, KeyModifiers};
+        use quack_config::SettingRow;
+        use quack_protocol::{EngineError, EngineErrorKind, Op, WriteScope};
+
+        let mut info = test_info();
+        info.settings = vec![
+            SettingRow {
+                key: "tools.web_fetch.enabled".into(),
+                value: "false".into(),
+                origin: "default".into(),
+                description: "Register the `web_fetch` tool.".into(),
+                is_bool: true,
+                locked: false,
+            },
+            SettingRow {
+                key: "tools.web_fetch.timeout_secs".into(),
+                value: "20".into(),
+                origin: "default".into(),
+                description: "Per-request timeout in seconds.".into(),
+                is_bool: false,
+                locked: false,
+            },
+        ];
+        let mut app = App::new(info);
+        started(&mut app);
+        let key = |app: &mut App, code| {
+            app.on_terminal(TerminalEvent::Key(KeyEvent::new(code, KeyModifiers::NONE)));
+        };
+
+        app.execute("/config");
+        for c in "fetch".chars() {
+            key(&mut app, KeyCode::Char(c));
+        }
+        key(&mut app, KeyCode::Enter);
+        assert_eq!(
+            app.take_ops(),
+            vec![Op::SaveSetting {
+                key: "tools.web_fetch.enabled".into(),
+                value: "true".into(),
+                scope: WriteScope::User,
+            }]
+        );
+        assert_eq!(app.modal.as_ref().map(|m| m.title.as_str()), Some("Config"));
+
+        app.on_engine(Event::SettingSaved {
+            key: "tools.web_fetch.enabled".into(),
+            value: "true".into(),
+            path: "/home/user/.config/quack/config.toml".into(),
+            note: None,
+        });
+        let open_frame = render(&app, 110, 30);
+        assert!(
+            open_frame.contains("✓ saved tools.web_fetch.enabled: false → true"),
+            "modal should show inline confirmation:\n{open_frame}"
+        );
+        assert!(
+            open_frame.contains("value     true"),
+            "detail pane should reflect the toggled value:\n{open_frame}"
+        );
+
+        // Save failures surface inside the open Config modal too.
+        app.on_engine(Event::Error {
+            error: EngineError {
+                kind: EngineErrorKind::Config,
+                message: "cannot save tools.web_fetch.enabled: locked".into(),
+            },
+        });
+        let err_frame = render(&app, 110, 30);
+        assert!(
+            err_frame.contains("✗ cannot save tools.web_fetch.enabled: locked"),
+            "modal should show error notice:\n{err_frame}"
+        );
+
+        // Esc clears filter, second Esc closes modal; transcript and status bar show confirmation.
+        key(&mut app, KeyCode::Esc);
+        assert!(app.modal.is_some());
+        key(&mut app, KeyCode::Esc);
+        assert!(app.modal.is_none());
+
+        let closed_frame = render(&app, 110, 30);
+        assert!(
+            closed_frame.contains("✓ saved tools.web_fetch.enabled: false → true in /home/user/.config/quack/config.toml"),
+            "transcript should highlight saved setting with ok glyph:\n{closed_frame}"
+        );
+        let status_row = closed_frame.lines().last().unwrap_or_default();
+        assert!(
+            status_row.contains("✓ saved tools.web_fetch.enabled: false → true"),
+            "status bar should flash confirmation:\n{status_row}"
+        );
+
+        // Flash expires cleanly after STATUS_NOTICE_FRAMES ticks.
+        for _ in 0..200 {
+            app.on_tick();
+        }
+        let expired_frame = render(&app, 110, 30);
+        let status_row = expired_frame.lines().last().unwrap_or_default();
+        assert!(
+            !status_row.contains("saved tools.web_fetch.enabled"),
+            "status bar flash should expire:\n{status_row}"
+        );
+    }
 }

@@ -34,10 +34,6 @@ fn hash_str(s: &str) -> u64 {
     h.finish()
 }
 
-/// Identical consecutive calls (or consecutive failures on the same target) before the
-/// model is told to change approach.
-const REPEAT_LIMIT: usize = 3;
-
 /// Last reminders appended to history for append-only providers, so unchanged reminders
 /// are emitted only when they change or after a compaction instead of every step.
 #[derive(Debug, Default)]
@@ -59,7 +55,6 @@ pub(crate) struct EgressGuardState {
 /// Repeated calls and consecutive target failures this turn, tracked by name and argument
 /// hash so the arguments (whole file contents for edits) are never cloned. `record`
 /// returns the length of the trailing run of the call and its total count in the turn.
-#[derive(Default)]
 struct RecentCalls {
     progress: crate::progress::Progress,
     counts: HashMap<(String, u64), usize>,
@@ -69,6 +64,15 @@ struct RecentCalls {
 }
 
 impl RecentCalls {
+    fn new(guards: quack_config::Guards) -> Self {
+        Self {
+            progress: crate::progress::Progress::new(guards),
+            counts: HashMap::new(),
+            last: None,
+            trailing: 0,
+            target_failures: HashMap::new(),
+        }
+    }
     fn record(&mut self, name: &str, arguments: &str) -> (usize, usize) {
         let mut hasher = DefaultHasher::new();
         arguments.hash(&mut hasher);
@@ -332,6 +336,63 @@ impl TurnCtx {
             }
             state.plan = plan;
         }
+    }
+
+    /// Append a compact, strictly append-only resource meter to the step's last tool result
+    /// when `[context] model_meter = true`. Because it is written once into `Message::Tool`
+    /// and never mutated on later steps, KV prefix caching and `/resume` stay byte-identical.
+    fn append_meter(&self, content: &mut String, last: bool, step: usize, history: &[Message]) {
+        if !last || !self.setup.context.model_meter {
+            return;
+        }
+        let used = estimate(&self.setup, history).saturating_add(bytes_to_tokens(content.len()));
+        let mut parts = vec![format!("step {step}/{}", self.max_steps)];
+        let ctx_part = match (
+            self.setup.model.context_window,
+            crate::context::threshold(&self.setup),
+        ) {
+            (Some(win), Some(thresh)) => format!(
+                "context {}/{} (compact at {})",
+                fmt_tokens(u64::from(used)),
+                fmt_tokens(u64::from(win)),
+                fmt_tokens(u64::from(thresh))
+            ),
+            (Some(win), None) => format!(
+                "context {}/{}",
+                fmt_tokens(u64::from(used)),
+                fmt_tokens(u64::from(win))
+            ),
+            (None, Some(thresh)) => format!(
+                "context {} (compact at {})",
+                fmt_tokens(u64::from(used)),
+                fmt_tokens(u64::from(thresh))
+            ),
+            (None, None) => format!("context {}", fmt_tokens(u64::from(used))),
+        };
+        parts.push(ctx_part);
+        if let Ok(stats) = self.stats.lock() {
+            let snap = stats.meter_snapshot();
+            if snap.prompt > 0 || snap.completion > 0 {
+                let mut tok = format!("in {}", fmt_tokens(snap.prompt));
+                if snap.cache_reported && snap.prompt > 0 {
+                    let pct = (snap.cached.saturating_mul(100) / snap.prompt).min(100);
+                    tok.push_str(&format!(" ({pct}% cached)"));
+                }
+                tok.push_str(&format!(" out {}", fmt_tokens(snap.completion)));
+                parts.push(tok);
+            }
+            if let Some(cost) = snap.cost {
+                parts.push(format!("${cost:.4}"));
+            }
+            let secs = snap.elapsed.as_secs();
+            if secs < 60 {
+                parts.push(format!("{secs}s"));
+            } else {
+                parts.push(format!("{:.1}m", secs as f64 / 60.0));
+            }
+        }
+        content.push_str("\n\n[meter] ");
+        content.push_str(&parts.join(" · "));
     }
 
     /// Add to history and the session log together, so the log is the source of truth.
@@ -911,7 +972,7 @@ pub(crate) async fn run(ctx: TurnCtx, mut history: Vec<Message>, prompt: Prompt)
         ctx.record_mcp_usage(server, history.len() - 1);
     }
     let mut total = Usage::default();
-    let mut recent = RecentCalls::default();
+    let mut recent = RecentCalls::new(ctx.setup.guards);
     let mut nudged = false;
     let mut overflowed = false;
     let mut dropped = 0;
@@ -1076,14 +1137,19 @@ pub(crate) async fn run(ctx: TurnCtx, mut history: Vec<Message>, prompt: Prompt)
             }
             // A final reply (including a proposed plan) cannot end the turn until every
             // accepted steer is handled. Keep the first reply as a draft if we continue.
-            let reminder = recent.progress.verification.reminder().filter(|_| {
-                no_calls
-                    && !prompt.planning
-                    && ctx.agent.is_none()
-                    && steps < ctx.max_steps
-                    && recent.progress.metrics.reminders == 0
-                    && ctx.setup.surface.name_of("shell").is_some()
-            });
+            let reminder = recent
+                .progress
+                .verification
+                .reminder(ctx.setup.guards.effective_require_new_test())
+                .filter(|_| {
+                    no_calls
+                        && !prompt.planning
+                        && ctx.agent.is_none()
+                        && steps < ctx.max_steps
+                        && recent.progress.metrics.reminders
+                            < ctx.setup.guards.effective_verification_doses()
+                        && ctx.setup.surface.name_of("shell").is_some()
+                });
             let steer = if no_calls {
                 ctx.prepare_steer(&mut next_steer_id, reminder.is_none())
                     .await
@@ -1135,9 +1201,14 @@ pub(crate) async fn run(ctx: TurnCtx, mut history: Vec<Message>, prompt: Prompt)
                     ctx.context_estimate(&history);
                     continue;
                 }
-                if let Some(reason) = reminder {
+                if let Some(reminder) = reminder {
                     recent.progress.metrics.reminders += 1;
-                    ctx.push(&mut history, Message::Nudge { content: format!("{reason} Respect the user's instructions and permissions. If allowed and appropriate, run a relevant check; otherwise explain what remains unverified. Do not repeat checks already performed.") });
+                    ctx.push(
+                        &mut history,
+                        Message::Nudge {
+                            content: reminder.nudge_text(),
+                        },
+                    );
                     continue;
                 }
                 if empty {
@@ -1165,9 +1236,32 @@ pub(crate) async fn run(ctx: TurnCtx, mut history: Vec<Message>, prompt: Prompt)
                 _ => Vec::new(),
             };
             recent.progress.step = completed_steps as u32;
-            let interrupted = run_tool_calls(&ctx, &mut history, &mut recent, calls, at).await;
+            let (interrupted, context_action) =
+                run_tool_calls(&ctx, &mut history, &mut recent, calls, at).await;
             if interrupted || ctx.cancel.is_cancelled() {
                 break 'steps StepEnd::Aborted("interrupted".into());
+            }
+            if let Some(action) = context_action {
+                match action {
+                    quack_tools::scratchpad::ContextAction::Prune => {
+                        crate::context::prune_now(&ctx, &mut history);
+                    }
+                    quack_tools::scratchpad::ContextAction::Compact => {
+                        let keep_recent = history.len().saturating_sub(at);
+                        match crate::context::compact_checkpoint(&ctx, &mut history, keep_recent)
+                            .await
+                        {
+                            Ok(true) => {}
+                            Ok(false) => crate::context::prune_now(&ctx, &mut history),
+                            Err(e) if ctx.cancel.is_cancelled() => {
+                                break 'steps StepEnd::Aborted(e);
+                            }
+                            Err(e) => ctx.emit(Event::Warning {
+                                message: format!("scratchpad compaction skipped: {e}"),
+                            }),
+                        }
+                    }
+                }
             }
             after_tools = true;
             // Tool output can be large; show its weight before the next request.
@@ -1231,8 +1325,9 @@ async fn run_tool_calls(
     recent: &mut RecentCalls,
     calls: Vec<ToolCall>,
     at: usize,
-) -> bool {
+) -> (bool, Option<quack_tools::scratchpad::ContextAction>) {
     let mut interrupted = false;
+    let mut context_action = None;
     let mut i = 0;
     // Which calls start a read-only sub-agent, decided once: the scan below would
     // otherwise re-parse each call's arguments every time a batch is measured.
@@ -1263,9 +1358,16 @@ async fn run_tool_calls(
                 .collect();
             let outs = futures::future::join_all(batch.iter().map(|c| run_call(ctx, c, at))).await;
             let end = i + together == calls.len();
+            let repeat_limit = ctx.setup.guards.effective_repeat_limit();
             for (n, ((call, (trailing, _)), (mut out, executed))) in
                 batch.iter().zip(repeats).zip(outs).enumerate()
             {
+                if out.ok
+                    && executed.as_ref().is_some_and(|e| e.name == "scratchpad")
+                    && let Some(req) = quack_tools::scratchpad::requested_action(&call.arguments)
+                {
+                    merge_context_action(&mut context_action, req);
+                }
                 let target =
                     observe_result(&ctx.setup, call, executed, &mut recent.progress, &mut out);
                 let target_fails = recent.record_outcome(&call.name, target.as_deref(), out.ok);
@@ -1274,12 +1376,13 @@ async fn run_tool_calls(
                     images,
                     ..
                 } = out;
-                if trailing >= REPEAT_LIMIT {
+                if repeat_limit > 0 && trailing >= repeat_limit {
                     content.push_str(&format!(
                         "\n\nNote: this exact call has now been made {trailing} times in a row. \
                          Try a different approach."
                     ));
-                } else if target_fails >= REPEAT_LIMIT
+                } else if repeat_limit > 0
+                    && target_fails >= repeat_limit
                     && let Some(target) = target
                 {
                     content.push_str(&format!(
@@ -1290,7 +1393,14 @@ async fn run_tool_calls(
                 }
                 content = apply_tool_guard(ctx, call, content).await;
                 let is_todo = ctx.setup.surface.name_of("todo") == Some(call.name.as_str());
-                ctx.keep_plan(&mut content, end && n + 1 == together, is_todo);
+                let is_last = end && n + 1 == together;
+                ctx.append_meter(
+                    &mut content,
+                    is_last,
+                    recent.progress.step as usize,
+                    history,
+                );
+                ctx.keep_plan(&mut content, is_last, is_todo);
                 ctx.push(
                     history,
                     Message::Tool {
@@ -1307,20 +1417,28 @@ async fn run_tool_calls(
         i += 1;
         let (repeats, same_count) = recent.record(&call.name, &call.arguments);
         let (mut out, executed) = run_call(ctx, call, at).await;
+        if out.ok
+            && executed.as_ref().is_some_and(|e| e.name == "scratchpad")
+            && let Some(req) = quack_tools::scratchpad::requested_action(&call.arguments)
+        {
+            merge_context_action(&mut context_action, req);
+        }
         let target = observe_result(&ctx.setup, call, executed, &mut recent.progress, &mut out);
         let target_fails = recent.record_outcome(&call.name, target.as_deref(), out.ok);
-        if repeats >= REPEAT_LIMIT {
+        let repeat_limit = ctx.setup.guards.effective_repeat_limit();
+        if repeat_limit > 0 && repeats >= repeat_limit {
             out.model.push_str(&format!(
                 "\n\nNote: this exact call has now been made {repeats} times in a row. \
                  Try a different approach."
             ));
-        } else if same_count >= 2 && edits(&ctx.setup, call) {
+        } else if repeat_limit > 0 && same_count >= 2 && edits(&ctx.setup, call) {
             out.model.push_str(&format!(
                 "\n\nNote: this exact edit has already been attempted in this turn ({same_count} times total). \
                  Repeating identical changes without modifying arguments will not fix the problem. \
                  Read the file to check its actual state or try a different fix."
             ));
-        } else if target_fails >= REPEAT_LIMIT
+        } else if repeat_limit > 0
+            && target_fails >= repeat_limit
             && let Some(target) = target
         {
             out.model.push_str(&format!(
@@ -1331,7 +1449,14 @@ async fn run_tool_calls(
         }
         out.model = apply_tool_guard(ctx, call, out.model).await;
         let is_todo = ctx.setup.surface.name_of("todo") == Some(call.name.as_str());
-        ctx.keep_plan(&mut out.model, i == calls.len(), is_todo);
+        let is_last = i == calls.len();
+        ctx.append_meter(
+            &mut out.model,
+            is_last,
+            recent.progress.step as usize,
+            history,
+        );
+        ctx.keep_plan(&mut out.model, is_last, is_todo);
         ctx.push(
             history,
             Message::Tool {
@@ -1344,7 +1469,28 @@ async fn run_tool_calls(
     if let Some(Message::Assistant { tool_calls, .. }) = history.get_mut(at) {
         *tool_calls = calls;
     }
-    interrupted
+    (interrupted, context_action)
+}
+
+fn merge_context_action(
+    slot: &mut Option<quack_tools::scratchpad::ContextAction>,
+    incoming: quack_tools::scratchpad::ContextAction,
+) {
+    use quack_tools::scratchpad::ContextAction;
+    match (*slot, incoming) {
+        (Some(ContextAction::Compact), _) => {}
+        _ => *slot = Some(incoming),
+    }
+}
+
+fn fmt_tokens(n: u64) -> String {
+    if n >= 1_000_000 {
+        format!("{:.1}M", n as f64 / 1_000_000.0)
+    } else if n >= 1_000 {
+        format!("{:.1}k", n as f64 / 1_000.0)
+    } else {
+        n.to_string()
+    }
 }
 
 /// The next request's prompt tokens: the byte estimate corrected by reported usage.
@@ -2105,6 +2251,14 @@ fn edits(s: &Setup, call: &ToolCall) -> bool {
         .is_some_and(|sub| matches!(sub, Subject::Edit(_) | Subject::Edits(_)))
 }
 
+/// The model-facing name of the active dedicated edit tool, if the profile/edit format
+/// exposes one (`whole_file` exposes none).
+fn dedicated_edit_tool(s: &Setup) -> Option<&str> {
+    ["edit", "apply_patch", "edit_hashline", "edit_blocks"]
+        .into_iter()
+        .find_map(|internal| s.surface.name_of(internal))
+}
+
 /// Target key for consecutive-failure doom-loop detection: file path(s) for edits, or
 /// the leading command tokens for shell commands.
 fn observe_result(
@@ -2116,8 +2270,13 @@ fn observe_result(
 ) -> Option<String> {
     let subject = if let Some(executed) = executed {
         progress.observe(&executed.subject, &executed.name, &call.arguments, out);
-        if executed.shell_edited {
-            progress.verification.edit(&mut progress.metrics);
+        if !executed.shell_edited_paths.is_empty() {
+            progress.observe_shell_edits(
+                &executed.shell_edited_paths,
+                dedicated_edit_tool(s),
+                s.surface.name_of("write"),
+                out,
+            );
         }
         executed.subject
     } else {
@@ -2275,7 +2434,7 @@ async fn run_call(
 struct Executed {
     subject: Subject,
     name: String,
-    shell_edited: bool,
+    shell_edited_paths: Vec<std::path::PathBuf>,
 }
 
 struct PermitDenied {
@@ -2659,7 +2818,7 @@ async fn execute(
             tracing::warn!(error = %e, "could not record the edit for undo");
         }
     }
-    let mut shell_edited = false;
+    let mut shell_edited_paths = Vec::new();
     if let Some((shadow_dir, before_tree)) = shell_snapshot {
         let ws = root.clone();
         let changes = tokio::task::spawn_blocking(move || {
@@ -2668,9 +2827,11 @@ async fn execute(
         .await
         .unwrap_or_default();
         if !changes.is_empty() {
-            shell_edited = changes
+            shell_edited_paths = changes
                 .iter()
-                .any(|change| crate::verification::code_path(&change.path));
+                .filter(|change| crate::verification::code_path(&change.path))
+                .map(|change| change.path.clone())
+                .collect();
             if let Some(cp) = &ctx.checkpoints {
                 for change in &changes {
                     if let Err(e) = cp.record_snapshot(ctx.turn.0, &call_id.0, change) {
@@ -2811,7 +2972,7 @@ async fn execute(
         Executed {
             subject,
             name: tool.name().to_owned(),
-            shell_edited,
+            shell_edited_paths,
         },
     )
 }

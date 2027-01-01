@@ -27,10 +27,12 @@ def load(spec):
     name = f"{first['model']} · {first['profile']}"
     if first.get("planner"):
         name += f" · planned by {first['planner']}"
+    if first.get("self_review"):
+        name += " · self-review"
     name += f" · {first.get('suite', 'tasks')}"
     def setup(r):
-        return (r["model"], r["profile"], r.get("planner"), r.get("suite", "tasks"),
-                r.get("window"), r.get("sampling", {}))
+        return (r["model"], r["profile"], r.get("planner"), bool(r.get("self_review", False)),
+                r.get("suite", "tasks"), r.get("window"), r.get("sampling", {}))
 
     if any(setup(r) != setup(first) for r in reports[1:]):
         sys.exit(f"{spec}: these files are different setups")
@@ -148,6 +150,31 @@ def main(args):
             f"B {mean(list(vb[m].values())) * scale:9.{p}f}  "
             f"diff {d * scale:+9.{p}f}{unit} ({lo * scale:+.{p}f} .. {hi * scale:+.{p}f}): {clear}"
         )
+    print()
+    improved = sum(1 for t in tasks if vb["pass rate"][t] > va["pass rate"][t])
+    regressed = sum(1 for t in tasks if vb["pass rate"][t] < va["pass rate"][t])
+    tied_pass = sum(1 for t in tasks if va["pass rate"][t] == 1.0 and vb["pass rate"][t] == 1.0)
+    tied_fail = sum(1 for t in tasks if va["pass rate"][t] == 0.0 and vb["pass rate"][t] == 0.0)
+    tied_split = len(tasks) - improved - regressed - tied_pass - tied_fail
+    pair_f2p = 0
+    pair_p2f = 0
+    pair_total = 0
+    for t in tasks:
+        for xa, xb in zip(a[t], b[t]):
+            pair_total += 1
+            if not xa["passed"] and xb["passed"]:
+                pair_f2p += 1
+            elif xa["passed"] and not xb["passed"]:
+                pair_p2f += 1
+    print(
+        f"Task pass-rate shifts (B vs A): {improved} improved, {regressed} regressed, "
+        f"{tied_pass} both-pass, {tied_fail} both-fail"
+        + (f", {tied_split} tied-split" if tied_split else "")
+    )
+    print(
+        f"Aligned attempt flips ({pair_total} pairs): "
+        f"{pair_f2p} fail->pass, {pair_p2f} pass->fail (net {pair_f2p - pair_p2f:+d})"
+    )
     print()
     for label, side in (("A", a), ("B", b)):
         c = Counter(x.get("failure") or "unlabelled" for t in tasks for x in side[t]

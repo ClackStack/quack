@@ -544,6 +544,7 @@ pub(crate) async fn eval(
         repeat: args.repeat.max(1),
         keep: args.keep,
         planner: args.planner.clone(),
+        self_review: args.self_review,
         scratch: loaded
             .dirs
             .user_cache
@@ -560,6 +561,7 @@ pub(crate) async fn eval(
         model: "unknown".into(),
         profile: "unknown".into(),
         planner: args.planner,
+        self_review: args.self_review,
         window: loaded.settings.context.window,
         sampling: Default::default(),
         revision: args.revision,
@@ -660,8 +662,9 @@ fn default_eval_out(suite: &Path, report: &eval::Report) -> PathBuf {
         .window
         .map(|w| format!("-{}k", w / 1024))
         .unwrap_or_default();
+    let review = if report.self_review { "-review" } else { "" };
     let name = format!(
-        "{prefix}{}-{}{planned}{window}.json",
+        "{prefix}{}-{}{planned}{review}{window}.json",
         report.model, report.profile
     )
     .replace(['/', '\\', ':'], "_");

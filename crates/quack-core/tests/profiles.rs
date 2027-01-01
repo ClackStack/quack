@@ -535,7 +535,8 @@ async fn codex_can_search_without_shell_tools() {
             .find(|m| m["role"] == "tool" && m["tool_call_id"] == id)
             .and_then(|m| m["content"].as_str())
             .expect("search result");
-        assert_eq!(result.trim_end(), expected, "search call {id}");
+        let body = result.split("\n\n[meter] ").next().unwrap_or(result);
+        assert_eq!(body.trim_end(), expected, "search call {id}");
     }
 }
 

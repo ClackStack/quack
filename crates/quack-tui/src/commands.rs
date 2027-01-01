@@ -118,6 +118,13 @@ pub(crate) const COMMANDS: &[Command] = &[
         None,
     ),
     c(
+        "review",
+        &[],
+        "[session] [fix]",
+        "Fresh-session review of net changes with the active model; `fix` runs one bounded repair",
+        None,
+    ),
+    c(
         "undo",
         &[],
         "[--force]",

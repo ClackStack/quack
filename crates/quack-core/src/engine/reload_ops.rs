@@ -560,6 +560,7 @@ impl Engine {
         self.pending_title = None;
         self.title_tasks.abort_all();
         self.cancel_tour();
+        self.cancel_review();
         for cancel in std::mem::take(&mut self.hook_checks).into_values() {
             cancel.cancel();
         }

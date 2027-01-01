@@ -419,6 +419,17 @@ pub enum Op {
     },
     /// Cancel an in-progress Guided Walkthrough generation.
     CancelTour,
+    /// Run a fresh-session self-review over the net changes (`/review`) using the active
+    /// model in an isolated read-only context. When `repair` is true and defects are
+    /// confirmed, launches at most one bounded repair turn in the main session.
+    StartReview {
+        #[serde(default)]
+        scope: DiffScope,
+        #[serde(default)]
+        repair: bool,
+    },
+    /// Cancel an in-progress fresh-session review.
+    CancelReview,
     Shutdown,
 }
 
@@ -436,6 +447,7 @@ pub struct ProgressMetrics {
     pub verification_passes: u32,
     pub stale_checks: u32,
     pub reminders: u32,
+    pub shell_patches: u32,
 }
 
 /// A notification from the engine to its clients.
@@ -776,6 +788,10 @@ pub enum Event {
     /// Incremental or completed Guided Walkthrough (`/tour`).
     TourUpdated {
         report: Box<TourReport>,
+    },
+    /// Fresh-session self-review status or findings (`/review`).
+    ReviewUpdated {
+        report: Box<ReviewReport>,
     },
     /// The session's permission mode, e.g. `ask` or `plan`.
     PermissionMode {

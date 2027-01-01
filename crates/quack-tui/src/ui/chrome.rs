@@ -259,6 +259,8 @@ pub(super) fn draw_status(
         }
     }
     let copied = app.copied();
+    let notice = copied.is_none().then(|| app.status_notice()).flatten();
+    let flash = copied.is_some() || notice.is_some();
     let mut right: Vec<Span<'_>> = Vec::new();
     if app.approval.is_some() {
         right.push(Span::styled("waiting for approval", t.warn));
@@ -280,7 +282,7 @@ pub(super) fn draw_status(
         } else if app.queued {
             right.push(Span::styled(" · queued", t.warn));
         }
-        if copied.is_none() {
+        if !flash {
             right.push(Span::styled(" · esc to interrupt", t.dim));
         }
     } else if app.queued {
@@ -292,6 +294,9 @@ pub(super) fn draw_status(
         let s = if n == 1 { "" } else { "s" };
         let lead = if right.is_empty() { "" } else { "  " };
         right.push(Span::styled(format!("{lead}copied {n} char{s}"), t.ok));
+    } else if let Some(msg) = notice {
+        let lead = if right.is_empty() { "" } else { "  " };
+        right.push(Span::styled(format!("{lead}{} {msg}", app.glyphs.ok), t.ok));
     }
     let (errors, warnings) = app.diagnostics;
     if errors > 0 || warnings > 0 {
@@ -322,8 +327,8 @@ pub(super) fn draw_status(
     let width = usize::from(area.width);
     let mut right_w: usize = right.iter().map(|s| s.content.width()).sum();
     let mut left_w: usize = left.iter().map(|s| s.content.width()).sum();
-    if copied.is_some() && left_w + right_w > width {
-        // Keep the copy confirmation visible even while a turn runs or on narrow terminals.
+    if flash && left_w + right_w > width {
+        // Keep the copy or save confirmation visible even while a turn runs or on narrow terminals.
         right.pop();
         right.push(Span::raw(" "));
         right_w = right.iter().map(|s| s.content.width()).sum();

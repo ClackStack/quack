@@ -74,6 +74,63 @@
         }
       ]
     },
+    "GuardOverrides": {
+      "additionalProperties": false,
+      "description": "Optional per-profile (`[guards]`) or per-config (`[agent.guards]`) overrides.\nUnset fields inherit the layer below (`config.toml` → `profile.toml` → compiled defaults).",
+      "properties": {
+        "cycle_max_doses": {
+          "description": "Maximum cycle-detector nudges per turn (`0` disables).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "enabled": {
+          "description": "Disable or enable all advisory runtime nudges.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "repeat_limit": {
+          "description": "Consecutive identical calls or target failures before nudging (`0` disables).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "require_new_test": {
+          "description": "Nudge once when non-trivial production edits pass existing checks without any new\nor updated test.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "shell_patch_max_doses": {
+          "description": "Maximum shell file-patching nudges per turn (`0` disables).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "verification_max_doses": {
+          "description": "Maximum post-edit verification reminders per turn (`0` disables).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
     "Match": {
       "additionalProperties": false,
       "description": "Used when a model's `profile = \"auto\"`.",
@@ -302,6 +359,11 @@
       "default": false,
       "description": "Offer only the tools listed in `[[tools]]` (MCP tools are still added).",
       "type": "boolean"
+    },
+    "guards": {
+      "$ref": "#/$defs/GuardOverrides",
+      "default": {},
+      "description": "Optional dose-capped runtime guard overrides for models using this profile\n(`[agent.guards]` in `config.toml` overrides these)."
     },
     "id": {
       "default": null,

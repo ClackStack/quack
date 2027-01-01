@@ -14,6 +14,7 @@ pub mod catalog;
 mod diagnostic;
 mod edit;
 pub mod enable;
+pub mod guards;
 pub mod hook_setup;
 pub mod hooks;
 mod items;
@@ -44,6 +45,7 @@ pub use catalog::{Catalog, Catalogs};
 pub use diagnostic::FileDiagnostic;
 pub use edit::{SettingRow, set_in_file, write_atomic};
 pub use enable::{HookEnableOutcome, HookEnabled};
+pub use guards::{GuardOverrides, Guards};
 pub use hooks::HookFile;
 pub use items::{
     Item, ItemState, glob_match, is_loopback, is_plucked_defaults, load_dir_items, load_items,

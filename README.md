@@ -106,7 +106,7 @@ parallel `quack exec` or CI runs on the same repository.
 | `quack sessions` | List saved sessions for this project |
 | `quack sessions export <id> --format commontraces --out <file>` | Save one local trace for CommonTraces review |
 | `quack sessions prune` | Prune older sessions (`--older-than 30d`, `--all`, `--dry-run`) |
-| `quack exec "..."` | Run a single turn headlessly for scripts or CI pipelines (`-p` shorthand) |
+| `quack exec "..."` | Run a single turn headlessly for scripts or CI pipelines (`-p` shorthand; `--self-review` adds a fresh-session review + single bounded repair pass) |
 | `quack acp` | Start an Agent Client Protocol server for Zed, JetBrains, Neovim, or VS Code |
 | `quack gui [PATH...]` | Launch `quack-gui` on one or more folders (merging with restored tabs unless `--no-restore`; also `/gui` inside the TUI) |
 | `quack-gui [PATH...]` | Open the desktop app directly: the same engine in a window, one tab per open job |
@@ -174,6 +174,7 @@ Keys can also be kept out of the keyring entirely: `api_key = { env = "VAR" }` i
 - **Mid-flight steering (`!` prefix)**: While a turn is running, start your input with `!` (for example, `!keep the old signature for callers`) to steer at the next safe tool boundary or before the turn finishes, without resetting KV prefix caches. Once the turn stops accepting steering, new input queues as a follow-up; Quack warns if it couldn't apply a note it already accepted. `Tab` toggles `Queue ↔ Steer`; `Ctrl-G` (TUI), `Ctrl+Enter` (GUI), and `/steer` (`/whisper`) also trigger steer.
 - **Local PR review (`/diff`, `Ctrl-D` / `Ctrl/Cmd-D`)**: Collapses intermediate edits, sub-agent changes, and shadow-git shell mutations into one clean net diff (`Last turn` or `Whole session`). In the TUI, `↑`/`↓` select files on open; press `Tab` to scroll the selected file's diff, and `Tab` again to return to the file list. Mark files reviewed, safely reject individual hunks (automatically rebasing undo checkpoints, invalidating stale reads, and notifying LSP and the model), revert whole files, or pin PR-style inline line comments and send them together as one structured follow-up turn.
 - **Guided walkthrough (`/tour` / `/walkthrough`)**: Explains the verified net diff as an ordered architectural tour with grounded diff excerpts, `Open in Diff` jumps, and `Ask about this step` follow-ups. Runs off-history as a standalone utility request and caches by diff fingerprint across `/resume` so your conversation history and prompt cache stay untouched.
+- **Fresh-session self-review (`/review [session] [fix]`)**: Runs the active model in an isolated read-only context pre-loaded with the task request, net diff (falling back to `git diff HEAD`), behavioral invariant checks, and a structured verdict format—without polluting your main conversation or KV cache. Pass `fix` (or `--self-review` in `quack exec` / `quack eval`) to launch at most one bounded repair pass when defects are confirmed.
 
 ### Code Intelligence (LSP)
 
@@ -517,13 +518,15 @@ WSL, try the full hostname and check [Microsoft's WSL VPN and DNS tunneling guid
 | `compaction_threshold` | `0.80` | Threshold of budget at which automatic pruning and compaction trigger |
 | `cache_strategy` | `"auto"` | KV cache optimization: `auto`, `preserve`, or `aggressive` |
 | `cache_key` | unset | Shared prompt-cache routing key (overrides per-session UUID for parallel `quack exec` / CI runs; also `--cache-key` or `QUACK_PROMPT_CACHE_KEY`) |
+| `model_meter` | `true` | Append a compact one-line resource meter (step, context fill, compaction threshold, cumulative tokens/cost, elapsed time) to the last tool result of each step |
 
 **`[tools]`**
 | Key | Default | Description |
 |---|---|---|
 | `edit_format` | `"auto"` | Edit format: `auto`, `str_replace`, `hashline`, `apply_patch`, `search_replace_blocks`, or `whole_file` |
 | `shell` | `"auto"` | Shell interpreter: `auto`, `bash`, `zsh`, `pwsh`, `powershell`, `cmd`, or path |
-| `default_timeout_secs` | `120` | Maximum execution time before process tree termination |
+| `default_timeout_secs` | `120` | Default command timeout before process tree termination |
+| `max_timeout_secs` | `1800` | Upper bound on model-requested `shell` `timeout_secs` and background `wait_secs` (always at least `default_timeout_secs`) |
 | `read_outline_tokens` | `2000` | Token threshold above which large file reads return Tree-sitter outlines |
 | `web_fetch.enabled` | `false` | Opt-in SSRF-protected `web_fetch` tool; always unregistered when `[network] offline = true` |
 | `web_fetch.allow_private` | `false` | Allow fetching loopback, RFC1918 private, link-local, and cloud-metadata IPs |
@@ -543,6 +546,12 @@ WSL, try the full hostname and check [Microsoft's WSL VPN and DNS tunneling guid
 | Key | Default | Description |
 |---|---|---|
 | `max_steps` | `250` | Model calls per turn before it pauses and asks whether to keep going (headless runs stop instead). Sub-agents have their own limits in `agents.d` |
+| `guards.enabled` | `true` | Master toggle for dose-capped advisory runtime guards (overrides `[guards]` in `profile.toml`) |
+| `guards.repeat_limit` | `3` | Consecutive identical calls or same-target failures before nudging (`0` disables) |
+| `guards.cycle_max_doses` | `2` | Maximum cycle-detector notes injected per turn (`0` disables) |
+| `guards.shell_patch_max_doses` | `1` | Maximum nudges per turn when shell edits code files directly while a dedicated edit tool is offered (`0` disables) |
+| `guards.verification_max_doses` | `1` | Maximum post-edit verification reminders per editing turn (`0` disables) |
+| `guards.require_new_test` | `true` | Nudge once (within `verification_max_doses`) when non-trivial production edits pass existing checks without any recognised new or updated test |
 
 **`[ui]`**
 | Key | Default | Description |

@@ -76,8 +76,12 @@ pub(crate) struct Modal {
     groups: Vec<Vec<Option<&'static str>>>,
     /// Tab whose item actions copy text while keeping the modal open.
     copy_tab: Option<usize>,
+    /// Keep the modal open when running an item's command (e.g. toggling a `/config` setting).
+    keep_open_on_run: bool,
     /// True when `^l` toggles between user and project (`.quack/`) write scope.
     scoped: bool,
+    /// Optional single-line status confirmation (`(ok, text)`) shown above the footer.
+    notice: Option<(bool, String)>,
     footer: Vec<(&'static str, &'static str)>,
 }
 
@@ -95,6 +99,8 @@ pub(crate) enum ModalOutcome {
     Insert(String),
     /// Close and run this command.
     Run(String),
+    /// Run this command while keeping the modal open.
+    RunKeepOpen(String),
     /// Toggle between user and project (`.quack/`) write scope and rebuild.
     ToggleScope,
 }
@@ -110,7 +116,9 @@ impl Modal {
             selected: 0,
             groups: Vec::new(),
             copy_tab: None,
+            keep_open_on_run: false,
             scoped: false,
+            notice: None,
             footer: vec![
                 ("↑↓", "move"),
                 ("tab", "switch tab"),
@@ -140,6 +148,24 @@ impl Modal {
         m.groups = vec![item_groups];
         m.refilter();
         m
+    }
+
+    /// Keep the modal open when an item runs a command (`run: true`), so in-place toggles
+    /// can refresh and show confirmation without snapping the dialog shut.
+    pub fn with_keep_open_on_run(mut self) -> Self {
+        self.keep_open_on_run = true;
+        self
+    }
+
+    /// Show a single-line status notice (`ok = true` in green, `false` in red) above the footer.
+    pub fn with_notice(mut self, ok: bool, text: impl Into<String>) -> Self {
+        self.notice = Some((ok, text.into()));
+        self
+    }
+
+    /// Update the modal's status notice in place.
+    pub fn set_notice(&mut self, ok: bool, text: impl Into<String>) {
+        self.notice = Some((ok, text.into()));
     }
 
     /// Name the secondary action (Ctrl-S) in the footer.
@@ -248,6 +274,7 @@ impl Modal {
     }
 
     pub fn paste(&mut self, text: &str) {
+        self.notice = None;
         self.filter
             .push_str(text.lines().next().unwrap_or_default());
         self.refilter();
@@ -257,6 +284,7 @@ impl Modal {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
             KeyCode::Esc if !self.filter.is_empty() => {
+                self.notice = None;
                 self.filter.clear();
                 self.refilter();
             }
@@ -276,6 +304,7 @@ impl Modal {
                 self.selected = (self.selected + 10).min(self.filtered.len().saturating_sub(1));
             }
             KeyCode::Tab | KeyCode::BackTab if self.tabs.len() > 1 => {
+                self.notice = None;
                 let n = self.tabs.len();
                 self.tab = if key.code == KeyCode::Tab {
                     (self.tab + 1) % n
@@ -294,6 +323,8 @@ impl Modal {
                     }) => {
                         if self.copy_tab == Some(self.tab) {
                             ModalOutcome::Copy(text.clone())
+                        } else if *run && self.keep_open_on_run {
+                            ModalOutcome::RunKeepOpen(text.clone())
                         } else if *run {
                             ModalOutcome::Run(text.clone())
                         } else {
@@ -304,10 +335,12 @@ impl Modal {
                 };
             }
             KeyCode::Backspace => {
+                self.notice = None;
                 self.filter.pop();
                 self.refilter();
             }
             KeyCode::Char(c) if !ctrl => {
+                self.notice = None;
                 self.filter.push(c);
                 self.selected = 0;
                 self.refilter();
@@ -341,15 +374,17 @@ impl Modal {
         f.render_widget(block, area);
 
         let tabs_h = u16::from(self.tabs.len() > 1);
+        let notice_h = u16::from(self.notice.is_some());
         // Room to breathe under the title and between the rows, unless the screen is small.
         let gap = u16::from(!narrow);
-        let [_, tabs_area, _, filter_area, _, body, footer] = Layout::vertical([
+        let [_, tabs_area, _, filter_area, _, body, notice_area, footer] = Layout::vertical([
             Constraint::Length(gap),
             Constraint::Length(tabs_h),
             Constraint::Length(gap * tabs_h),
             Constraint::Length(1),
             Constraint::Length(gap),
             Constraint::Min(3),
+            Constraint::Length(notice_h),
             Constraint::Length(1),
         ])
         .areas(inner);
@@ -410,6 +445,20 @@ impl Modal {
         };
         self.draw_list(f, list_area, gap, theme, glyphs);
         self.draw_details(f, detail_area, gap, theme, glyphs);
+
+        if let Some((ok, text)) = &self.notice {
+            let (icon, style) = if *ok {
+                (glyphs.ok, theme.ok)
+            } else {
+                (glyphs.fail, theme.error)
+            };
+            let max = usize::from(notice_area.width).saturating_sub(3);
+            let line = Line::from(vec![
+                Span::styled(format!(" {icon} "), style),
+                Span::styled(truncate(text, max), style),
+            ]);
+            f.render_widget(Paragraph::new(line), notice_area);
+        }
 
         let keys: Vec<(&str, &str)> = self
             .footer

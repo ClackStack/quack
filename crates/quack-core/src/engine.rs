@@ -151,6 +151,11 @@ enum Queued {
     ReasoningEffort(Option<String>),
     /// After saving `model.default`, switch the active model if the session has no activity yet.
     AdoptDefaultModel(WriteScope),
+    /// Fresh-session self-review over net changes (`/review`), with optional bounded repair.
+    Review {
+        scope: quack_protocol::DiffScope,
+        repair: bool,
+    },
 }
 
 /// The conversation once a model is ready.
@@ -315,6 +320,9 @@ pub struct Engine {
     tour_tasks: JoinSet<(SessionId, Option<quack_protocol::TourReport>)>,
     /// Cached Guided Walkthroughs by scope for zero-cost reopen & `/resume`.
     saved_tours: std::collections::HashMap<quack_protocol::DiffScope, quack_protocol::TourReport>,
+    /// Active fresh-session review (`/review`) cancellation token and task set.
+    active_review: Option<CancellationToken>,
+    review_tasks: JoinSet<(SessionId, bool, quack_protocol::ReviewReport)>,
     /// Live session outbound/blocked network ledger.
     ledger: Arc<EgressLedger>,
     /// Active session log handle shared with `ledger`'s recording hook.
@@ -437,6 +445,8 @@ impl Engine {
             active_tour: None,
             tour_tasks: JoinSet::new(),
             saved_tours: std::collections::HashMap::new(),
+            active_review: None,
+            review_tasks: JoinSet::new(),
             mcp: crate::mcp::Mcp::new(McpManager::new(
                 Vec::new(),
                 PathBuf::new(),
@@ -636,6 +646,52 @@ impl Engine {
                         self.active_tour = None;
                     }
                 }
+                result = self.review_tasks.join_next(), if !self.review_tasks.is_empty() => {
+                    if self.review_tasks.is_empty() {
+                        self.active_review = None;
+                    }
+                    if let Some(Ok((session, repair, mut report))) = result
+                        && self.session.id == session
+                    {
+                        let can_repair = repair
+                            && report.status == quack_protocol::ReviewStatus::Ready
+                            && report.verdict == quack_protocol::ReviewVerdict::Defects
+                            && !report.findings.is_empty()
+                            && self.running.is_none()
+                            && self.convo.as_ref().is_some_and(|c| {
+                                c.perms
+                                    .lock()
+                                    .is_ok_and(|p| p.work_mode == WorkMode::Edit)
+                            });
+                        if can_repair {
+                            report.repair_started = true;
+                        } else if repair
+                            && report.status == quack_protocol::ReviewStatus::Ready
+                            && report.verdict == quack_protocol::ReviewVerdict::Defects
+                            && !report.findings.is_empty()
+                        {
+                            self.warn(
+                                "Review found defects, but skipped auto-repair because work mode is not Edit."
+                                    .into(),
+                            );
+                        }
+                        if report.status == quack_protocol::ReviewStatus::Ready {
+                            session::record(
+                                self.log.as_ref(),
+                                "review",
+                                serde_json::json!({ "report": &report }),
+                            );
+                        }
+                        let repair_text = can_repair.then(|| crate::review::repair_prompt(&report));
+                        self.emit(Event::ReviewUpdated {
+                            report: Box::new(report),
+                        });
+                        if let Some(prompt) = repair_text {
+                            self.user_turn(vec![InputItem::text(prompt)], false, &done_tx)
+                                .await;
+                        }
+                    }
+                }
                 op = ops.recv() => {
                     let Some(op) = op else { break };
                     if !self.handle(op, &done_tx, &reload_tx).await {
@@ -655,6 +711,7 @@ impl Engine {
             cancel.cancel();
         }
         self.tour_tasks.abort_all();
+        self.cancel_review();
         if let Some(task) = self.sign_in.take() {
             task.abort();
             let _ = task.await;
@@ -1265,6 +1322,10 @@ impl Engine {
             } => self.revert_diff_file(scope, path, expected_disk_hash).await,
             Op::StartTour { scope, regenerate } => self.start_tour(scope, regenerate).await,
             Op::CancelTour => self.cancel_tour(),
+            Op::StartReview { scope, repair } => {
+                self.queue_review(scope, repair, done, reload).await
+            }
+            Op::CancelReview => self.cancel_review(),
             Op::Shutdown => return false,
         }
         true
@@ -1323,6 +1384,7 @@ impl Engine {
                 }
                 Some(Queued::ReasoningEffort(effort)) => self.set_reasoning_effort(effort),
                 Some(Queued::AdoptDefaultModel(scope)) => self.adopt_default_model(scope),
+                Some(Queued::Review { scope, repair }) => self.start_review(scope, repair).await,
                 None => break,
             }
         }
@@ -1402,6 +1464,8 @@ fn op_name(op: &Op) -> &'static str {
         Op::RevertDiffFile { .. } => "revert_diff_file",
         Op::StartTour { .. } => "start_tour",
         Op::CancelTour => "cancel_tour",
+        Op::StartReview { .. } => "start_review",
+        Op::CancelReview => "cancel_review",
         Op::Shutdown => "shutdown",
     }
 }

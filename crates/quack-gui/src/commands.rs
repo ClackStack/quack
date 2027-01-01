@@ -169,6 +169,13 @@ pub const BUILTIN_COMMANDS: &[SlashCommandDef] = &[
         false,
     ),
     cmd(
+        "review",
+        &[],
+        "[session] [fix]",
+        "Fresh-session review of net changes; `fix` runs one bounded repair pass",
+        false,
+    ),
+    cmd(
         "steer",
         &["whisper"],
         "<text>",

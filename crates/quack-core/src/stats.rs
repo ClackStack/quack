@@ -40,6 +40,16 @@ pub(crate) struct Stats {
     last_cache_hit: Option<u32>,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct MeterSnapshot {
+    pub prompt: u64,
+    pub cached: u64,
+    pub completion: u64,
+    pub cache_reported: bool,
+    pub cost: Option<f64>,
+    pub elapsed: Duration,
+}
+
 #[derive(Debug, Default)]
 struct Tally {
     calls: u32,
@@ -105,6 +115,17 @@ impl Stats {
             }
         }
         s
+    }
+
+    pub(crate) fn meter_snapshot(&self) -> MeterSnapshot {
+        MeterSnapshot {
+            prompt: self.prompt,
+            cached: self.cached,
+            completion: self.completion,
+            cache_reported: self.cache_reported > 0,
+            cost: (self.priced > 0).then_some(self.cost),
+            elapsed: self.opened.elapsed(),
+        }
     }
 
     fn tokens(&mut self, u: &Usage, cost: Option<f64>) {

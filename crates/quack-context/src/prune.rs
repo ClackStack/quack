@@ -19,6 +19,10 @@ const LARGE_CHARS: usize = 3_500;
 const KEEP_LINES: usize = 25;
 const KEEP_CHARS: usize = 1_200;
 
+/// Equivalent character weight credited when pruning one attached image (roughly 1,100
+/// vision tokens, avoiding inflating token reports with megabytes of base64 text).
+pub const IMAGE_TOKEN_CHARS: usize = 4_000;
+
 /// What a tool call did to a file, as far as pruning cares.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Access {
@@ -46,6 +50,8 @@ pub enum Rule {
     OldRead,
     /// Rule 5: a failed call followed by a successful one with the same aim.
     FailedAttempt,
+    /// Rule 6: an old tool result carrying image attachments (pixels dropped, caption kept).
+    OldImage,
     /// Explicit user-triggered trim of a specific tool result from `/context`.
     Manual,
 }
@@ -87,8 +93,10 @@ pub fn plan(history: &[Message], protect_from: usize, hooks: &Hooks<'_>) -> Vec<
             _ => None,
         })
         .collect();
-    let content = |i: usize| match history.get(i) {
-        Some(Message::Tool { content, .. }) => Some(content.as_str()),
+    let tool_msg = |i: usize| match history.get(i) {
+        Some(Message::Tool {
+            content, images, ..
+        }) => Some((content.as_str(), images.len())),
         _ => None,
     };
     // (index of the result, the call, what it did), in history order.
@@ -113,7 +121,7 @@ pub fn plan(history: &[Message], protect_from: usize, hooks: &Hooks<'_>) -> Vec<
         if *index >= protect_from {
             continue;
         }
-        let Some(content) = content(*index) else {
+        let Some((content, image_count)) = tool_msg(*index) else {
             continue;
         };
         if content.starts_with(MARKER) {
@@ -135,6 +143,18 @@ pub fn plan(history: &[Message], protect_from: usize, hooks: &Hooks<'_>) -> Vec<
                 content: format!(
                     "{MARKER}: this `{}` call failed; a later one on the same {} succeeded.]",
                     call.name, my_aim.1
+                ),
+            });
+            continue;
+        }
+        // Rule 6, for short captions too: drop old image pixels while keeping the caption.
+        if image_count > 0 {
+            ops.push(PruneOp {
+                index: *index,
+                rule: Rule::OldImage,
+                content: format!(
+                    "{MARKER}: dropped {image_count} old image(s) from this `{}` result; call `{}` again if needed.]\n{content}",
+                    call.name, call.name
                 ),
             });
             continue;
@@ -336,8 +356,32 @@ fn head_and_tail(content: &str) -> Option<String> {
     (out.len() * 2 < content.len()).then_some(out)
 }
 
+/// Build [`PruneOp`]s dropping image attachments from old tool results before
+/// `protect_from`, even when text content is short.
+pub fn old_images(history: &[Message], protect_from: usize) -> Vec<PruneOp> {
+    history
+        .iter()
+        .enumerate()
+        .take(protect_from)
+        .filter_map(|(index, message)| match message {
+            Message::Tool {
+                content, images, ..
+            } if !images.is_empty() && !content.starts_with(MARKER) => Some(PruneOp {
+                index,
+                rule: Rule::OldImage,
+                content: format!(
+                    "{MARKER}: dropped {} old image(s) from this tool result; inspect again if needed.]\n{content}",
+                    images.len()
+                ),
+            }),
+            _ => None,
+        })
+        .collect()
+}
+
 /// Apply ops to history. Ops that no longer fit (index out of range or not a tool result)
-/// are skipped. Returns the number of characters removed.
+/// are skipped. Returns the number of characters removed (plus `IMAGE_TOKEN_CHARS` per
+/// dropped image).
 pub fn apply(history: &mut [Message], ops: &[PruneOp]) -> usize {
     // Signed reasoning after an edited message would no longer verify.
     if !ops.is_empty() {
@@ -350,6 +394,7 @@ pub fn apply(history: &mut [Message], ops: &[PruneOp]) -> usize {
         }) = history.get_mut(op.index)
         {
             removed += content.len().saturating_sub(op.content.len());
+            removed += images.len().saturating_mul(IMAGE_TOKEN_CHARS);
             content.clone_from(&op.content);
             // A collapsed tool result takes its images with it; the model has the
             // caption and can call `view_image` again if it needs the pixels.

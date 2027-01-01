@@ -548,6 +548,9 @@ impl App {
                 self.modal = None;
                 self.execute(&text);
             }
+            ModalOutcome::RunKeepOpen(text) => {
+                self.execute(&text);
+            }
             ModalOutcome::ToggleScope => {
                 self.write_scope = toggle_write_scope(self.write_scope);
                 if let Some(old) = self.modal.take() {

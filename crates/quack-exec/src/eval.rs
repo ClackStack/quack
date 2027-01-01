@@ -18,8 +18,8 @@ use quack_config::settings::EditFormat;
 use quack_config::{LoadOptions, load_workspace_with};
 use quack_core::{Engine, EngineHandle};
 use quack_protocol::{
-    EngineErrorKind, Event, InputItem, LoadState, Op, PermissionMode, ProgressMetrics, SessionInfo,
-    StatsReport, Subsystem, TurnOverrides,
+    DiffScope, EngineErrorKind, Event, InputItem, LoadState, Op, PermissionMode, ProgressMetrics,
+    ReviewStatus, SessionInfo, StatsReport, Subsystem, TurnOverrides,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast::error::RecvError;
@@ -309,6 +309,7 @@ impl RunResult {
         total.verification_passes += metrics.verification_passes;
         total.stale_checks += metrics.stale_checks;
         total.reminders += metrics.reminders;
+        total.shell_patches += metrics.shell_patches;
     }
 
     /// Whether the run is unsuitable for unattended continuation in a paid pilot.
@@ -360,6 +361,9 @@ pub struct Report {
     /// The model that planned each task (`--planner`), when one did.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub planner: Option<String>,
+    /// Whether each task ran a fresh-session self-review and bounded repair (`--self-review`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub self_review: bool,
     /// The `[context] window` the runs were held to, when one was set: a small-window run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub window: Option<u32>,
@@ -424,6 +428,8 @@ pub struct EvalOptions {
     pub keep: bool,
     /// Plan with this model first, then accept the plan (`[model] planner`).
     pub planner: Option<String>,
+    /// Run a fresh-session self-review and bounded single-pass repair after the turn.
+    pub self_review: bool,
     /// Where the runs' workspaces go.
     pub scratch: PathBuf,
     /// Variables that replace the process environment's (tests isolate config this way).
@@ -787,6 +793,7 @@ async fn drive_turn(
     engine: &mut EngineHandle,
     task: &Task,
     planning: bool,
+    self_review: bool,
     edit_format: EditFormat,
     deadline: tokio::time::Instant,
     result: &mut RunResult,
@@ -800,6 +807,8 @@ async fn drive_turn(
     // With a planner, accepting an explicit submission in the first turn starts the second.
     let mut planning = planning;
     let mut submitted_plan = None;
+    let mut pending_review = self_review;
+    let mut reviewing = false;
     let mut interrupted = false;
     loop {
         let event = match tokio::time::timeout_at(deadline, engine.events.recv()).await {
@@ -910,6 +919,16 @@ async fn drive_turn(
                 result.error_kind = Some(error.kind.into());
                 result.error = Some(error.message);
             }
+            Event::ReviewUpdated { report } if reviewing => match report.status {
+                ReviewStatus::Running => {}
+                ReviewStatus::Ready if report.repair_started => {
+                    reviewing = false;
+                    answer.clear();
+                }
+                ReviewStatus::Ready | ReviewStatus::Error { .. } => {
+                    break;
+                }
+            },
             Event::PlanSubmitted { turn } if planning => submitted_plan = Some(turn),
             Event::TurnComplete { turn, .. }
                 if planning && !interrupted && submitted_plan == Some(turn) =>
@@ -921,6 +940,16 @@ async fn drive_turn(
                     .submit(Op::AcceptPlan {
                         mode,
                         clear_context: false,
+                    })
+                    .await;
+            }
+            Event::TurnComplete { .. } if pending_review && !interrupted => {
+                pending_review = false;
+                reviewing = true;
+                engine
+                    .submit(Op::StartReview {
+                        scope: DiffScope::Session,
+                        repair: true,
                     })
                     .await;
             }
@@ -1061,6 +1090,7 @@ pub async fn run_task(task: &Task, opts: &EvalOptions, run: u32) -> RunResult {
         &mut engine,
         task,
         opts.planner.is_some(),
+        opts.self_review,
         edit_format,
         deadline,
         &mut result,
@@ -1318,6 +1348,7 @@ mod tests {
             verification_passes: 6,
             stale_checks: 8,
             reminders: 9,
+            shell_patches: 1,
         };
         let event = Event::TurnProgress { metrics };
         let wire = serde_json::to_value(&event).expect("progress event");
@@ -1345,6 +1376,7 @@ mod tests {
                 verification_passes: 18,
                 stale_checks: 24,
                 reminders: 27,
+                shell_patches: 3,
             }
         );
     }

@@ -202,6 +202,10 @@ pub(crate) struct ExecArgs {
     /// Write the completed session trajectory in ATIF-v1.6 JSON format to FILE.
     #[arg(long, value_name = "FILE")]
     pub atif: Option<PathBuf>,
+    /// Run a fresh-session self-review with the active model and at most one bounded
+    /// repair pass when defects are found.
+    #[arg(long)]
+    pub self_review: bool,
 }
 
 #[derive(Debug, Args)]
@@ -232,6 +236,10 @@ pub(crate) struct EvalArgs {
     /// and let the `-m` model carry it out (`[model] planner`).
     #[arg(long)]
     pub planner: Option<String>,
+    /// After each task turn, run a fresh-session self-review with the same model and at
+    /// most one bounded repair pass if defects are confirmed.
+    #[arg(long)]
+    pub self_review: bool,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]

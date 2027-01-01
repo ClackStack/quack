@@ -145,6 +145,7 @@ async fn runs_checks_and_reports() {
         repeat: 1,
         keep: false,
         planner: None,
+        self_review: false,
         scratch: tmp.path().join("scratch"),
         env,
     };
@@ -191,6 +192,7 @@ async fn runs_checks_and_reports() {
         model: "mock/tiny".into(),
         profile: "empty".into(),
         planner: None,
+        self_review: false,
         window: None,
         sampling: Report::sampling_of(&edit.sampling),
         revision: None,
@@ -297,6 +299,7 @@ async fn planner_eval(reply: &str) -> quack_exec::eval::RunResult {
         repeat: 1,
         keep: false,
         planner: Some("mock/big".into()),
+        self_review: false,
         scratch: tmp.path().join("scratch"),
         env,
     };
@@ -370,6 +373,7 @@ async fn a_shared_base_hidden_checks_and_failure_labels() {
         repeat: 1,
         keep: false,
         planner: None,
+        self_review: false,
         scratch: tmp.path().join("scratch"),
         env,
     };
@@ -415,6 +419,7 @@ fn mock_options(root: &Path, server: &MockServer, models: &str) -> EvalOptions {
         repeat: 1,
         keep: false,
         planner: None,
+        self_review: false,
         scratch: root.join("scratch"),
         env,
     }
@@ -543,4 +548,92 @@ async fn provider_error_retains_observed_cost_without_pricing_the_trial() {
     assert!(result.cost.is_none());
     assert!(result.observed_cost.is_some_and(|cost| cost > 0.0));
     assert!(result.failed_checks.is_empty());
+}
+
+#[tokio::test]
+async fn self_review_finds_and_repairs_defect_in_one_bounded_pass() {
+    let server = MockServer::start().await;
+    // Build turn: writes wrong value ("v1") to out.txt.
+    Mock::given(method("POST"))
+        .and(body_string_contains("call_build"))
+        .and(body_string_contains("call_repair"))
+        .respond_with(sse(json!({
+            "choices":[{"delta":{"content":"Repaired out.txt."},"finish_reason":"stop"}],
+            "usage":{"prompt_tokens":120,"completion_tokens":12}
+        })))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(body_string_contains("confirmed defect(s)"))
+        .respond_with(sse(json!({
+            "choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_repair","function":{"name":"edit","arguments":"{\"path\":\"out.txt\",\"old_string\":\"v1\",\"new_string\":\"v2\"}"}}]},"finish_reason":"tool_calls"}],
+            "usage":{"prompt_tokens":110,"completion_tokens":10}
+        })))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    // Fresh-session review pass detects the wrong value.
+    let verdict = concat!(
+        "<review_verdict status=\"defects\">\n",
+        "<summary>out.txt contains v1 instead of v2.</summary>\n",
+        "<finding severity=\"high\" file=\"out.txt\" lines=\"1\" title=\"Wrong version\">\n",
+        "Task requested v2, but out.txt contains v1.\n",
+        "</finding>\n",
+        "</review_verdict>"
+    );
+    Mock::given(method("POST"))
+        .and(body_string_contains(
+            "fresh-session, independent code review",
+        ))
+        .respond_with(sse(json!({
+            "choices":[{"delta":{"content":verdict},"finish_reason":"stop"}],
+            "usage":{"prompt_tokens":90,"completion_tokens":20}
+        })))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(body_string_contains("call_build"))
+        .respond_with(sse(json!({
+            "choices":[{"delta":{"content":"Wrote out.txt."},"finish_reason":"stop"}],
+            "usage":{"prompt_tokens":100,"completion_tokens":10}
+        })))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(body_string_contains("Write v2"))
+        .respond_with(sse(json!({
+            "choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_build","function":{"name":"write","arguments":"{\"path\":\"out.txt\",\"content\":\"v1\\n\"}"}}]},"finish_reason":"tool_calls"}],
+            "usage":{"prompt_tokens":80,"completion_tokens":10}
+        })))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let suite = tmp.path().join("tasks");
+    task(
+        &suite,
+        "fix-v2",
+        "category = \"single-edit\"\nprompt = \"Write v2 to out.txt.\"\n\
+         [[check]]\nfile = \"out.txt\"\nequals = \"v2\"\n",
+        &[("README.md", "fixture\n")],
+    );
+    let tasks = load_tasks(&suite, &[]).expect("tasks");
+    let mut opts = mock_options(
+        tmp.path(),
+        &server,
+        r#"[{id = "tiny", cost = {input = 1.0, output = 2.0}}]"#,
+    );
+    opts.self_review = true;
+    opts.load
+        .overrides
+        .push("agent.guards.verification_max_doses=0".into());
+    let result = run_task(&tasks[0], &opts, 0).await;
+    assert!(result.passed, "{result:?}");
+    // 2 build + 1 fresh-session review + 2 bounded repair = 5 requests.
+    assert_eq!(result.steps, 5, "{result:?}");
+    assert_eq!(result.prompt_tokens, 500, "{result:?}");
 }

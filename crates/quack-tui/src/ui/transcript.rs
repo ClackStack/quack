@@ -258,6 +258,9 @@ pub(super) fn render_entry(
             tool_rows(app, tool, body_width, &mut rows);
             (Arc::new(rows), 3, false)
         }
+        Entry::System(s) if s.starts_with("saved ") => {
+            lead_rows(app.glyphs.ok, t.ok, Style::new(), s, width)
+        }
         Entry::System(s) => lead_rows(" ", t.dim, t.dim, s, width),
         Entry::Warning(s) => lead_rows("!", t.warn, t.warn, s, width),
         Entry::Error(s) => lead_rows(app.glyphs.fail, t.error, t.error, s, width),

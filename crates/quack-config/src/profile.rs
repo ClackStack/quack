@@ -15,6 +15,7 @@ use std::collections::BTreeMap;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::guards::GuardOverrides;
 use crate::provider::{ReasoningFormat, Sampling};
 use crate::settings::EditFormat;
 
@@ -43,6 +44,10 @@ pub struct ProfileFile {
     /// Offer only the tools listed in `[[tools]]` (MCP tools are still added).
     #[serde(default)]
     pub exclusive: bool,
+    /// Optional dose-capped runtime guard overrides for models using this profile
+    /// (`[agent.guards]` in `config.toml` overrides these).
+    #[serde(default)]
+    pub guards: GuardOverrides,
 }
 
 fn yes() -> bool {

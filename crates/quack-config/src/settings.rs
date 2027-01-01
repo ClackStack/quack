@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::guards::GuardOverrides;
 use crate::list::{self, ListOrAppend};
 
 pub use quack_protocol::{ApprovalPolicy as PermissionMode, WorkMode};
@@ -53,12 +54,17 @@ pub struct AgentSettings {
     /// grants as many again. Headless clients stop instead, and sub-agents have their
     /// own limits in `agents.d`.
     pub max_steps: std::num::NonZeroU32,
+    /// Declarative overrides for dose-capped runtime guards (cycle detection, repeated
+    /// failures, direct shell file patching, and post-edit verification reminders).
+    /// Overrides the active profile's `[guards]`.
+    pub guards: GuardOverrides,
 }
 
 impl Default for AgentSettings {
     fn default() -> Self {
         Self {
             max_steps: std::num::NonZeroU32::new(250).expect("250 is positive"),
+            guards: GuardOverrides::default(),
         }
     }
 }
@@ -184,6 +190,10 @@ pub struct ContextSettings {
     /// runs sharing a repository and `AGENTS.md` (keep traffic under ~15 RPM per key on
     /// OpenAI). Can also be set via `--cache-key` or `QUACK_PROMPT_CACHE_KEY`.
     pub cache_key: Option<String>,
+    /// Append a compact one-line resource meter (step count, context fill, compaction
+    /// threshold, cumulative tokens/cost, and elapsed time) to the last tool result of
+    /// each step. Strictly append-only so KV prefix caching and `/resume` stay intact.
+    pub model_meter: bool,
 }
 
 impl Default for ContextSettings {
@@ -194,6 +204,7 @@ impl Default for ContextSettings {
             compaction_threshold: 0.80,
             window: None,
             cache_key: None,
+            model_meter: true,
         }
     }
 }
@@ -213,6 +224,9 @@ pub struct ToolSettings {
     /// `auto`, `bash`, `zsh`, `pwsh`, `powershell`, `cmd`, or a path.
     pub shell: String,
     pub default_timeout_secs: u64,
+    /// Upper bound on model-requested `shell` `timeout_secs` and background `wait_secs`.
+    /// Raised automatically to at least `default_timeout_secs`.
+    pub max_timeout_secs: u64,
     /// `read` without a line range shows the outline of source files larger than this
     /// (in tokens), so the model reads only the part it needs. 0: always the whole file.
     pub read_outline_tokens: u32,
@@ -237,6 +251,7 @@ impl Default for ToolSettings {
             edit_format: EditFormat::Auto,
             shell: "auto".into(),
             default_timeout_secs: 120,
+            max_timeout_secs: 1800,
             read_outline_tokens: 2000,
             web_fetch: WebFetchSettings::default(),
             acp_client_fs: false,

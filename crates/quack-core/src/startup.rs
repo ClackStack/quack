@@ -67,6 +67,8 @@ pub(crate) struct Setup {
     /// names, descriptions and schemas do not change during a session.
     pub tool_block_bytes: std::sync::OnceLock<usize>,
     pub context: quack_config::settings::ContextSettings,
+    /// Resolved dose-capped runtime guards (defaults → profile → config).
+    pub guards: quack_config::Guards,
     /// Directories whose AGENTS.md is in the system prompt (or that have none).
     pub instruction_dirs: Vec<std::path::PathBuf>,
     /// MCP servers; their tools join each request as they become ready.
@@ -805,6 +807,8 @@ async fn build_setup(
         std::env::var("SHELL").ok().as_deref(),
     );
     let timeout = Duration::from_secs(config.settings.tools.default_timeout_secs.max(1));
+    let max_timeout =
+        Duration::from_secs(config.settings.tools.max_timeout_secs.max(1)).max(timeout);
     let effective_mode = config
         .settings
         .policy
@@ -821,7 +825,7 @@ async fn build_setup(
         root: root.clone(),
         shell: shell.clone(),
         default_timeout: timeout,
-        max_timeout: timeout.max(Duration::from_secs(600)),
+        max_timeout,
         cancel: CancellationToken::new(),
         on_output: None,
         ask: None,
@@ -932,6 +936,8 @@ async fn build_setup(
     });
     let configured_effort =
         Some(config.settings.model.reasoning_effort.trim().to_owned()).filter(|e| !e.is_empty());
+    let guards =
+        quack_config::GuardOverrides::resolve(&profile.file.guards, &config.settings.agent.guards);
     Some(Setup {
         provider,
         model,
@@ -949,6 +955,7 @@ async fn build_setup(
         estimator: std::sync::Mutex::default(),
         tool_block_bytes: std::sync::OnceLock::new(),
         context: config.settings.context.clone(),
+        guards,
         instruction_dirs: instructions.dirs,
         mcp,
         vars,
@@ -1033,6 +1040,8 @@ pub(crate) fn refresh_extensions(
     };
     let estimator = old.estimator.lock().map(|e| *e).unwrap_or_default();
 
+    let guards =
+        quack_config::GuardOverrides::resolve(&profile.file.guards, &config.settings.agent.guards);
     Setup {
         provider: old.provider.clone(),
         model: old.model.clone(),
@@ -1050,6 +1059,7 @@ pub(crate) fn refresh_extensions(
         estimator: std::sync::Mutex::new(estimator),
         tool_block_bytes: std::sync::OnceLock::new(),
         context: old.context.clone(),
+        guards,
         instruction_dirs: old.instruction_dirs.clone(),
         mcp: old.mcp.clone(),
         vars,

@@ -300,6 +300,50 @@ impl App {
                     tour.set_report(*report);
                 }
             }
+            Event::ReviewUpdated { report } => {
+                use quack_protocol::{ReviewStatus, ReviewVerdict};
+                match &report.status {
+                    ReviewStatus::Running => {}
+                    ReviewStatus::Error { message } => {
+                        self.transcript
+                            .push(Entry::Warning(format!("review: {message}")));
+                    }
+                    ReviewStatus::Ready => {
+                        let mut lines = vec![format!(
+                            "Fresh-session review ({}) · {}: {}",
+                            report.scope.label(),
+                            report.verdict.label(),
+                            report.summary.trim()
+                        )];
+                        for (idx, f) in report.findings.iter().enumerate() {
+                            let loc = match (f.file.as_str(), f.start_line, f.end_line) {
+                                ("", _, _) => String::new(),
+                                (file, Some(a), Some(b)) if b > a => format!(" ({file}:{a}-{b})"),
+                                (file, Some(a), _) => format!(" ({file}:{a})"),
+                                (file, None, _) => format!(" ({file})"),
+                            };
+                            lines.push(format!(
+                                "  {}. [{}] {}{loc}: {}",
+                                idx + 1,
+                                f.severity.label(),
+                                f.title.trim(),
+                                f.detail.trim()
+                            ));
+                        }
+                        if report.repair_started {
+                            lines.push("Starting one bounded repair pass…".into());
+                        } else if report.verdict == ReviewVerdict::Defects
+                            && !report.findings.is_empty()
+                        {
+                            lines.push(
+                                "Run `/review fix` (or `/review session fix`) for one bounded repair pass."
+                                    .into(),
+                            );
+                        }
+                        self.note(lines.join("\n"));
+                    }
+                }
+            }
             Event::NetDiff { report } => {
                 if let Some(diff) = &mut self.diff_review {
                     let jump = self.pending_diff_jump.take();
@@ -963,6 +1007,9 @@ impl App {
                     self.note("run /setup to try again".into());
                 }
                 self.rekeying = false;
+                if let Some(modal) = self.modal.as_mut().filter(|m| m.title == "Config") {
+                    modal.set_notice(false, error.message.clone());
+                }
                 self.transcript.push(Entry::Error(error.message));
             }
             _ => self.dirty = false,
@@ -987,6 +1034,12 @@ impl App {
         path: &str,
         note: Option<String>,
     ) {
+        let prev = self
+            .info
+            .settings
+            .iter()
+            .find(|r| r.key == key)
+            .map(|r| r.value.clone());
         // Settings the UI owns apply now; the rest on the next start.
         let parsed_model = (value.trim() != "null")
             .then(|| value.trim().trim_matches('"').to_owned())
@@ -1070,16 +1123,55 @@ impl App {
                 row.origin = format!("{layer}: {path}");
             }
         }
+        let arrow = if self.info.ui.ascii { "->" } else { "→" };
+        let change = if value.trim() == "null" {
+            match prev.as_deref() {
+                Some(old) if !old.starts_with("unset") => format!("{key}: {old} {arrow} unset"),
+                _ => format!("{key} = unset"),
+            }
+        } else {
+            match prev.as_deref() {
+                Some(old) if old != value => format!("{key}: {old} {arrow} {value}"),
+                _ => format!("{key} = {value}"),
+            }
+        };
         let when = if live {
             ""
-        } else {
+        } else if key == "model.default" {
             " (takes effect on the next start)"
+        } else {
+            " (takes effect after /reload or on the next start)"
         };
-        let mut text = format!("saved {key} = {value} to {path}{when}");
-        if let Some(n) = note {
+        let mut text = format!("saved {change} in {path}{when}");
+        if let Some(ref n) = note {
             text.push_str("; ");
-            text.push_str(&n);
+            text.push_str(n);
         }
         self.note(text);
+        self.status_notice = Some((self.frame, format!("saved {change}")));
+
+        let modal_when = if live {
+            " · applied now"
+        } else if key == "model.default" {
+            " · next start"
+        } else {
+            " · /reload or next start"
+        };
+        let mut modal_msg = format!("saved {change}{modal_when}");
+        if let Some(ref n) = note {
+            modal_msg.push_str(" · ");
+            modal_msg.push_str(n);
+        }
+        self.refresh_modal("Config", |app| {
+            modal::config(
+                &app.info.settings,
+                &app.info.layers,
+                app.write_scope,
+                app.info.project_status,
+                &app.theme,
+            )
+            .keep_place(app.modal.as_ref())
+            .with_notice(true, modal_msg.clone())
+        });
     }
 }

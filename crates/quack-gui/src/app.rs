@@ -3037,6 +3037,9 @@ impl QuackApp {
                 if outcome.refresh_mcp {
                     self.send_tab_op(tab, Op::ListMcp);
                 }
+                if is_active && let Some(msg) = outcome.setting_saved {
+                    self.show_toast(msg);
+                }
                 if is_active && self.forms.mcp_saving {
                     if outcome.mcp_saved.as_deref() == Some(self.forms.mcp_id.trim()) {
                         self.forms.reset_mcp();
@@ -3617,6 +3620,38 @@ impl QuackApp {
                     }
                 }
                 Some(self.update(Message::OpenTour { scope, regenerate }))
+            }
+            "/review" => {
+                let mut scope = quack_protocol::DiffScope::LastTurn;
+                let mut repair = false;
+                let mut cancel = false;
+                for word in arg.split_whitespace() {
+                    match word.to_ascii_lowercase().as_str() {
+                        "session" | "all" => scope = quack_protocol::DiffScope::Session,
+                        "fix" | "--fix" | "repair" | "--repair" => repair = true,
+                        "cancel" | "stop" => cancel = true,
+                        _ => {}
+                    }
+                }
+                if cancel {
+                    self.send_active_op(Op::CancelReview);
+                } else {
+                    if let Some(s) = self.active_session_mut() {
+                        s.push_system_note(
+                            theme::NoticeTone::Info,
+                            if repair {
+                                format!(
+                                    "Starting fresh-session review ({}) with bounded auto-repair…",
+                                    scope.label()
+                                )
+                            } else {
+                                format!("Starting fresh-session review ({})…", scope.label())
+                            },
+                        );
+                    }
+                    self.send_active_op(Op::StartReview { scope, repair });
+                }
+                Some(Task::none())
             }
             "/steer" | "/whisper" => {
                 if arg.is_empty() {

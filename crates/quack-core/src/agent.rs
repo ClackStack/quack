@@ -248,6 +248,7 @@ fn derive(base: &Setup, def: &AgentFile) -> Setup {
         estimator: Mutex::default(),
         tool_block_bytes: std::sync::OnceLock::new(),
         context: base.context.clone(),
+        guards: base.guards,
         instruction_dirs: base.instruction_dirs.clone(),
         mcp: base.mcp.clone(),
         vars: base.vars.clone(),

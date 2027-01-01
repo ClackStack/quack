@@ -706,6 +706,33 @@ impl App {
                 }
                 self.open_tour(scope, regenerate);
             }
+            "review" => {
+                let mut scope = quack_protocol::DiffScope::LastTurn;
+                let mut repair = false;
+                let mut cancel = false;
+                for word in args.split_whitespace() {
+                    match word {
+                        "session" | "all" => scope = quack_protocol::DiffScope::Session,
+                        "fix" | "--fix" | "repair" | "--repair" => repair = true,
+                        "cancel" | "stop" => cancel = true,
+                        _ => {}
+                    }
+                }
+                if cancel {
+                    self.ops.push(Op::CancelReview);
+                    self.note("cancelling fresh-session review…".into());
+                } else {
+                    self.note(if repair {
+                        format!(
+                            "starting fresh-session review ({}) with bounded auto-repair…",
+                            scope.label()
+                        )
+                    } else {
+                        format!("starting fresh-session review ({})…", scope.label())
+                    });
+                    self.ops.push(Op::StartReview { scope, repair });
+                }
+            }
             "steer" => {
                 let text = args.trim();
                 if text.is_empty() {

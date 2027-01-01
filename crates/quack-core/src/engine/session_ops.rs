@@ -56,6 +56,7 @@ impl Engine {
         self.saved_plan_start = planner_start;
         self.saved_session_context = session_context;
         self.cancel_tour();
+        self.cancel_review();
         self.saved_tours = saved_tours;
         setup.set_session_context(self.saved_session_context.clone());
         self.saved_mode = session::modes(&records);
@@ -401,6 +402,7 @@ impl Engine {
                 self.title_tasks = JoinSet::new();
                 self.pending_title = None;
                 self.cancel_tour();
+                self.cancel_review();
                 self.saved_tours.clear();
                 self.set_title(None);
                 self.emit(Event::EgressLedger {
@@ -754,6 +756,135 @@ impl Engine {
         };
         self.tour_tasks
             .spawn(async move { (session_id, crate::tour::run(job).await) });
+    }
+
+    pub(super) fn cancel_review(&mut self) {
+        if let Some(cancel) = self.active_review.take() {
+            cancel.cancel();
+        }
+        self.review_tasks.abort_all();
+    }
+
+    pub(super) async fn queue_review(
+        &mut self,
+        scope: quack_protocol::DiffScope,
+        repair: bool,
+        done: &mpsc::Sender<(TurnId, Vec<Message>)>,
+        reload: &mpsc::Sender<Reload>,
+    ) {
+        self.queued.push_back(Queued::Review { scope, repair });
+        self.next_queued(done, reload).await;
+    }
+
+    pub(super) async fn start_review(&mut self, scope: quack_protocol::DiffScope, repair: bool) {
+        let Some((setup, perms, user_context)) = self.convo.as_ref().map(|c| {
+            let ctx = c
+                .history
+                .as_deref()
+                .map(crate::review::review_user_context)
+                .unwrap_or_default();
+            (c.setup.clone(), c.perms.clone(), ctx)
+        }) else {
+            self.emit(Event::ReviewUpdated {
+                report: Box::new(quack_protocol::ReviewReport {
+                    scope,
+                    fingerprint: 0,
+                    status: quack_protocol::ReviewStatus::Error {
+                        message: "No model is configured yet · run /setup or /models first.".into(),
+                    },
+                    verdict: quack_protocol::ReviewVerdict::Pass,
+                    summary: String::new(),
+                    findings: Vec::new(),
+                    repair_started: false,
+                }),
+            });
+            return;
+        };
+
+        let diff = self.read_net_diff(scope).await;
+        let (diff_text, fingerprint) = if !diff.files.is_empty() {
+            (crate::review::render_net_diff(&diff), diff.fingerprint)
+        } else {
+            let root = self.config.dirs.workspace_root.clone();
+            match tokio::task::spawn_blocking(move || crate::review::git_diff_fallback(&root))
+                .await
+                .ok()
+                .flatten()
+            {
+                Some(fallback) => fallback,
+                None => {
+                    self.emit(Event::ReviewUpdated {
+                        report: Box::new(quack_protocol::ReviewReport {
+                            scope,
+                            fingerprint: 0,
+                            status: quack_protocol::ReviewStatus::Error {
+                                message: format!(
+                                    "No active file changes in {} (or git working tree) to review.",
+                                    scope.label()
+                                ),
+                            },
+                            verdict: quack_protocol::ReviewVerdict::Pass,
+                            summary: String::new(),
+                            findings: Vec::new(),
+                            repair_started: false,
+                        }),
+                    });
+                    return;
+                }
+            }
+        };
+
+        self.cancel_review();
+        let cancel = CancellationToken::new();
+        self.active_review = Some(cancel.clone());
+        let id = format!(
+            "review-{}",
+            self.agent_runs
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                + 1
+        );
+        self.emit(Event::ReviewUpdated {
+            report: Box::new(quack_protocol::ReviewReport {
+                scope,
+                fingerprint,
+                status: quack_protocol::ReviewStatus::Running,
+                verdict: quack_protocol::ReviewVerdict::Pass,
+                summary: String::new(),
+                findings: Vec::new(),
+                repair_started: false,
+            }),
+        });
+
+        let session_id = self.session.id.clone();
+        let job = crate::review::ReviewJob {
+            id,
+            turn: TurnId(self.next_turn),
+            scope,
+            fingerprint,
+            diff_text,
+            user_context,
+            setup,
+            config: self.config.clone(),
+            perms,
+            approvals: self.approvals.clone(),
+            questions: self.questions.clone(),
+            continues: self.continues.clone(),
+            tx: self.tx.clone(),
+            cancel,
+            main_log: self.log.clone(),
+            stats: self.stats.clone(),
+            hooks: self.hooks.clone(),
+            session: self.session.id.0.clone(),
+            pool: self.pool(),
+            prompt_lock: self.prompt_lock.clone(),
+            network: self.config.settings.network.clone(),
+            ledger: self.ledger.clone(),
+            secret_allowlist: self.secret_allowlist.clone(),
+            audit: self.audit.clone(),
+            client_bridge: self.effective_client_bridge(),
+        };
+        self.review_tasks
+            .spawn(async move { (session_id, repair, crate::review::run(job).await) });
     }
 
     /// The user messages still in the history, most recent first, with the tool calls

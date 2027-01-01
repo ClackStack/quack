@@ -3,6 +3,11 @@
     "AgentSettings": {
       "additionalProperties": false,
       "properties": {
+        "guards": {
+          "$ref": "#/$defs/GuardOverrides",
+          "default": {},
+          "description": "Declarative overrides for dose-capped runtime guards (cycle detection, repeated\nfailures, direct shell file patching, and post-edit verification reminders).\nOverrides the active profile's `[guards]`."
+        },
         "max_steps": {
           "default": 250,
           "description": "Model calls before a turn pauses and asks whether to keep going; continuing\ngrants as many again. Headless clients stop instead, and sub-agents have their\nown limits in `agents.d`.",
@@ -118,6 +123,11 @@
           "format": "double",
           "type": "number"
         },
+        "model_meter": {
+          "default": true,
+          "description": "Append a compact one-line resource meter (step count, context fill, compaction\nthreshold, cumulative tokens/cost, and elapsed time) to the last tool result of\neach step. Strictly append-only so KV prefix caching and `/resume` stay intact.",
+          "type": "boolean"
+        },
         "window": {
           "default": null,
           "description": "Use at most this many tokens of the model's context window, also when nothing\nreports one: to try a small window, or to keep a local server's memory down (Ollama\ngets it as `num_ctx`). Unset: the model's whole window.",
@@ -175,6 +185,63 @@
           "type": "string"
         }
       ]
+    },
+    "GuardOverrides": {
+      "additionalProperties": false,
+      "description": "Optional per-profile (`[guards]`) or per-config (`[agent.guards]`) overrides.\nUnset fields inherit the layer below (`config.toml` → `profile.toml` → compiled defaults).",
+      "properties": {
+        "cycle_max_doses": {
+          "description": "Maximum cycle-detector nudges per turn (`0` disables).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "enabled": {
+          "description": "Disable or enable all advisory runtime nudges.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "repeat_limit": {
+          "description": "Consecutive identical calls or target failures before nudging (`0` disables).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "require_new_test": {
+          "description": "Nudge once when non-trivial production edits pass existing checks without any new\nor updated test.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "shell_patch_max_doses": {
+          "description": "Maximum shell file-patching nudges per turn (`0` disables).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "verification_max_doses": {
+          "description": "Maximum post-edit verification reminders per turn (`0` disables).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
     },
     "InstructionSettings": {
       "additionalProperties": false,
@@ -624,6 +691,13 @@
           "description": "Leave `shell` jobs started with `background: true` running when the session exits\ninstead of killing them on shutdown. Useful for headless tasks that start a daemon\nfor an external verifier.",
           "type": "boolean"
         },
+        "max_timeout_secs": {
+          "default": 1800,
+          "description": "Upper bound on model-requested `shell` `timeout_secs` and background `wait_secs`.\nRaised automatically to at least `default_timeout_secs`.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
         "read_outline_tokens": {
           "default": 2000,
           "description": "`read` without a line range shows the outline of source files larger than this\n(in tokens), so the model reads only the part it needs. 0: always the whole file.",
@@ -760,6 +834,7 @@
     "agent": {
       "$ref": "#/$defs/AgentSettings",
       "default": {
+        "guards": {},
         "max_steps": 250
       }
     },
@@ -798,6 +873,7 @@
         "cache_key": null,
         "cache_strategy": "auto",
         "compaction_threshold": 0.8,
+        "model_meter": true,
         "window": null
       }
     },
@@ -950,6 +1026,7 @@
         "default_timeout_secs": 120,
         "edit_format": "auto",
         "keep_background_on_exit": false,
+        "max_timeout_secs": 1800,
         "read_outline_tokens": 2000,
         "shell": "auto",
         "web_fetch": {

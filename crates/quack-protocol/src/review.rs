@@ -195,3 +195,82 @@ pub struct TourReport {
     #[serde(default)]
     pub steps: Vec<TourStep>,
 }
+
+/// Lifecycle state of a fresh-session code review (`/review`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum ReviewStatus {
+    Running,
+    Ready,
+    Error { message: String },
+}
+
+/// Overall judgment produced by a fresh-session self-review pass.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewVerdict {
+    #[default]
+    Pass,
+    Defects,
+}
+
+impl ReviewVerdict {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Pass => "PASS",
+            Self::Defects => "DEFECTS",
+        }
+    }
+}
+
+/// Severity of one confirmed finding from a fresh-session review.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewSeverity {
+    High,
+    #[default]
+    Medium,
+    Low,
+}
+
+impl ReviewSeverity {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::High => "high",
+            Self::Medium => "medium",
+            Self::Low => "low",
+        }
+    }
+}
+
+/// One concrete defect reported by a fresh-session review.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewFinding {
+    #[serde(default)]
+    pub severity: ReviewSeverity,
+    #[serde(default)]
+    pub file: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_line: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_line: Option<usize>,
+    pub title: String,
+    pub detail: String,
+}
+
+/// Result of a fresh-session self-review over the active changes (`/review`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewReport {
+    pub scope: DiffScope,
+    pub fingerprint: u64,
+    pub status: ReviewStatus,
+    #[serde(default)]
+    pub verdict: ReviewVerdict,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub findings: Vec<ReviewFinding>,
+    /// True when a bounded single-pass repair turn was launched automatically.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub repair_started: bool,
+}

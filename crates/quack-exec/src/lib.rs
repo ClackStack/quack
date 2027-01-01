@@ -14,7 +14,8 @@ use std::io::{self, Write};
 
 use quack_core::EngineHandle;
 use quack_protocol::{
-    ApprovalDecision, Event, InputItem, LoadState, Op, Subsystem, TurnOverrides, Usage,
+    ApprovalDecision, DiffScope, Event, InputItem, LoadState, Op, ReviewStatus, Subsystem,
+    TurnOverrides, Usage,
 };
 use tokio::sync::{broadcast, mpsc};
 
@@ -66,9 +67,20 @@ pub async fn run(engine: EngineHandle, prompt: String, format: OutputFormat) -> 
 /// (when the session was configured before stopping), so callers such as `--atif` can
 /// export the recorded trajectory after the engine shuts down cleanly.
 pub async fn run_with_outcome(
+    engine: EngineHandle,
+    prompt: String,
+    format: OutputFormat,
+) -> RunOutcome {
+    run_with_options(engine, prompt, format, false).await
+}
+
+/// Like [`run_with_outcome`], optionally followed by a fresh-session self-review and at
+/// most one bounded repair turn when `self_review` is true.
+pub async fn run_with_options(
     mut engine: EngineHandle,
     prompt: String,
     format: OutputFormat,
+    self_review: bool,
 ) -> RunOutcome {
     let mut stderr = io::stderr();
     let mut session_id = None;
@@ -77,6 +89,7 @@ pub async fn run_with_outcome(
         &engine.ops,
         prompt,
         format,
+        self_review,
         &mut io::stdout().lock(),
         &mut stderr,
         &mut session_id,
@@ -96,11 +109,13 @@ pub async fn run_with_outcome(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn drive(
     events: &mut broadcast::Receiver<Event>,
     ops: &mpsc::Sender<Op>,
     prompt: String,
     format: OutputFormat,
+    self_review: bool,
     stdout: &mut impl Write,
     stderr: &mut impl Write,
     session_id: &mut Option<String>,
@@ -111,6 +126,9 @@ async fn drive(
     let text_mode = format == OutputFormat::Text;
     let mut text = String::new();
     let mut failed = false;
+    let mut pending_review = self_review;
+    let mut reviewing = false;
+    let mut total_usage = Usage::default();
     loop {
         let event = tokio::select! {
             biased;
@@ -229,13 +247,79 @@ async fn drive(
                     let _ = writeln!(stderr, "note: {message}");
                 }
             }
+            Event::ReviewUpdated { report } if reviewing => match &report.status {
+                ReviewStatus::Running => {
+                    if text_mode {
+                        let _ = writeln!(stderr, "› running fresh-session self-review…");
+                    }
+                }
+                ReviewStatus::Ready => {
+                    reviewing = false;
+                    if text_mode {
+                        let _ = writeln!(
+                            stderr,
+                            "› self-review: {} ({} finding{})",
+                            report.verdict.label(),
+                            report.findings.len(),
+                            if report.findings.len() == 1 { "" } else { "s" }
+                        );
+                    }
+                    if report.repair_started {
+                        if !text.is_empty() && !text.ends_with('\n') {
+                            text.push('\n');
+                            if text_mode {
+                                writeln!(stdout)?;
+                            }
+                        }
+                        if text_mode {
+                            let _ = writeln!(stderr, "› starting bounded repair pass…");
+                        }
+                    } else {
+                        finish(
+                            stdout,
+                            format,
+                            &text,
+                            session_id.as_deref(),
+                            total_usage,
+                            "complete",
+                        )?;
+                        return Ok(exit::OK);
+                    }
+                }
+                ReviewStatus::Error { message } => {
+                    if text_mode && !message.contains("No active file changes") {
+                        let _ = writeln!(stderr, "warning: self-review: {message}");
+                    }
+                    finish(
+                        stdout,
+                        format,
+                        &text,
+                        session_id.as_deref(),
+                        total_usage,
+                        "complete",
+                    )?;
+                    return Ok(exit::OK);
+                }
+            },
             Event::TurnComplete { usage, .. } => {
+                accumulate_usage(&mut total_usage, usage);
+                if pending_review {
+                    pending_review = false;
+                    reviewing = true;
+                    ops.send(Op::StartReview {
+                        scope: DiffScope::Session,
+                        repair: true,
+                    })
+                    .await
+                    .map_err(io::Error::other)?;
+                    continue;
+                }
                 finish(
                     stdout,
                     format,
                     &text,
                     session_id.as_deref(),
-                    usage,
+                    total_usage,
                     "complete",
                 )?;
                 return Ok(exit::OK);
@@ -264,6 +348,23 @@ async fn drive(
             }
             _ => {}
         }
+    }
+}
+
+fn accumulate_usage(total: &mut Usage, add: Usage) {
+    total.prompt_tokens = total.prompt_tokens.saturating_add(add.prompt_tokens);
+    total.completion_tokens = total
+        .completion_tokens
+        .saturating_add(add.completion_tokens);
+    if let Some(c) = add.cached_prompt_tokens {
+        total.cached_prompt_tokens =
+            Some(total.cached_prompt_tokens.unwrap_or(0).saturating_add(c));
+    }
+    if let Some(w) = add.cache_write_tokens {
+        total.cache_write_tokens = Some(total.cache_write_tokens.unwrap_or(0).saturating_add(w));
+    }
+    if let Some(r) = add.reasoning_tokens {
+        total.reasoning_tokens = Some(total.reasoning_tokens.unwrap_or(0).saturating_add(r));
     }
 }
 
@@ -324,6 +425,7 @@ mod tests {
             &ops,
             String::new(),
             OutputFormat::Json,
+            false,
             &mut stdout,
             &mut io::sink(),
             &mut sid,
@@ -350,6 +452,7 @@ mod tests {
                 &ops,
                 String::new(),
                 OutputFormat::Text,
+                false,
                 &mut io::sink(),
                 &mut io::sink(),
                 &mut sid,
@@ -402,6 +505,7 @@ mod tests {
                     &ops,
                     String::new(),
                     format,
+                    false,
                     &mut FailingOutput { fail_on_write },
                     &mut io::sink(),
                     &mut sid,

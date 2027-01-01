@@ -77,11 +77,17 @@ As implemented (2026-10-19, ahead of M3; runaway limits raised 2026-11-23): the 
 - **Empty response handling**: a response with no text and no tool calls is retried once with a nudge, then surfaced to the user.
 - **Malformed tool call**: the parse or validation error goes back to the model as a tool result. After three consecutive parse failures, the turn switches to `text` tool-calling mode, if the profile allows it, and records that decision for the session.
 
-### Progress and verification
+### Progress, verification, and declarative runtime guards
 
-`progress.rs` tracks bounded fingerprints within a turn. Repeating a sequence of 2–6 reads or failures with unchanged results adds advice to the tool result. `Event::TurnProgress` reports counters, not command text.
+Runtime nudges are governed by resolved `Guards` (`defaults → profile [guards] → config [agent.guards]`): `enabled`, `repeat_limit` (default 3), `cycle_max_doses` (default 2), `shell_patch_max_doses` (default 1), `verification_max_doses` (default 1), and `require_new_test` (default `true`). Guards add zero tokens to the opening prompt and fire only on watched failure states.
 
-`verification.rs` heuristically recognises completed foreground checks by command and exit status. A successful code edit invalidates earlier evidence. If the latest check is missing, stale or failed when the model would finish, `turn.rs` can add **one additional reminder per editing turn** to run a relevant check if allowed or explain what remains unverified. This requires a top-level, non-planning turn with shell access and a step left in the current budget. It neither runs checks automatically nor grants extra steps.
+`progress.rs` tracks bounded fingerprints within a turn. Repeating a sequence of 2–6 reads or failures with unchanged results adds advice up to `cycle_max_doses`. When a shell command modifies workspace code files directly (detected by shadow-git) while the active profile exposes a dedicated edit tool, `progress.rs` counts `shell_patches` and injects at most `shell_patch_max_doses` reminders pointing to the edit tool. `Event::TurnProgress` reports counters, not command text.
+
+`verification.rs` heuristically recognises completed foreground checks by command and exit status—allowing safe `cd <dir> &&`, leading `KEY=VALUE` / `env` prefixes, and trailing `2>&1` while rejecting exit-masking operators (`||`, `;`, `|`, subshells, file redirects). A successful code edit invalidates earlier evidence. If the latest check is missing, stale or failed—or, when `require_new_test = true`, if existing checks passed after non-trivial production edits (`>= 2` production files or production edits) with no recognised test-file or inline test update—`turn.rs` can add up to `verification_max_doses` reminders per editing turn asking for a relevant check or a falsifying test input that fails under the broken behavior. This requires a top-level, non-planning turn with shell access and a step left in the current budget.
+
+### Fresh-session self-review and bounded repair (`/review`, 2027-01-01)
+
+`quack-core/src/review.rs` (`Op::StartReview { scope, repair }`, `Op::CancelReview`, `Event::ReviewUpdated`) runs the active session's own model in a fresh read-only context (`WorkMode::Plan`, no edit/write/task/ask tools, 25-step cap, own `agents/review-<n>.jsonl` log, usage counted in `/stats`) pre-loaded with a model-agnostic review packet: the original request(s), the collapsed net diff (falling back to `git diff HEAD` + untracked files when checkpoints are disabled or empty), named behavioral failure invariants, and a fixed `<review_verdict status="pass|defects">` XML format. Because the review runs in an isolated context, it never pollutes the main conversation history or KV prefix cache. When `repair = true` (`/review fix`, `quack exec --self-review`, `quack eval --self-review`) and confirmed defects are returned in Edit mode, the engine launches at most **one** bounded repair turn in the main session.
 
 ### Concurrency
 
@@ -219,7 +225,7 @@ the compatibility alias `expected_replacements > 1`).
   - Windows: `pwsh -NoLogo -NoProfile -NonInteractive -Command` if installed, otherwise `powershell.exe` with the same flags. Fall back to `cmd /C` only if configured. Git Bash is used when `tools.shell = "bash"` and it is found.
 - The profile's tool description tells the model which shell it is writing for, rendered from `{{shell}}`. Models default to bash, so this matters a lot on Windows.
 - **Working directory** persists across calls in a session (tracked; `cd` is detected by parsing). **Environment** does not persist.
-- **Timeouts**: per-call `timeout` parameter, clamped to a configured maximum. On timeout, the whole process tree is killed.
+- **Timeouts**: per-call `timeout_secs` parameter, defaulting to `[tools] default_timeout_secs` (120 s) and clamped to `[tools] max_timeout_secs` (default 1,800 s, raised to at least `default_timeout_secs`). On timeout, the whole process tree is killed.
 - **Output**: stdout and stderr are interleaved with order preserved and streamed to the UI. The model sees head and tail trimmed to the budget, with the full output saved to `<session dir>/outputs/<call>.log` and a note telling the model how to read more (`read` on that path, or `grep`).
 - **Foreground exit**: after the shell exits, allow up to 200 ms for trailing output before killing remaining descendants. Continuous output does not extend that window, and cancellation can end it early. Use a managed background job for a process that should outlive the shell call.
 - **Interactive commands**: no stdin by default (`/dev/null` or `NUL`). Commands known to page or prompt get env overrides: `GIT_PAGER=cat`, `PAGER=cat`, `GIT_TERMINAL_PROMPT=0`, `DEBIAN_FRONTEND=noninteractive`. PTY mode is opt-in per call, for tools that need a TTY.

@@ -103,14 +103,20 @@ Rules run in order of cheapest information loss first. Each produces a `PruneOp`
 | 3 | **Large tool outputs** older than K steps (shell, grep) | Head/tail kept, middle elided, full log path referenced |
 | 4 | **Old full-file reads** older than K steps | Replaced by the file's skeleton (from `index`) |
 | 5 | **Resolved error chains**: failed tool calls followed by a success of the same intent | Collapsed into one line: "N failed attempts at X; succeeded at step M" |
-| 6 | **Reasoning** from completed tool chains (when the model's profile doesn't preserve it) | Dropped |
+| 6 | **Old tool images** (`Rule::OldImage`, 2027-01-01): tool results carrying image attachments outside the protected tail (including short `view_image` captions) | Image pixels cleared; short caption kept with a note to re-view if needed. Also triggered proactively in `context::fit` if active images exceed 20 images or 12 MiB base64 payload |
 | 7 | **Old turns** beyond the budget | Compaction (below) |
 
 User messages and the model's final answers are never pruned by rules 1–6.
 
-## Session scratchpad
+## Session scratchpad & model-initiated context curation
 
 `scratchpad` replaces the model's session notes (`findings`, `attempts`, `hypotheses`, `remaining`; 4096 JSON bytes, `{}` clears). Text and native compaction carry forward the latest successful snapshot from the compacted history as model notes, not instructions or long-term memory. Notes in retained turns stay there so rewind can remove them.
+
+Optionally, a `scratchpad` call may set `context_action` to `"prune"` (runs epoch pruning rules immediately after the step) or `"compact"` (runs a subtask-boundary checkpoint compaction via `compact::checkpoint_cut_point`, summarizing earlier completed steps while keeping the triggering scratchpad step, carrying the notes and original request forward, and recording standard `prune`/`compaction` records so `/rewind`, `/resume`, `unseal()`, and Secret Shield remain intact).
+
+## Model-visible resource meter (2027-01-01)
+
+When `[context] model_meter = true` (default), `turn.rs` appends a single factual status line (`[meter] step S/max · context U/W (compact at T) · in ... out ... · $... · elapsed`) to the final tool result of each step. Because it is written once into `Message::Tool` and never mutates earlier history, KV prefix caching and `/resume` stay byte-identical while letting the model pace steps and curate context before hitting auto-compaction.
 
 ## Compaction (summarization)
 

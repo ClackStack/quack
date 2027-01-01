@@ -112,27 +112,71 @@ fn custom_commands_in_the_popup_and_sent_as_turns() {
         path: format!("/cfg/commands/{name}.md"),
     };
     app.on_engine(Event::Commands {
-        commands: vec![cmd("review"), cmd("models")],
+        commands: vec![cmd("audit"), cmd("models")],
     });
     // A built-in name wins, and the user is told.
     assert!(app.transcript.iter().any(
         |e| matches!(e, Entry::Warning(w) if w.contains("/models in /cfg/commands/models.md"))
     ));
-    type_str(&mut app, "/revi");
+    type_str(&mut app, "/audi");
     let popup = app.popup_matches();
     assert!(
         popup
             .iter()
-            .any(|p| p.name == "review" && p.hint == Some("custom")),
+            .any(|p| p.name == "audit" && p.hint == Some("custom")),
         "{popup:?}"
     );
     app.input.clear();
-    type_str(&mut app, "/review the cache");
+    type_str(&mut app, "/audit the cache");
     press(&mut app, KeyCode::Enter);
     assert!(matches!(
         app.take_ops().as_slice(),
-        [Op::UserTurn { items, .. }] if items == &vec![InputItem::text("/review the cache")]
+        [Op::UserTurn { items, .. }] if items == &vec![InputItem::text("/audit the cache")]
     ));
+}
+
+#[test]
+fn review_slash_command_emits_start_review_and_renders_report() {
+    use quack_protocol::{
+        DiffScope, ReviewFinding, ReviewReport, ReviewSeverity, ReviewStatus, ReviewVerdict,
+    };
+
+    let mut app = App::new(info());
+    type_str(&mut app, "/review session fix");
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(
+        app.take_ops(),
+        vec![Op::StartReview {
+            scope: DiffScope::Session,
+            repair: true,
+        }]
+    );
+
+    app.on_engine(Event::ReviewUpdated {
+        report: Box::new(ReviewReport {
+            scope: DiffScope::Session,
+            fingerprint: 1,
+            status: ReviewStatus::Ready,
+            verdict: ReviewVerdict::Defects,
+            summary: "Found one edge case.".into(),
+            findings: vec![ReviewFinding {
+                severity: ReviewSeverity::High,
+                file: "src/lib.rs".into(),
+                start_line: Some(10),
+                end_line: Some(15),
+                title: "Missing guard".into(),
+                detail: "Fails on empty input.".into(),
+            }],
+            repair_started: true,
+        }),
+    });
+    assert!(app.transcript.iter().any(|e| matches!(
+        e,
+        Entry::System(n)
+            if n.contains("DEFECTS")
+                && n.contains("src/lib.rs:10-15")
+                && n.contains("bounded repair")
+    )));
 }
 
 #[test]
@@ -1771,7 +1815,8 @@ fn scope_toggle_and_project_writes_work_across_modals_prompts_and_approvals() {
             scope: WriteScope::Project,
         }]
     );
-    // Saved project setting updates row.origin to `project: ...` instead of `user: ...`.
+    // Saved project setting updates row.origin to `project: ...` and keeps /config open so
+    // the updated value and confirmation notice are immediately visible.
     app.on_engine(Event::SettingSaved {
         key: "ui.ascii".into(),
         value: "true".into(),
@@ -1782,6 +1827,16 @@ fn scope_toggle_and_project_writes_work_across_modals_prompts_and_approvals() {
         app.info.settings[0].origin,
         "project: /repo/.quack/config.toml"
     );
+    assert_eq!(app.modal.as_ref().map(|m| m.title.as_str()), Some("Config"));
+    assert_eq!(
+        app.modal
+            .as_ref()
+            .and_then(|m| m.selected_item())
+            .map(|item| item.hint.as_str()),
+        Some("true")
+    );
+    press(&mut app, KeyCode::Esc);
+    assert!(app.modal.is_none());
 
     // `/scope user` switches back; `/models` modal Ctrl-L + Ctrl-S uses Project again.
     type_str(&mut app, "/scope user");
