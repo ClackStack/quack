@@ -208,12 +208,18 @@ async fn forms_and_sampling_requests_reach_the_asker() {
     drop(m);
     assert_eq!(answer.await.expect("asker"), ["form", "sample"]);
 
-    // Without an asker, servers are told quack can't sample, and forms are declined.
+    // Without an asker, rmcp rejects unadvertised form requests before dispatch.
     let m = McpManager::new(vec![spec()], tmp.path().to_path_buf(), Default::default());
     m.start();
     ready(&m, "fx").await;
     let out = m.call("fx", "deploy", serde_json::json!({}), &cancel).await;
-    assert_eq!(out.text, "not deployed: decline");
+    let error: serde_json::Value = serde_json::from_str(
+        out.text
+            .strip_prefix("not deployed: ")
+            .expect("no deployment"),
+    )
+    .expect("JSON-RPC error");
+    assert_eq!(error["code"], -32602);
     let out = m
         .call("fx", "summarize", serde_json::json!({}), &cancel)
         .await;

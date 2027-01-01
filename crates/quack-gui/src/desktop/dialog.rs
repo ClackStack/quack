@@ -160,10 +160,7 @@ async fn probe_portal_file_chooser() -> bool {
         )
         .await;
     match reply {
-        Ok(msg) => msg
-            .body()
-            .deserialize::<zbus::zvariant::OwnedValue>()
-            .is_ok(),
+        Ok(msg) => msg.body().deserialize::<zbus::OwnedVariant>().is_ok(),
         Err(err) => {
             tracing::debug!(%err, "XDG file chooser portal unavailable");
             false

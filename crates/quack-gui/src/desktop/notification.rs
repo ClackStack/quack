@@ -17,11 +17,11 @@ pub(crate) async fn notify(title: &str, body: &str) {
 #[cfg(all(unix, not(target_os = "macos")))]
 async fn show_notification(title: &str, body: &str) -> zbus::Result<()> {
     use std::collections::HashMap;
-    use zbus::zvariant::Value;
+    use zbus::Variant;
 
     let bus = zbus::Connection::session().await?;
     let actions: &[&str] = &[];
-    let hints = HashMap::<&str, Value<'_>>::new();
+    let hints = HashMap::<&str, Variant<'_>>::new();
     let reply = bus
         .call_method(
             Some("org.freedesktop.Notifications"),

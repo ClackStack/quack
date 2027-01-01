@@ -42,7 +42,7 @@ image = { version = "0.25", default-features = false, features = [
 ] }
 open = "5"
 regex.workspace = true
-rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "tokio"] }
+rfd = { version = "0.18", default-features = false, features = ["xdg-portal", "wayland"] }
 serde.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
@@ -53,16 +53,16 @@ tracing-appender.workspace = true
 tracing-subscriber.workspace = true
 
 [target.'cfg(unix)'.dependencies]
-nix = { version = "0.31.3", default-features = false, features = ["signal"], optional = true }
+nix = { version = "0.32", default-features = false, features = ["signal"], optional = true }
 
 [target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
-zbus = { version = "5.19", default-features = false, features = ["tokio"] }
+zbus = { version = "6.12", default-features = false, features = ["tokio"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 mac-notification-sys = "0.6.15"
 
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.62.2", features = ["Data_Xml_Dom", "UI_Notifications"] }
+windows = { version = "0.101", features = ["Data_Xml_Dom", "UI_Notifications"] }
 
 [dev-dependencies]
 wiremock.workspace = true
